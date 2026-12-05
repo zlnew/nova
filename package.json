@@ -1,0 +1,14 @@
+{
+  "name": "nova",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Local control plane and system of record for coding agents.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}
