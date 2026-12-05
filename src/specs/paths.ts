@@ -99,27 +99,53 @@ function segmentsOf(path: string): string[] {
   return path.split('/').filter((segment) => segment !== '' && segment !== '.');
 }
 
+/** Adds the pattern elements a wildcard reaches by matching nothing. */
+function closeOverSkips(tokens: readonly Token[], states: Uint8Array): void {
+  for (let index = 0; index < tokens.length; index += 1) {
+    if (states[index] !== 1) continue;
+    const token = tokens[index] as Token;
+    if (token.kind === 'any' || token.kind === 'segment') states[index + 1] = 1;
+  }
+}
+
+/**
+ * Whether a pattern can consume `prefix` and still have something left to match below it.
+ *
+ * The same table the matcher uses, stopped at the end of the prefix: a wildcard may sit on a
+ * folder boundary and carry on across it, so `docs/a**b.md` still leads the walk into
+ * `docs/a/x/`, while a plain `*` that cannot consume the `/` ends the descent.
+ */
+function reachesBelow(tokens: readonly Token[], prefix: string): boolean {
+  const width = tokens.length + 1;
+  let states = new Uint8Array(width);
+  states[0] = 1;
+  closeOverSkips(tokens, states);
+
+  for (const character of prefix) {
+    const next = new Uint8Array(width);
+    for (let index = 0; index < tokens.length; index += 1) {
+      if (states[index] !== 1) continue;
+      const token = tokens[index] as Token;
+      if (token.kind === 'any' || (token.kind === 'segment' && character !== '/')) next[index] = 1;
+      else if (token.kind === 'one') next[index + 1] = 1;
+      else if (token.kind === 'character' && token.value === character) next[index + 1] = 1;
+    }
+    states = next;
+    closeOverSkips(tokens, states);
+  }
+
+  // A folder is descended into only while the pattern still has an element left to match.
+  for (let index = 0; index < tokens.length; index += 1) if (states[index] === 1) return true;
+  return false;
+}
+
 /**
  * Whether `directory` can hold a file a glob matches. Walking only the folders a glob can
  * name keeps a read of a large clone proportional to the spec folder, not to the clone.
  */
 function couldHoldSpec(globs: readonly string[], directory: readonly string[]): boolean {
-  for (const glob of globs) {
-    const parts = segmentsOf(glob);
-    let index = 0;
-    let possible = true;
-    for (const segment of directory) {
-      if (parts[index] === '**') return true;
-      if (index >= parts.length || !pathGlobMatches(parts[index] as string, segment)) {
-        possible = false;
-        break;
-      }
-      index += 1;
-    }
-    // Folders are descended into only while the glob still has a segment left to fill.
-    if (possible && index < parts.length) return true;
-  }
-  return false;
+  const prefix = `${directory.join('/')}/`;
+  return globs.some((glob) => reachesBelow(tokensOf(glob), prefix));
 }
 
 /** Folders that hold installed or built files, never the owner's writing. */

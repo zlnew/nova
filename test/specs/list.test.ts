@@ -122,3 +122,18 @@ test('a spec glob matches a path the way the contract says: `*` stops at a folde
     box.close();
   }
 });
+
+test('a glob whose wildcard crosses a folder still leads the walk to the file', () => {
+  const box = specSandbox();
+  try {
+    box.write('docs/a/x/b.md', '### FR-1 One\n- FR-1.1 One. Verify: auto\n');
+    approveConfig(box, { specs: ['docs/a**b.md'] });
+    assert.deepEqual(findSpecFiles(box.clone, ['docs/a**b.md']), ['docs/a/x/b.md']);
+    assert.deepEqual(
+      specList(box.db, box.env, box.repoId).files.map((file) => file.path),
+      ['docs/a/x/b.md'],
+    );
+  } finally {
+    box.close();
+  }
+});
