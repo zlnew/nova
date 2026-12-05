@@ -7,7 +7,10 @@
  * Nova merges only where the owner's own rules say it may.
  *
  * A glob is a branch name with `*` for any run of characters and `?` for one, matched
- * against the whole branch name. Nothing about a branch name means anything by itself.
+ * against the whole branch name. Matching walks the two names with one remembered star
+ * position, so a pattern of many stars stays bounded; building a regular expression from a
+ * pattern would let an owner's own rule list stall the service. Nothing about a branch name
+ * means anything by itself.
  */
 import type { Config, MergeMethod, Merger } from './model.ts';
 
@@ -24,20 +27,38 @@ export interface RuleSelection {
   readonly method: MergeMethod | null;
 }
 
-/** Compiles one branch glob into an anchored pattern. */
-export function globToRegExp(pattern: string): RegExp {
-  let source = '^';
-  for (const character of pattern) {
-    if (character === '*') source += '.*';
-    else if (character === '?') source += '.';
-    else source += character.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  }
-  return new RegExp(`${source}$`);
-}
-
-/** True when a branch name matches a glob. */
+/**
+ * True when a branch name matches a glob.
+ *
+ * On a mismatch the scan resumes one character after the last star, which is what keeps the
+ * worst case at the product of the two lengths: no step is ever taken twice for one star.
+ */
 export function globMatches(pattern: string, branch: string): boolean {
-  return globToRegExp(pattern).test(branch);
+  let p = 0;
+  let b = 0;
+  let star = -1;
+  let resume = 0;
+
+  while (b < branch.length) {
+    if (p < pattern.length && (pattern[p] === '?' || pattern[p] === branch[b])) {
+      p += 1;
+      b += 1;
+      continue;
+    }
+    if (p < pattern.length && pattern[p] === '*') {
+      star = p;
+      resume = b;
+      p += 1;
+      continue;
+    }
+    if (star === -1) return false;
+    p = star + 1;
+    resume += 1;
+    b = resume;
+  }
+
+  while (p < pattern.length && pattern[p] === '*') p += 1;
+  return p === pattern.length;
 }
 
 function anyMatches(globs: readonly string[], branch: string): boolean {

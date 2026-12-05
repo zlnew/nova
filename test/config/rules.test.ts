@@ -106,3 +106,15 @@ test('no source file carries a built-in branch, rule or profile list', () => {
     }
   }
 });
+
+test('a glob full of stars cannot stall the service', () => {
+  // A regex built by turning each '*' into '.*' backtracks exponentially on this pair; a
+  // glob matcher that walks the string stays bounded.
+  const pattern = `${'*a'.repeat(30)}b`;
+  const branch = 'a'.repeat(40);
+  const started = performance.now();
+  assert.equal(globMatches(pattern, branch), false);
+  assert.equal(globMatches(`${'*a'.repeat(4)}b`, 'a'.repeat(20)), false);
+  assert.equal(globMatches(`${'*a'.repeat(4)}`, 'a'.repeat(20)), true);
+  assert.ok(performance.now() - started < 500, 'glob matching is not exponential');
+});
