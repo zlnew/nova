@@ -2,9 +2,11 @@
  * Running an external command without a prompt.
  *
  * Every `git`, `ssh` and `gh` call the service makes goes through here: stdin is closed, so
- * a command that wants an answer cannot get one from a terminal, and a timeout kills it
- * rather than letting one hung connection hold the process. Nothing is written to disk and
- * the caller decides what an exit code means.
+ * a command that wants an answer cannot get one from a terminal. The command runs in its own
+ * process group and a timeout or a cancellation kills the group, so a grandchild holding the
+ * pipes — an ssh connection, a credential helper, an askpass program — cannot keep the call,
+ * or a shutdown, waiting. Nothing is written to disk and the caller decides what an exit code
+ * means.
  */
 import { spawn } from 'node:child_process';
 
@@ -31,6 +33,8 @@ export interface CommandOptions {
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_BYTES = 1024 * 1024;
+/** How long a killed group gets to let go of the pipes before they are destroyed. */
+const KILL_GRACE_MS = 250;
 
 interface Stream {
   readonly chunks: Buffer[];
@@ -67,12 +71,38 @@ export function runCommand(
       env: options.env,
       // Stdin is never a terminal and never carries an answer: a prompt cannot be served.
       stdio: ['ignore', 'pipe', 'pipe'],
+      // Its own group, so one kill takes the whole tree the command started.
+      detached: true,
     });
+
+    const settle = (code: number | null, spawnFailure: string | null): void => finish(code, spawnFailure);
+
+    // The pipes are the group's, not only the child's: when the group is gone but a survivor
+    // still holds them, the call settles anyway rather than waiting for a reader that is not
+    // coming back.
+    const dropStreams = (): void => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      settle(null, null);
+    };
+
+    /** Kills the command and everything it started, then settles even if a pipe stays open. */
+    const killTree = (): void => {
+      const pid = child.pid;
+      if (pid === undefined) return;
+      try {
+        process.kill(-pid, 'SIGKILL');
+      } catch {
+        // The group is already gone; the direct child may still need the signal.
+        child.kill('SIGKILL');
+      }
+      setTimeout(dropStreams, KILL_GRACE_MS).unref();
+    };
 
     const collect = (stream: Stream) => (chunk: Buffer): void => {
       if (stream.size + chunk.length > maxBytes) {
         failure ??= `output over ${String(maxBytes)} bytes`;
-        child.kill('SIGKILL');
+        killTree();
         return;
       }
       stream.size += chunk.length;
@@ -84,12 +114,12 @@ export function runCommand(
 
     const timer = setTimeout(() => {
       failure ??= `timed out after ${String(timeoutMs)} ms`;
-      child.kill('SIGKILL');
+      killTree();
     }, timeoutMs);
 
     const cancel = (): void => {
       failure ??= 'cancelled';
-      child.kill('SIGKILL');
+      killTree();
     };
     options.signal?.addEventListener('abort', cancel, { once: true });
 
@@ -108,8 +138,8 @@ export function runCommand(
       });
     };
 
-    child.once('error', (error: Error) => finish(null, error.message));
-    child.once('close', (code) => finish(code, null));
+    child.once('error', (error: Error) => settle(null, error.message));
+    child.once('close', (code) => settle(code, null));
   });
 }
 
