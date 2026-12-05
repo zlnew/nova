@@ -169,7 +169,7 @@ async function stop(parts: ServiceParts): Promise<void> {
   parts.guard.release();
 }
 
-function listen(server: Server, socketPath: string): Promise<void> {
+export function listen(server: Server, socketPath: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const onError = (error: NodeJS.ErrnoException): void => {
       server.removeListener('listening', onListening);
@@ -195,7 +195,14 @@ function listen(server: Server, socketPath: string): Promise<void> {
     };
     server.once('error', onError);
     server.once('listening', onListening);
-    server.listen({ path: socketPath });
+    // The path is bound inside this call. It must be born 0600: another start looking at it
+    // before it is tightened would refuse it as a socket other users could have reached.
+    const umask = process.umask(0o777 & ~SOCKET_MODE);
+    try {
+      server.listen({ path: socketPath });
+    } finally {
+      process.umask(umask);
+    }
   });
 }
 
