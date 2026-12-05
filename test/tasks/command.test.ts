@@ -7,6 +7,7 @@ import type { ServiceHandler, ServiceRequest } from '../../src/service/ops.ts';
 import { TASK_APPROVE_KIND, TASK_CANCEL_KIND } from '../../src/tasks/names.ts';
 import { taskOpHandlers } from '../../src/tasks/ops.ts';
 import type { TaskList, TaskShow } from '../../src/tasks/read.ts';
+import { loadTask } from '../../src/tasks/store.ts';
 import { memoryLogger, serviceInfo } from '../service/helpers.ts';
 import { isRefused } from '../specs/helpers.ts';
 import { taskSandbox, type TaskSandbox } from './helpers.ts';
@@ -161,13 +162,43 @@ test('FR-201.2 approving a proposed task is an owner decision that moves it to R
         context,
       );
       assert.deepEqual(Object.keys(prepared.shown.facts).sort(), [
+        'allowed_paths',
+        'depends_on',
+        'failures',
         'key',
         'maintenance_reason',
         'objective',
+        'project',
+        'repo',
+        'req_ids',
         'rule',
         'source',
+        'source_base',
+        'state',
         'target',
       ]);
+      assert.deepEqual(
+        {
+          ...prepared.shown.facts,
+          rule: undefined,
+        },
+        {
+          key: created.key,
+          state: 'PROPOSED',
+          repo: 'acme/app',
+          project: 'app',
+          objective: 'upgrade the parser',
+          maintenance_reason: 'a dependency moved',
+          req_ids: [],
+          source: 'feature/one',
+          source_base: box.feature,
+          target: 'main',
+          allowed_paths: [],
+          depends_on: [],
+          failures: 0,
+          rule: undefined,
+        },
+      );
       assert.deepEqual(prepared.shown.facts['rule'], {
         index: 3,
         source: ['feature/*'],
@@ -273,4 +304,85 @@ test('the task commands refuse a missing flag with exit 2 and an owner decision 
   captured.err = '';
   assert.equal(await main(['task', 'show'], streams, process.env), 2);
   assert.match(captured.err, /required argument key/);
+});
+
+test('an approval covers every task value that has an effect, so changing one refuses the decision', async () => {
+  const box = taskSandbox();
+  const context = contextOf(box);
+  const decisions = decisionHandlers(box.kinds);
+  const otherRepo = 'RP1111111111111111111111';
+  const run = (sql: string, ...params: Array<string | number>): void => {
+    box.db.prepare(sql).run(...params);
+  };
+  try {
+    run(
+      `INSERT INTO repos (id, project_id, local_path, gh_owner, gh_name, remote_url, account, git_identity,
+                          rights_json, access, access_cause, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ok', NULL, 'active', ?)`,
+      otherRepo,
+      box.projectId,
+      `${box.root}/other`,
+      'acme',
+      'other',
+      'git@github.com:acme/other.git',
+      'octocat',
+      'octocat <octocat@example.com>',
+      '{}',
+      box.now.toISOString(),
+    );
+
+    await inBoxEnvironment(box, async () => {
+      const dependency = box.insertTask('READY', { reqIds: [], maintenance: 'the first task' });
+
+      const mutations: Array<[string, (key: string) => void]> = [
+        ['objective', (key) => run('UPDATE tasks SET objective = ? WHERE key = ?', 'another objective', key)],
+        ['maintenance reason', (key) => run('UPDATE tasks SET maintenance_reason = ? WHERE key = ?', 'another reason', key)],
+        ['requirement ids', (key) => run('UPDATE tasks SET req_ids_json = ? WHERE key = ?', '["FR-101"]', key)],
+        ['allowed paths', (key) => run('UPDATE tasks SET allowed_paths_json = ? WHERE key = ?', '["src/**"]', key)],
+        ['source branch', (key) => run('UPDATE tasks SET source = ? WHERE key = ?', 'feature/two', key)],
+        ['source base', (key) => run('UPDATE tasks SET source_base = ? WHERE key = ?', '0'.repeat(40), key)],
+        ['target branch', (key) => run('UPDATE tasks SET target = ? WHERE key = ?', 'develop', key)],
+        ['repo', (key) => run('UPDATE tasks SET repo_id = ? WHERE key = ?', otherRepo, key)],
+        ['failures', (key) => run('UPDATE tasks SET failures = 1 WHERE key = ?', key)],
+        [
+          'a dependency',
+          (key) => {
+            const task = loadTask(box.db, key);
+            const found = loadTask(box.db, dependency);
+            run('INSERT INTO task_deps (task_id, depends_on, created_at) VALUES (?, ?, ?)', task.id, found.id, box.now.toISOString());
+          },
+        ],
+      ];
+
+      for (const [label, mutate] of mutations) {
+        const task = await box.create({ req_ids: [], maintenance_reason: 'a dependency moved' });
+        const prepared = await call<{ challenge_id: string; digest: string }>(
+          decisions,
+          request('decision.prepare', { kind: TASK_APPROVE_KIND, subject: task.key }),
+          context,
+        );
+
+        mutate(task.key);
+
+        await assert.rejects(
+          call(
+            decisions,
+            request('decision.commit', { challenge_id: prepared.challenge_id, route: 'terminal', typed: prepared.digest }),
+            context,
+          ),
+          (error: unknown) => {
+            assert.equal((error as { exitCode?: number }).exitCode, 6, `${label}: the decision is refused`);
+            return true;
+          },
+          `${label} must not be approved after it changed`,
+        );
+
+        const after = loadTask(box.db, task.key);
+        assert.equal(after.approved_decision_id, null, `${label}: nothing is recorded`);
+        assert.equal(after.state, 'PROPOSED', `${label}: the state is unchanged`);
+      }
+    });
+  } finally {
+    box.close();
+  }
 });

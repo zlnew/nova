@@ -95,6 +95,130 @@ export function anyPathMatches(globs: readonly string[], path: string): boolean 
   return globs.some((glob) => pathGlobMatches(glob, path));
 }
 
+/**
+ * The most pairs of glob states one containment check walks before it refuses.
+ *
+ * A pair of short globs settles in a few dozen; the ceiling is what turns a pathological
+ * pattern into a refusal instead of an answer nobody waited for.
+ */
+const MAX_GLOB_PAIRS = 4096;
+
+/** Stands for every character that neither glob names, so the alphabet stays finite. */
+const OTHER_CHARACTER = '\u0000';
+
+/** The set of positions one glob may be at before it has read anything. */
+function startStates(length: number): Uint8Array {
+  const states = new Uint8Array(length + 1);
+  states[0] = 1;
+  return states;
+}
+
+/** Adds the positions a star reaches by matching nothing, in one forward pass. */
+function skipStars(tokens: readonly Token[], states: Uint8Array): Uint8Array {
+  const closed = Uint8Array.from(states);
+  for (let index = 0; index < tokens.length; index += 1) {
+    if (closed[index] !== 1) continue;
+    const token = tokens[index] as Token;
+    if (token.kind === 'any' || token.kind === 'segment') closed[index + 1] = 1;
+  }
+  return closed;
+}
+
+/** Where a glob can be after one character, from a set of positions. */
+function advance(tokens: readonly Token[], states: Uint8Array, character: string): Uint8Array {
+  const moved = new Uint8Array(tokens.length + 1);
+  for (let index = 0; index < tokens.length; index += 1) {
+    if (states[index] !== 1) continue;
+    const token = tokens[index] as Token;
+    switch (token.kind) {
+      case 'character':
+        if (token.value === character) moved[index + 1] = 1;
+        break;
+      case 'one':
+        // A `?` is one character, a `/` included, so it carries the same for every one.
+        moved[index + 1] = 1;
+        break;
+      case 'segment':
+        if (character !== '/') moved[index] = 1;
+        break;
+      case 'any':
+        moved[index] = 1;
+        break;
+    }
+  }
+  return skipStars(tokens, moved);
+}
+
+/** Whether the glob has finished, which is acceptance. */
+function accepted(states: Uint8Array, tokens: readonly Token[]): boolean {
+  return states[tokens.length] === 1;
+}
+
+function statesLeft(states: Uint8Array): boolean {
+  for (const value of states) if (value === 1) return true;
+  return false;
+}
+function stateKey(states: Uint8Array): string {
+  return states.join('');
+}
+
+/**
+ * Every character either glob tells apart, plus one that neither names.
+ *
+ * Two characters that no glob in the pair mentions behave the same way for both globs, so one
+ * of them stands for all of them and the walk stays finite.
+ */
+function alphabetOf(outer: readonly Token[], inner: readonly Token[]): string[] {
+  const symbols = new Set<string>(['/', OTHER_CHARACTER]);
+  for (const token of [...outer, ...inner]) if (token.kind === 'character') symbols.add(token.value);
+  return [...symbols];
+}
+
+/**
+ * True when every path the inner glob matches is also matched by the outer one.
+ *
+ * This is containment of two languages, not a comparison of patterns: the walk carries both
+ * globs through every character they tell apart, so `src/*` does not contain `src/**` (the
+ * latter reaches `src/a/b`), `src/?` does not contain `src/*` (the latter reaches `src/ab`),
+ * and `docs/*.md` contains `docs/a.md` but not `docs/**.md`. Equal globs contain each other.
+ *
+ * The walk is a breadth-first search over pairs of position sets with a ceiling, so a pattern
+ * built to backtrack settles or refuses in bounded work. Containment that cannot be shown is
+ * refused: a caller that narrows permissions must not be handed a yes it cannot prove.
+ */
+export function pathGlobContains(outer: string, inner: string): boolean {
+  const outerTokens = tokensOf(outer);
+  const innerTokens = tokensOf(inner);
+  const symbols = alphabetOf(outerTokens, innerTokens);
+
+  const seen = new Set<string>();
+  let wave: Array<[Uint8Array, Uint8Array]> = [
+    [skipStars(innerTokens, startStates(innerTokens.length)), skipStars(outerTokens, startStates(outerTokens.length))],
+  ];
+
+  while (wave.length > 0) {
+    const next: Array<[Uint8Array, Uint8Array]> = [];
+    for (const [innerStates, outerStates] of wave) {
+      const key = `${stateKey(innerStates)}|${stateKey(outerStates)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (seen.size > MAX_GLOB_PAIRS) return false;
+
+      // A string the inner glob accepts and the outer one does not is the whole counter-example.
+      if (accepted(innerStates, innerTokens) && !accepted(outerStates, outerTokens)) return false;
+
+      for (const symbol of symbols) {
+        const innerNext = advance(innerTokens, innerStates, symbol);
+        if (!statesLeft(innerNext)) continue;
+        next.push([innerNext, advance(outerTokens, outerStates, symbol)]);
+      }
+    }
+    wave = next;
+  }
+
+  return true;
+}
+
 function segmentsOf(path: string): string[] {
   return path.split('/').filter((segment) => segment !== '' && segment !== '.');
 }

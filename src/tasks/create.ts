@@ -27,7 +27,7 @@ import { GIT_NO_PROMPT_ARGS, remoteGitEnv } from '../github/access.ts';
 import { resolveRepo } from '../registry/store.ts';
 import type { ProjectRow, RepoRow } from '../registry/types.ts';
 import { approvedRequirementIds } from '../specs/approved.ts';
-import { pathGlobMatches } from '../specs/paths.ts';
+import { pathGlobContains } from '../specs/paths.ts';
 import { withTx } from '../store/db.ts';
 import { ulid } from '../store/id.ts';
 import { appendTransitionEvent, settleReady, type TransitionBy } from './states.ts';
@@ -88,6 +88,57 @@ function listed(values: readonly string[]): string[] {
     items.push(trimmed);
   }
   return items;
+}
+
+/** Characters git refuses anywhere in a reference name. */
+const REFUSED_CHARACTERS = new Set([' ', '~', '^', ':', '?', '*', '[', '\\']);
+
+/**
+ * What is wrong with a branch name, or null when nothing is.
+ *
+ * These are the rules `git check-ref-format --branch` applies: no empty name, no name starting
+ * with `-`, not `HEAD`, no control character and none of space, `~`, `^`, `:`, `?`, `*`, `[`
+ * or a backslash, no `..`, no `@{`, no leading or trailing `/`, no empty path element, no
+ * element starting with `.` or ending with `.lock`, and no trailing `.`. A source branch may
+ * not exist yet, but it still has to be a name a branch can have.
+ */
+export function branchProblem(name: string): string | null {
+  if (name === '') return 'it is empty';
+  if (name.startsWith('-')) return 'it starts with "-"';
+  if (name === 'HEAD') return 'HEAD is not a branch name';
+  for (const character of name) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f) return 'it holds a control character';
+    if (REFUSED_CHARACTERS.has(character)) return `it holds "${character}"`;
+  }
+  if (name.includes('..')) return 'it holds ".."';
+  if (name.includes('@{')) return 'it holds "@{"';
+  if (name.includes('//')) return 'it holds an empty path element';
+  if (name.startsWith('/') || name.endsWith('/')) return 'it starts or ends with "/"';
+  if (name.endsWith('.')) return 'it ends with "."';
+  for (const component of name.split('/')) {
+    if (component.startsWith('.')) return 'an element of it starts with "."';
+    if (component.endsWith('.lock')) return 'an element of it ends with ".lock"';
+  }
+  return null;
+}
+
+/**
+ * A branch name as the client wrote it, or a refusal naming the field.
+ *
+ * The source branch may not exist on the remote yet; the target must (checked against the
+ * remote below), but neither has to be a name git could not make a branch of.
+ */
+function branchName(value: string, field: 'source' | 'target'): string {
+  const name = text(value, field);
+  const problem = branchProblem(name);
+  if (problem !== null) {
+    throw refusedError(
+      `--${field} ${name} is not a branch name: ${problem}.`,
+      'Name the branch the way git does, such as "feature/parser" or "release/1.0".',
+    );
+  }
+  return name;
 }
 
 /**
@@ -175,8 +226,10 @@ function resolveTarget(db: DatabaseSync, input: CreateTaskInput): { repo: RepoRo
 /**
  * The allowed paths against the profile the repo's first matching rule names.
  *
- * A task may narrow what it touches, never widen it: each of its globs must be equal to, or
- * matched by, one glob of that profile. A profile that allows every path restricts nothing.
+ * A task may narrow what it touches, never widen it: each of its globs must name only paths
+ * that one glob of that profile also names, so `src/**` is refused under a profile glob of
+ * `src/*`, and `src/?` is refused under `src/*`. Containment that cannot be shown is refused
+ * rather than assumed. A profile that allows every path restricts nothing.
  */
 function checkAllowedPaths(
   db: DatabaseSync,
@@ -209,7 +262,7 @@ function checkAllowedPaths(
   if (restriction === null) return;
 
   for (const glob of allowedPaths) {
-    if (restriction.some((pattern) => pathGlobMatches(pattern, glob))) continue;
+    if (restriction.some((pattern) => pathGlobContains(pattern, glob))) continue;
     throw refusedError(
       `--allow ${glob} is not inside the allowed paths of profile "${rule.profile}" (${project.slug}).`,
       restriction.length === 0
@@ -256,8 +309,8 @@ function nextKey(db: DatabaseSync, project: ProjectRow): string {
 export async function createTask(db: DatabaseSync, input: CreateTaskInput): Promise<TaskRow> {
   const now = input.now ?? new Date();
   const objective = text(input.objective, 'objective');
-  const source = text(input.source, 'source');
-  const target = text(input.target, 'target');
+  const source = branchName(input.source, 'source');
+  const target = branchName(input.target, 'target');
   if (source === target) {
     throw refusedError(
       `--source and --target name the same branch (${source}).`,

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { branchProblem } from '../../src/tasks/create.ts';
 import { loadTask } from '../../src/tasks/store.ts';
 import { transition } from '../../src/tasks/states.ts';
 import { TASK_APPROVE_KIND } from '../../src/tasks/names.ts';
@@ -185,3 +187,128 @@ test('FR-202.2 creating a task records the transition from no state with its act
     box.close();
   }
 });
+
+/** The three profiles the sandbox config declares, with the standard one's paths replaced. */
+function profilesWith(standard: readonly string[]): Record<string, unknown> {
+  return {
+    standard: { checks: [], owner_review: false, allowed_paths: [...standard] },
+    narrow: { checks: [], owner_review: false, allowed_paths: ['src/core/**'] },
+    open: { checks: [], owner_review: false },
+  };
+}
+
+test('FR-201.4 a task glob is accepted only when a profile glob matches every path it can match', async () => {
+  const box = taskSandbox();
+  try {
+    const cases: ReadonlyArray<readonly [allowed: readonly string[], task: string, accepted: boolean]> = [
+      // A `**` in the task glob needs one in the profile.
+      [['src/*'], 'src/**', false],
+      // A `*` needs `*` or `**`: one character is not one run of them.
+      [['src/?'], 'src/*', false],
+      // A `**` in the task glob crosses a folder the profile glob cannot.
+      [['docs/*.md'], 'docs/**.md', false],
+      [['docs/*.md'], 'docs/a/b.md', false],
+      [['src/core/*'], 'src/core/**', false],
+      // Equal globs, and a task that only narrows.
+      [['src/*'], 'src/*', true],
+      [['src/**'], 'src/core/db.ts', true],
+      [['src/**'], 'src/*.ts', true],
+      [['src/**'], 'src/core/**', true],
+      [['src/?'], 'src/a', true],
+      [['docs/*.md'], 'docs/a.md', true],
+    ];
+
+    for (const [allowed, task, accepted] of cases) {
+      box.approveConfig({ profiles: profilesWith(allowed) });
+      const created = await box
+        .create({ allowed_paths: [task] })
+        .then((result) => result)
+        .catch((error: unknown) => error);
+      if (accepted) {
+        assert.deepEqual([...(created as { allowed_paths: readonly string[] }).allowed_paths], [task], `${allowed} allows ${task}`);
+      } else {
+        assert.ok(isRefused(created), `${allowed} must not allow ${task}`);
+        assert.match((created as Error).message, /--allow /);
+      }
+    }
+  } finally {
+    box.close();
+  }
+});
+
+test('a source or target that is not a branch name is refused, and the field is named', async () => {
+  const box = taskSandbox();
+  try {
+    for (const [field, input] of [
+      ['source', { source: '-x' }],
+      ['source', { source: 'bad name' }],
+      ['source', { source: 'x.lock' }],
+      ['target', { target: 'a..b' }],
+      ['target', { target: 'HEAD' }],
+      ['target', { target: 'x@{y}' }],
+    ] as Array<[string, Record<string, unknown>]>) {
+      await assert.rejects(box.create(input), (error: unknown) => {
+        assert.ok(isRefused(error), `${field} ${String(input[field])} must be refused`);
+        assert.match((error as Error).message, new RegExp(`--${field} `));
+        return true;
+      });
+      assert.equal(count(box.db, 'tasks'), 0);
+    }
+  } finally {
+    box.close();
+  }
+});
+
+test('branch names are validated the way git validates them', () => {
+  const names = [
+    'main',
+    'develop',
+    'feature/x',
+    'release/1.0',
+    'x/y/z',
+    'x-',
+    'x/-y',
+    'x@',
+    'x@}y',
+    '@',
+    'refs/heads/x',
+    'x/lock',
+    'é/x',
+    '-x',
+    '.x',
+    'x.lock',
+    'x/y.lock',
+    'x..y',
+    'x.',
+    'x/',
+    '/x',
+    'a//b',
+    'x/.hidden',
+    'x@{y}',
+    'x@{',
+    'x y',
+    'x~y',
+    'x^y',
+    'x:y',
+    'x?y',
+    'x*y',
+    'x[y',
+    'x\\y',
+    'HEAD',
+    '',
+  ];
+
+  for (const name of names) {
+    assert.equal(branchProblem(name) === null, gitAcceptsBranch(name), `branch name ${JSON.stringify(name)}`);
+  }
+});
+
+/** What `git check-ref-format --branch` says, which is the rule a branch name has to meet. */
+function gitAcceptsBranch(name: string): boolean {
+  try {
+    execFileSync('git', ['check-ref-format', '--branch', name], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}

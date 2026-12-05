@@ -14,12 +14,12 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
 import { matchRule } from '../config/rules.ts';
-import { refusedError } from '../core/errors.ts';
+import { internalError, refusedError } from '../core/errors.ts';
 import type { CommittedDecision, DecisionEnv, DecisionKind, DecisionValues } from '../decisions/kinds.ts';
 import { TASK_CANCEL_KIND, TASK_APPROVE_KIND } from './names.ts';
 import { prUrlOf } from './read.ts';
 import { isAllowedTransition, settleReady, transition } from './states.ts';
-import { loadTask, type TaskRow } from './store.ts';
+import { dependencyKeysOf, loadTask, type TaskRow } from './store.ts';
 
 /** The rule a task's branches match, as the owner reads it, or null while nothing is approved. */
 function ruleFacts(db: DatabaseSync, env: DecisionEnv, task: TaskRow): DecisionValues | null {
@@ -36,7 +36,27 @@ function ruleFacts(db: DatabaseSync, env: DecisionEnv, task: TaskRow): DecisionV
   };
 }
 
-/** Everything the owner is shown before approving a task. */
+/** The repo and project a task hangs from, as the owner reads them. */
+function ownerOf(db: DatabaseSync, task: TaskRow): { repo: string; project: string } {
+  const row = db
+    .prepare(
+      `SELECT r.gh_owner AS gh_owner, r.gh_name AS gh_name, p.slug AS slug
+         FROM repos r JOIN projects p ON p.id = r.project_id
+        WHERE r.id = ?`,
+    )
+    .get(task.repo_id) as Record<string, unknown> | undefined;
+  if (row === undefined) throw internalError('a task points at a repo that does not exist');
+  return { repo: `${String(row['gh_owner'])}/${String(row['gh_name'])}`, project: String(row['slug']) };
+}
+
+/**
+ * Everything the owner is shown before approving a task.
+ *
+ * Every value of the task that has an effect is here, because what is shown is also what the
+ * digest covers: a task that moved between the challenge and the commit is refused rather than
+ * approved on a fact the owner never saw. The repo, the branches, the requirements, the paths
+ * and the dependencies a task carries all change what it may do, so all of them are shown.
+ */
 export function approvalFacts(db: DatabaseSync, key: string, _input: DecisionValues | undefined, env: DecisionEnv): DecisionValues {
   const task = loadTask(db, key);
   if (task.state !== 'PROPOSED') {
@@ -45,12 +65,21 @@ export function approvalFacts(db: DatabaseSync, key: string, _input: DecisionVal
       'Only a PROPOSED task waits for the owner: one citing approved requirement ids starts by itself.',
     );
   }
+  const owner = ownerOf(db, task);
   return {
     key: task.key,
+    state: task.state,
+    repo: owner.repo,
+    project: owner.project,
     objective: task.objective,
     maintenance_reason: task.maintenance_reason,
+    req_ids: [...task.req_ids],
     source: task.source,
+    source_base: task.source_base,
     target: task.target,
+    allowed_paths: [...task.allowed_paths],
+    depends_on: dependencyKeysOf(db, task.id),
+    failures: task.failures,
     rule: ruleFacts(db, env, task),
   };
 }
