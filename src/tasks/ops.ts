@@ -1,0 +1,100 @@
+/**
+ * The service operations of tasks.
+ *
+ * Creating a task is one op, so the command line and any other client go through the same
+ * validation and the same event. Listing and showing are reads. Approval and cancellation are
+ * owner decisions, so they are not here: they are prepared and committed through the decision
+ * machinery, which only an interactive terminal reaches.
+ */
+import { usageError } from '../core/errors.ts';
+import { envOf } from '../decisions/ops.ts';
+import type { ServiceHandler, ServiceRequest } from '../service/ops.ts';
+import { createTask } from './create.ts';
+import { listTasks, showTask } from './read.ts';
+
+type Body = Record<string, unknown>;
+
+function bodyOf(request: ServiceRequest): Body {
+  const value = request.body;
+  if (value === null || value === undefined) return {};
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw usageError(`The ${request.op} body must be a JSON object.`, 'Send one JSON object, or no body.');
+  }
+  return value as Body;
+}
+
+function text(body: Body, name: string): string | undefined {
+  const value = body[name];
+  return typeof value === 'string' && value.trim() !== '' ? value : undefined;
+}
+
+/** A field the op cannot answer without. */
+function requiredText(body: Body, name: string, op: string): string {
+  const value = text(body, name);
+  if (value === undefined) {
+    throw usageError(`The ${op} body needs "${name}".`, 'This is a client bug: the command must send the field.');
+  }
+  return value;
+}
+
+/** A list field: an array of strings, or a single string. */
+function list(body: Body, name: string, op: string): string[] {
+  const value = body[name];
+  if (value === undefined || value === null) return [];
+  const entries = Array.isArray(value) ? value : [value];
+  for (const entry of entries) {
+    if (typeof entry !== 'string') {
+      throw usageError(`The ${op} body field "${name}" must be a list of strings.`, 'This is a client bug: send strings.');
+    }
+  }
+  return entries as string[];
+}
+
+/** Who caused the change, as the event records it. */
+function actorOf(request: ServiceRequest): string {
+  return request.client === 'mcp' ? 'agent:nova' : 'owner';
+}
+
+/** How the change arrived, as the event records it. */
+function routeOf(request: ServiceRequest): string {
+  return request.client === 'mcp' ? 'mcp' : 'terminal';
+}
+
+export const taskOpHandlers: Record<string, ServiceHandler> = {
+  'task.create': async (request, context) => {
+    const body = bodyOf(request);
+    const created = await createTask(context.db, {
+      project: text(body, 'project'),
+      repo: text(body, 'repo'),
+      cwd: text(body, 'cwd') ?? process.cwd(),
+      objective: requiredText(body, 'objective', request.op),
+      req_ids: list(body, 'req_ids', request.op),
+      maintenance_reason: text(body, 'maintenance_reason'),
+      source: requiredText(body, 'source', request.op),
+      target: requiredText(body, 'target', request.op),
+      depends_on: list(body, 'depends_on', request.op),
+      allowed_paths: list(body, 'allowed_paths', request.op),
+      actor: actorOf(request),
+      route: routeOf(request),
+      env: envOf(context),
+      git: { env: process.env },
+    });
+    return { key: created.key, state: created.state };
+  },
+
+  'task.list': (request, context) => {
+    const body = bodyOf(request);
+    return {
+      tasks: listTasks(context.db, {
+        state: text(body, 'state'),
+        ready: body['ready'] === true,
+        project: text(body, 'project'),
+      }),
+    };
+  },
+
+  'task.show': (request, context) => {
+    const body = bodyOf(request);
+    return showTask(context.db, requiredText(body, 'key', request.op));
+  },
+};

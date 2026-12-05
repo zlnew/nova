@@ -28,6 +28,7 @@ import { buildStatus } from './status.ts';
 import { registryOpHandlers } from '../registry/ops.ts';
 import { configOpHandlers } from '../config/ops.ts';
 import { specOpHandlers } from '../specs/ops.ts';
+import { taskOpHandlers } from '../tasks/ops.ts';
 
 export interface StartServiceOptions {
   /** Defaults to the layout resolved from `env`. */
@@ -120,6 +121,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       ...configOpHandlers,
       ...passphraseHandlers(),
       ...specOpHandlers,
+      ...taskOpHandlers,
     });
     for (const [op, handler] of Object.entries(options.handlers ?? {})) ops.register(op, handler);
 

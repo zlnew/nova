@@ -14,6 +14,7 @@ import { serveModule } from './serve.ts';
 import { specModule } from './spec.ts';
 import { statusModule } from './status.ts';
 import { targetModule } from './target.ts';
+import { taskModule } from './task.ts';
 import { workspaceModule } from './workspace.ts';
 import { passphraseModule } from './passphrase.ts';
 import type { CommandModule } from '../types.ts';
@@ -30,6 +31,7 @@ export const COMMAND_MODULES: readonly CommandModule[] = [
   passphraseModule,
   specModule,
   targetModule,
+  taskModule,
 ];
 
 export function findModule(name: string): CommandModule | undefined {

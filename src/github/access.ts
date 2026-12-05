@@ -125,11 +125,20 @@ export async function checkAccess(target: AccessTarget, deps: AccessDeps): Promi
   };
 }
 
+/** What a git call that reaches the remote needs to run without a prompt. */
+export interface GitCallDeps {
+  readonly env: NodeJS.ProcessEnv;
+  /** Milliseconds one command may take; defaults to ten seconds. */
+  readonly timeoutMs?: number | undefined;
+  /** Cancels a call that is still running. */
+  readonly signal?: AbortSignal | undefined;
+}
+
 /**
  * The SSH command the clone itself would use, in git's own order of precedence, so that a
  * clone which picks its key this way is checked with that key.
  */
-async function cloneSshCommand(localPath: string, deps: AccessDeps): Promise<string> {
+export async function cloneSshCommand(localPath: string, deps: GitCallDeps): Promise<string> {
   const fromEnv = deps.env['GIT_SSH_COMMAND'];
   if (fromEnv) return batched(fromEnv);
 
@@ -147,6 +156,14 @@ async function cloneSshCommand(localPath: string, deps: AccessDeps): Promise<str
 
   const program = deps.env['GIT_SSH'];
   return batched(program ? `'${program.replaceAll("'", `'\\''`)}'` : 'ssh');
+}
+
+/**
+ * The environment every git call that reaches the remote gets: no prompt, and the SSH command
+ * the clone itself would use, so a call made on the owner's behalf uses the owner's key.
+ */
+export async function remoteGitEnv(localPath: string, deps: GitCallDeps): Promise<NodeJS.ProcessEnv> {
+  return { ...gitEnv(deps.env), GIT_SSH_COMMAND: await cloneSshCommand(localPath, deps) };
 }
 
 async function checkGit(target: AccessTarget, deps: AccessDeps): Promise<GitHalf> {

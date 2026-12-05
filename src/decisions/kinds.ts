@@ -21,6 +21,7 @@ import { isOpName } from '../service/ops.ts';
 import { configApproveKind } from '../config/kind.ts';
 import { passphraseResetKind } from '../ui/passphrase.ts';
 import { specApproveKind } from '../specs/kind.ts';
+import { taskApproveKind, taskCancelKind } from '../tasks/kind.ts';
 
 /** An object of JSON values: what a shown document and an input are made of. */
 export type DecisionValues = Record<string, unknown>;
@@ -134,4 +135,6 @@ export const BUILT_IN_DECISION_KINDS: readonly DecisionKind[] = [
   configApproveKind,
   passphraseResetKind,
   specApproveKind,
+  taskApproveKind,
+  taskCancelKind,
 ];
