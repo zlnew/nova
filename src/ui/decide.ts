@@ -91,7 +91,7 @@ export function submitUiDecision(deps: UiDecisionDeps, request: UiDecisionReques
   }
 
   if (!verifyPassphrase(secret, request.passphrase)) {
-    const recorded = withTx(deps.db, (tx) => recordFailedAttempt(tx, request.now));
+    const recorded = withTx(deps.db, (tx) => recordFailedAttempt(tx, request.now).recent);
     recordAttempt(deps, request, 'wrong', recorded);
     throw decisionRefusedError(
       'That is not the passphrase that was set.',

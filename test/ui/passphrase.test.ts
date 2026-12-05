@@ -23,6 +23,7 @@ import {
   passphraseResetKind,
   readSecret,
   recordFailedAttempt,
+  setPassphrase,
   verifyPassphrase,
 } from '../../src/ui/passphrase.ts';
 import { childEnv } from '../process/helpers.ts';
@@ -303,6 +304,38 @@ test('FR-801.2 a passphrase reset cannot be decided through the UI route', () =>
       (error: unknown) => (error as { exitCode?: number }).exitCode === 6,
     );
     assert.equal(Number(db.prepare('SELECT COUNT(*) AS total FROM decisions').get()?.['total'] ?? 0), 0);
+  } finally {
+    db.close();
+  }
+});
+
+/** A memory database with one passphrase set, for the arithmetic of the lockout. */
+function secretDatabase(at: Date): ReturnType<typeof openDatabase> {
+  const db = openDatabase(':memory:');
+  setPassphrase(db, { next: FIRST, now: at });
+  return db;
+}
+
+const BASE = new Date('2026-12-05T09:00:00.000Z');
+const minute = (n: number): Date => new Date(BASE.getTime() + n * 60 * 1000);
+
+test('NFR-03.4 the lockout lasts ten minutes from the wrong passphrase that reaches the threshold', () => {
+  const db = secretDatabase(BASE);
+  try {
+    // Four spread out, then the fifth almost ten minutes later: the threshold is only reached
+    // by the last one, so the lock has to run from there.
+    for (const attempt of [0, 1, 2, 3, 9.5]) recordFailedAttempt(db, minute(attempt));
+
+    const secret = readSecret(db);
+    assert.ok(secret !== undefined);
+    assert.equal(secret.failedAttempts.length, 5);
+
+    const at105 = lockoutOf(secret, minute(10.5));
+    assert.equal(at105.locked, true, 'the oldest attempt leaving the window does not end the lock');
+    assert.equal(at105.until, minute(19.5).toISOString());
+    assert.equal(lockoutOf(secret, minute(19.4)).locked, true, 'still locked a moment before ten minutes');
+    assert.equal(lockoutOf(secret, minute(19.5)).locked, false, 'open ten minutes after the fifth attempt');
+    assert.equal(lockoutOf(secret, minute(19.51)).locked, false);
   } finally {
     db.close();
   }

@@ -53,6 +53,8 @@ export interface SecretRecord {
   readonly p: number;
   /** Instants of the wrong passphrases the lockout counts, oldest first. */
   readonly failedAttempts: readonly string[];
+  /** When the persisted lockout lifts, or null when there is none. */
+  readonly lockedUntil: string | null;
   /** When the stored hash was written. */
   readonly createdAt: string;
 }
@@ -135,35 +137,71 @@ export function verifyPassphrase(secret: SecretRecord, candidate: string): boole
   }
 }
 
-/** Every instant of the stored list, oldest first, ignoring damaged members. */
-function attemptsOf(text: string): string[] {
+/**
+ * The attempt list and the lock end, as one stored document.
+ *
+ * The lock end is stored beside the attempts because it cannot be derived from them: attempts
+ * spread over the window reach the threshold late, and a lock recomputed from the window would
+ * end when the oldest attempt leaves it, seconds after it began.
+ */
+interface AttemptState {
+  readonly attempts: readonly string[];
+  readonly lockedUntil: string | null;
+}
+
+/** The stored state, reading a bare array as "attempts only, no lock". */
+function attemptStateOf(text: string): AttemptState {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    return [];
+    return { attempts: [], lockedUntil: null };
   }
-  if (!Array.isArray(parsed)) return [];
-  return parsed.filter((entry): entry is string => typeof entry === 'string').sort();
+  if (Array.isArray(parsed)) {
+    return { attempts: instantsOf(parsed), lockedUntil: null };
+  }
+  if (typeof parsed !== 'object' || parsed === null) return { attempts: [], lockedUntil: null };
+  const record = parsed as { attempts?: unknown; locked_until?: unknown };
+  return {
+    attempts: instantsOf(record.attempts),
+    lockedUntil: typeof record.locked_until === 'string' ? record.locked_until : null,
+  };
+}
+
+/** The instants of a stored list, oldest first, ignoring damaged members. */
+function instantsOf(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((entry): entry is string => typeof entry === 'string').sort();
+}
+
+function attemptStateJson(attempts: readonly string[], lockedUntil: string | null): string {
+  return JSON.stringify({ attempts, locked_until: lockedUntil });
 }
 
 /** The stored secret, or undefined when the owner has not set one. */
 export function readSecret(db: DatabaseSync): SecretRecord | undefined {
   const row = db.prepare('SELECT * FROM owner_secret WHERE id = 1').get();
   if (row === undefined) return undefined;
+  const state = attemptStateOf(String(row['failed_attempts_json'] ?? '[]'));
   return {
     salt: String(row['salt']),
     hash: String(row['hash']),
     n: Number(row['n']),
     r: Number(row['r']),
     p: Number(row['p']),
-    failedAttempts: attemptsOf(String(row['failed_attempts_json'] ?? '[]')),
+    failedAttempts: state.attempts,
+    lockedUntil: state.lockedUntil,
     createdAt: String(row['created_at']),
   };
 }
 
 /** Writes the secret row, replacing whatever it held. */
-function writeSecret(db: DatabaseSync, material: SecretMaterial, failures: readonly string[], at: string): void {
+function writeSecret(
+  db: DatabaseSync,
+  material: SecretMaterial,
+  state: AttemptState,
+  at: string,
+): void {
   db.prepare(
     `INSERT INTO owner_secret (id, salt, hash, n, r, p, failed_attempts_json, created_at)
      VALUES (1, ?, ?, ?, ?, ?, ?, ?)
@@ -175,7 +213,15 @@ function writeSecret(db: DatabaseSync, material: SecretMaterial, failures: reado
        p = excluded.p,
        failed_attempts_json = excluded.failed_attempts_json,
        created_at = excluded.created_at`,
-  ).run(material.salt, material.hash, material.n, material.r, material.p, JSON.stringify(failures), at);
+  ).run(
+    material.salt,
+    material.hash,
+    material.n,
+    material.r,
+    material.p,
+    attemptStateJson(state.attempts, state.lockedUntil),
+    at,
+  );
 }
 
 /** Attempts inside the lockout window ending at `now`. */
@@ -187,33 +233,54 @@ function recentAttempts(attempts: readonly string[], now: Date): string[] {
   });
 }
 
-/** The lockout `now` sees: the threshold reached inside the window refuses for ten minutes. */
+/** The lockout `now` sees: the persisted end, and how many attempts the window holds. */
 export function lockoutOf(secret: SecretRecord | undefined, now: Date): Lockout {
   if (secret === undefined) return { locked: false, until: null, recent: 0 };
-  const recent = recentAttempts(secret.failedAttempts, now);
-  if (recent.length < LOCKOUT_THRESHOLD) return { locked: false, until: null, recent: recent.length };
-  const reached = Date.parse(recent[LOCKOUT_THRESHOLD - 1] as string);
-  const until = new Date(reached + LOCKOUT_MS);
-  return { locked: now.getTime() < until.getTime(), until: until.toISOString(), recent: recent.length };
+  const recent = recentAttempts(secret.failedAttempts, now).length;
+  const until = secret.lockedUntil;
+  if (until === null) return { locked: false, until: null, recent };
+  const end = Date.parse(until);
+  if (!Number.isFinite(end) || now.getTime() >= end) return { locked: false, until: null, recent };
+  return { locked: true, until, recent };
+}
+
+/** What one recorded attempt leaves behind. */
+export interface RecordedAttempt {
+  /** Wrong passphrases inside the window, this one included. */
+  readonly recent: number;
+  /** When the lockout now lifts, or null when it did not start. */
+  readonly lockedUntil: string | null;
 }
 
 /**
- * Records one wrong passphrase against the lockout and returns the count now inside the
- * window. Attempts older than the window are dropped, so the list never grows without bound.
+ * Records one wrong passphrase against the lockout, and writes the lock end when this attempt
+ * is the one that reaches the threshold.
+ *
+ * Attempts older than the window are dropped, so the list never grows without bound. An
+ * attempt refused *because* of the lockout never reaches here: it verified nothing, so it
+ * cannot extend the lock, which always lasts the full ten minutes from the attempt that set it.
  */
-export function recordFailedAttempt(db: DatabaseSync, now: Date): number {
+export function recordFailedAttempt(db: DatabaseSync, now: Date): RecordedAttempt {
   const secret = readSecret(db);
   if (secret === undefined) {
     throw internalError('A passphrase attempt was recorded before any passphrase was set.');
   }
-  const kept = [...recentAttempts(secret.failedAttempts, now), now.toISOString()];
-  db.prepare('UPDATE owner_secret SET failed_attempts_json = ? WHERE id = 1').run(JSON.stringify(kept));
-  return kept.length;
+
+  const attempts = [...recentAttempts(secret.failedAttempts, now), now.toISOString()];
+  const existing = secret.lockedUntil === null ? null : Date.parse(secret.lockedUntil);
+  const reached = attempts.length >= LOCKOUT_THRESHOLD;
+  const expired = existing === null || !Number.isFinite(existing) || existing <= now.getTime();
+  const lockedUntil = reached && expired ? new Date(now.getTime() + LOCKOUT_MS).toISOString() : secret.lockedUntil;
+
+  db.prepare('UPDATE owner_secret SET failed_attempts_json = ? WHERE id = 1').run(
+    attemptStateJson(attempts, lockedUntil),
+  );
+  return { recent: attempts.length, lockedUntil };
 }
 
 /** Empties the lockout without touching the stored hash. */
 export function clearFailedAttempts(db: DatabaseSync): void {
-  db.prepare('UPDATE owner_secret SET failed_attempts_json = ? WHERE id = 1').run('[]');
+  db.prepare('UPDATE owner_secret SET failed_attempts_json = ? WHERE id = 1').run(attemptStateJson([], null));
 }
 
 /** How a passphrase came to be set. */
@@ -308,7 +375,7 @@ export function setPassphrase(db: DatabaseSync, request: SetPassphraseRequest): 
       via = 'current';
     }
 
-    writeSecret(tx, hashPassphrase(next), [], at);
+    writeSecret(tx, hashPassphrase(next), { attempts: [], lockedUntil: null }, at);
     appendEvent(tx, {
       actor: 'owner',
       route: 'terminal',
