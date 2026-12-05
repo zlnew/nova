@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { configText } from '../config/helpers.ts';
 import type { StatusPayload } from '../../src/service/status.ts';
 import { adminOf, listTargets, refreshTargets, type TargetRow } from '../../src/registry/targets.ts';
 import { appFake } from '../access/helpers.ts';
 import { ADMINS_BYPASS, PROTECTED, RULESET_STRICT } from '../fake/fixtures.ts';
-import { runNova, sandbox, startService } from '../process/helpers.ts';
+import { runNova, sandbox, startService, waitFor } from '../process/helpers.ts';
 import { cloneWithRemote } from '../registry/helpers.ts';
 import { approveInTerminal, seedBranches, targetSandbox } from './helpers.ts';
 
@@ -110,11 +111,15 @@ test('FR-610.1 nova target list reads classic protection and rulesets and shows 
   }
 });
 
-test('FR-610.1 a repo whose GitHub access failed is not called and keeps the level it last read', async () => {
+test('FR-610.1 a repo whose GitHub access failed is not called and its targets become L0 unreadable', async () => {
   const box = await targetSandbox({
     branches: ['develop'],
     protection: PROTECTED,
   });
+  const changes = (): Array<Record<string, unknown>> =>
+    box.db
+      .prepare("SELECT data_json FROM events WHERE type = 'target.trust_changed' ORDER BY seq")
+      .all() as Array<Record<string, unknown>>;
   try {
     box.approve(
       configText({
@@ -127,18 +132,188 @@ test('FR-610.1 a repo whose GitHub access failed is not called and keeps the lev
       [['develop', 'L1']],
     );
 
-    // The token stops working: the repo pauses, and the protection GitHub would now report is
-    // no longer read. A paused repo is never called, so the stored level stands.
-    box.db.prepare("UPDATE repos SET access = 'api_failed', access_cause = ? WHERE id = ?").run('the token was refused', box.repoId);
+    // The token stops working: the repo pauses. The protection that could once be read can
+    // no longer be, so the target says so instead of repeating an old L1.
+    box.db
+      .prepare("UPDATE repos SET access = 'api_failed', access_cause = ? WHERE id = ?")
+      .run('the token for "octocat" was refused (401)', box.repoId);
     box.fake.state.repos.get('acme/app')?.protection.delete('develop');
     const before = box.fake.requests.length;
 
     const paused = await refreshTargets(box.db, box.gate(), { actor: 'service', route: 'service' });
     assert.equal(box.fake.requests.length, before);
-    assert.deepEqual(
-      paused.map((target) => [target.branch, target.trust, target.reason]),
-      [['develop', 'L1', first[0]?.reason ?? '']],
+    assert.equal(paused.length, 1);
+    assert.equal(paused[0]?.trust, 'L0');
+    assert.match(paused[0]?.reason ?? '', /^unreadable \(.*access/);
+    assert.match(paused[0]?.reason ?? '', /401/);
+    assert.equal(changes().length, 2);
+    assert.match(String(changes()[1]?.['data_json']), /unreadable/);
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-610.1 the access check that pauses a repo turns its targets L0 without a target read', async () => {
+  const box = sandbox();
+  const { fake, env } = await appFake(box.root, 'octocat');
+  const repo = fake.state.repos.get('acme/app');
+  assert.ok(repo !== undefined);
+  repo.protect('develop', PROTECTED);
+  const clone = cloneWithRemote(box.root, 'app', 'git@github.com:acme/app.git');
+  seedBranches(box.root, 'app', ['develop']);
+  const workspaceDir = box.path('personal');
+  mkdirSync(workspaceDir);
+
+  // A short poll cycle, so the access re-check runs inside the test.
+  const polled = { ...env, NOVA_POLL_MS: '100' };
+  const service = await startService(box.home, { env: polled });
+  try {
+    const steps = [
+      ['workspace', 'add', workspaceDir, '--name', 'personal', '--json'],
+      ['project', 'add', 'app', '--workspace', 'personal', '--json'],
+      ['repo', 'add', clone, '--project', 'app', '--account', 'octocat', '--json'],
+    ] as const;
+    for (const args of steps) {
+      const run = await runNova(box.home, args, { env: polled });
+      assert.equal(run.code, 0, run.stderr);
+    }
+    writeFileSync(
+      `${clone}/nova.yaml`,
+      configText({
+        rules: [{ source: 'feature/*', target: 'develop', merger: 'nova', profile: 'standard', method: 'squash' }],
+      }),
     );
+    const approved = await approveInTerminal(clone, box.home, polled);
+    assert.equal(approved.code, 0, approved.output);
+    assert.deepEqual(
+      dataOf<TargetRow[]>(await runNova(box.home, ['target', 'list', '--json'], { env: polled })).map((target) => target.trust),
+      ['L1'],
+    );
+
+    // Every token is refused from now on. Nothing asks for a target again: the access check
+    // alone has to turn the stored level into an unreadable one.
+    const protectionReads = (): number =>
+      fake.requests.filter((request) => request.path.includes('/protection') || request.path.includes('/rules')).length;
+    const readsBefore = protectionReads();
+    fake.state.accounts.clear();
+
+    let seen: StatusPayload | undefined;
+    await waitFor(
+      async () => {
+        const status = dataOf<StatusPayload>(await runNova(box.home, ['status', '--json'], { env: polled }));
+        seen = status;
+        return status.repos[0]?.access !== 'ok' && status.targets[0]?.trust === 'L0';
+      },
+      20_000,
+      'the paused repo to make its target L0',
+    );
+    assert.equal(protectionReads(), readsBefore);
+    assert.match(seen?.targets[0]?.reason ?? '', /^unreadable \(.*(access|401)/);
+  } finally {
+    await service.stop();
+    await fake.close();
+    box.dispose();
+  }
+});
+
+test('FR-610.1 a clone whose remote cannot be listed turns its targets L0 unreadable', async () => {
+  const box = await targetSandbox({ branches: ['develop'], protection: PROTECTED });
+  try {
+    box.approve(
+      configText({
+        rules: [{ source: 'feature/*', target: 'develop', merger: 'nova', profile: 'standard', method: 'squash' }],
+      }),
+    );
+    assert.deepEqual(
+      (await refreshTargets(box.db, box.gate(), { actor: 'service', route: 'service' })).map((target) => target.trust),
+      ['L1'],
+    );
+    const before = box.fake.requests.length;
+
+    // The remote is gone: which branches exist can no longer be read, so no stored target of
+    // this repo may keep claiming L1.
+    rmSync(join(box.root, 'remotes'), { recursive: true, force: true });
+    const unreadable = await refreshTargets(box.db, box.gate(), { actor: 'service', route: 'service' });
+    assert.equal(box.fake.requests.length, before);
+    assert.deepEqual(
+      unreadable.map((target) => [target.branch, target.trust]),
+      [['develop', 'L0']],
+    );
+    assert.match(unreadable[0]?.reason ?? '', /^unreadable \(.*(remote|ls-remote)/);
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-610.1 an approved config that cannot be loaded turns its targets L0 unreadable', async () => {
+  const box = await targetSandbox({ branches: ['develop'], protection: PROTECTED });
+  try {
+    box.approve(
+      configText({
+        rules: [{ source: 'feature/*', target: 'develop', merger: 'nova', profile: 'standard', method: 'squash' }],
+      }),
+    );
+    assert.deepEqual(
+      (await refreshTargets(box.db, box.gate(), { actor: 'service', route: 'service' })).map((target) => target.trust),
+      ['L1'],
+    );
+
+    // The approved bytes are gone, so the rules that name the targets cannot be read. The
+    // rows stay, because an unreadable config says nothing about which branches are targets.
+    rmSync(join(box.root, 'blobs'), { recursive: true, force: true });
+    const unreadable = await refreshTargets(box.db, box.gate(), { actor: 'service', route: 'service' });
+    assert.deepEqual(
+      unreadable.map((target) => [target.branch, target.trust]),
+      [['develop', 'L0']],
+    );
+    assert.match(unreadable[0]?.reason ?? '', /^unreadable \(/);
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-610.1 a cancelled target read writes nothing', async () => {
+  const box = await targetSandbox({ branches: ['develop'], protection: PROTECTED });
+  const changes = (): number =>
+    (box.db.prepare("SELECT COUNT(*) AS count FROM events WHERE type = 'target.trust_changed'").get() as { count: number })
+      .count;
+  try {
+    box.approve(
+      configText({
+        rules: [{ source: 'feature/*', target: 'develop', merger: 'nova', profile: 'standard', method: 'squash' }],
+      }),
+    );
+    const read = await refreshTargets(box.db, box.gate(), { actor: 'service', route: 'service' });
+    assert.deepEqual(
+      read.map((target) => [target.branch, target.trust]),
+      [['develop', 'L1']],
+    );
+    const events = changes();
+
+    // A read cancelled while GitHub is answering decides nothing: the stored level stands,
+    // no event is appended and no unreadable reason is written.
+    box.fake.slow(300);
+    box.fake.state.repos.get('acme/app')?.protection.delete('develop');
+    const controller = new AbortController();
+    const cancelled = refreshTargets(
+      box.db,
+      { ...box.gate(), signal: controller.signal },
+      { actor: 'service', route: 'service' },
+    );
+    setTimeout(() => controller.abort(), 30);
+    const after = await cancelled;
+    assert.deepEqual(
+      after.map((target) => [target.branch, target.trust]),
+      [['develop', 'L1']],
+    );
+    assert.equal(changes(), events);
+
+    // With nothing stored, a cancelled read stores nothing either.
+    box.db.prepare('DELETE FROM targets WHERE repo_id = ?').run(box.repoId);
+    const early = new AbortController();
+    early.abort();
+    assert.deepEqual(await refreshTargets(box.db, { ...box.gate(), signal: early.signal }, { actor: 'service', route: 'service' }), []);
+    assert.equal(changes(), events);
   } finally {
     box.close();
   }

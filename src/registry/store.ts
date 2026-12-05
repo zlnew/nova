@@ -17,6 +17,7 @@ import { firstLine, runCommand } from '../process/command.ts';
 import { withTx } from '../store/db.ts';
 import { ulid } from '../store/id.ts';
 import { accessRecordOf } from './access.ts';
+import { markTargetsUnreadable, pausedCause } from './targets.ts';
 import { resolveGitHubRemoteAsync, systemSshQuery } from './remote.ts';
 import type {
   ProjectDetail,
@@ -663,7 +664,7 @@ export async function setRepoAccount(db: DatabaseSync, input: AccountInput): Pro
   const record = accessRecordOf(result);
   const at = stamp(input);
 
-  return withTx(db, (tx) => {
+  const updated = withTx(db, (tx) => {
     tx.prepare(
       `UPDATE repos SET account = ?, status = ?, access = ?, access_cause = ?, git_identity = ?, rights_json = ?
        WHERE id = ?`,
@@ -702,4 +703,13 @@ export async function setRepoAccount(db: DatabaseSync, input: AccountInput): Pro
       rights_json: record.rights_json,
     };
   });
+  // A new account that cannot answer pauses the repo, so its stored targets cannot be read.
+  if (updated.access !== 'ok') {
+    markTargetsUnreadable(db, updated.id, pausedCause(updated.access_cause), {
+      actor: input.actor,
+      route: input.route,
+      ...(at === undefined ? {} : { now: at }),
+    });
+  }
+  return updated;
 }

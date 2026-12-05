@@ -84,6 +84,7 @@ export interface TargetRepo {
   readonly account: string;
   readonly rights_json: string;
   readonly access: RepoRow['access'];
+  readonly access_cause: string | null;
 }
 
 /** One line naming why a read gave up, without a stack or a path repeated twice. */
@@ -105,6 +106,7 @@ function repoOf(row: Record<string, unknown>): TargetRepo {
     account: text(row, 'account'),
     rights_json: text(row, 'rights_json'),
     access: text(row, 'access') as RepoRow['access'],
+    access_cause: row['access_cause'] === null || row['access_cause'] === undefined ? null : String(row['access_cause']),
   };
 }
 
@@ -201,7 +203,7 @@ const UPSERT = `INSERT INTO targets (repo_id, branch, paused, trust, reason, che
  */
 function writeTarget(
   db: DatabaseSync,
-  repo: TargetRepo,
+  repoId: string,
   branch: string,
   trust: TrustLevel,
   reason: string,
@@ -209,10 +211,10 @@ function writeTarget(
 ): void {
   const at = run.now ?? new Date();
   withTx(db, (tx) => {
-    const before = tx.prepare('SELECT trust, reason FROM targets WHERE repo_id = ? AND branch = ?').get(repo.id, branch) as
+    const before = tx.prepare('SELECT trust, reason FROM targets WHERE repo_id = ? AND branch = ?').get(repoId, branch) as
       | { trust: string; reason: string | null }
       | undefined;
-    tx.prepare(UPSERT).run(repo.id, branch, trust, reason, at.toISOString(), at.toISOString());
+    tx.prepare(UPSERT).run(repoId, branch, trust, reason, at.toISOString(), at.toISOString());
     if (before !== undefined && before.trust === trust && (before.reason ?? '') === reason) return;
     appendEvent(tx, {
       actor: run.actor,
@@ -220,7 +222,7 @@ function writeTarget(
       type: 'target.trust_changed',
       subject: branch,
       data: {
-        repo: repo.id,
+        repo: repoId,
         branch,
         trust,
         reason,
@@ -229,6 +231,42 @@ function writeTarget(
       },
       ...(run.now === undefined ? {} : { now: run.now }),
     });
+  });
+}
+
+/**
+ * Why a repo's targets cannot be read: the failing half as the access check recorded it.
+ *
+ * The same words are used by every path that finds a repo paused, so a row says why without
+ * the reader having to know which path wrote it.
+ */
+export function pausedCause(accessCause: string | null): string {
+  const cause = accessCause === null || accessCause === '' ? '' : `: ${accessCause}`;
+  return `the repo's GitHub access failed${cause}`;
+}
+
+/**
+ * Marks every stored target of a repo L0 with `unreadable (<cause>)`.
+ *
+ * A repo that cannot be asked — paused, its clone unlistable, its approved config unreadable
+ * — has targets nothing can be read about. Repeating the level from a read that once worked
+ * would report L1 for a protection nobody can check, so the rows say what is true now: it
+ * cannot be read, and why. Nothing is called, no branch is forgotten, and a row that already
+ * says this is left alone, so a cycle over the same paused repo writes nothing.
+ */
+export function markTargetsUnreadable(db: DatabaseSync, repoId: string, cause: string, run: TargetRun): void {
+  const reason = `unreadable (${firstLine(cause)})`;
+  const rows = db.prepare('SELECT branch, trust, reason FROM targets WHERE repo_id = ? ORDER BY branch').all(repoId) as Array<{
+    branch: string;
+    trust: string;
+    reason: string | null;
+  }>;
+  // One transaction for the repo: every row of it moves together or none does.
+  withTx(db, () => {
+    for (const row of rows) {
+      if (row.trust === 'L0' && (row.reason ?? '') === reason) continue;
+      writeTarget(db, repoId, row.branch, 'L0', reason, run);
+    }
   });
 }
 
@@ -254,10 +292,14 @@ export async function refreshRepoTargets(
   run: TargetRun,
   heads?: HeadReader | undefined,
 ): Promise<void> {
-  if (githubPaused(repo)) return;
-
   // A signal read through a call, so a cancellation landing during a read is seen.
   const cancelled = (): boolean => gate.signal?.aborted === true;
+
+  // A paused repo is not called at all, and its stored targets stop claiming a level.
+  if (githubPaused(repo)) {
+    if (!cancelled()) markTargetsUnreadable(db, repo.id, pausedCause(repo.access_cause), run);
+    return;
+  }
 
   let config: Config;
   try {
@@ -268,7 +310,9 @@ export async function refreshRepoTargets(
     }
     config = approved.config;
   } catch (error) {
-    run.report?.({ event: 'target.unreadable', repo: repo.local_path, cause: causeOf(error) });
+    const cause = causeOf(error);
+    run.report?.({ event: 'target.unreadable', repo: repo.local_path, cause });
+    if (!cancelled()) markTargetsUnreadable(db, repo.id, `the approved config could not be read: ${cause}`, run);
     return;
   }
 
@@ -277,7 +321,9 @@ export async function refreshRepoTargets(
   try {
     branches = await reader(repo);
   } catch (error) {
-    run.report?.({ event: 'target.unreadable', repo: repo.local_path, cause: causeOf(error) });
+    const cause = causeOf(error);
+    run.report?.({ event: 'target.unreadable', repo: repo.local_path, cause });
+    if (!cancelled()) markTargetsUnreadable(db, repo.id, `the clone's branches could not be read: ${cause}`, run);
     return;
   }
 
@@ -295,7 +341,7 @@ export async function refreshRepoTargets(
       { env: gate.env, accounts: gate.accounts, ...(gate.signal === undefined ? {} : { signal: gate.signal }) },
     );
     if (cancelled()) return;
-    writeTarget(db, repo, branch, trust.level, trust.reason, run);
+    writeTarget(db, repo.id, branch, trust.level, trust.reason, run);
   }
   forgetTargets(db, repo, targets);
 }
