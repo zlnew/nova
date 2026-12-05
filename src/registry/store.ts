@@ -27,10 +27,10 @@ import type {
 } from './types.ts';
 
 /** Workspace and project names: lowercase kebab-case, at most 64 characters. */
-export const SLUG_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
+const SLUG_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 
 /** Project prefixes: uppercase, letter first, 2 to 8 characters. */
-export const PREFIX_PATTERN = /^[A-Z][A-Z0-9]{1,7}$/;
+const PREFIX_PATTERN = /^[A-Z][A-Z0-9]{1,7}$/;
 
 /** GitHub account names: alphanumeric or single hyphens, at most 39 characters. */
 const LOGIN_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
@@ -307,7 +307,7 @@ export function removeWorkspace(db: DatabaseSync, input: RemoveWorkspaceInput): 
     }
 
     const row = tx.prepare('SELECT COUNT(*) AS count FROM projects WHERE workspace_id = ?').get(workspace.id);
-    const projects = Number(record(row)['count'] ?? 0);
+    const projects = row === undefined ? 0 : Number(record(row)['count']);
     if (projects > 0) {
       throw refusedError(
         `Workspace "${workspace.name}" still holds ${projects} project${projects === 1 ? '' : 's'}.`,
