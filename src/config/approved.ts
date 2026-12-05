@@ -12,11 +12,9 @@
  * applies the decision; the decision machinery runs both in its transaction, and the file is
  * read once more at commit and must still hash to the digest that was shown.
  */
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { sha256Hex } from '../core/canonical.ts';
 import { conflictError, internalError, notFoundError, refusedError } from '../core/errors.ts';
+import { isAbsentFile, MAX_TEXT_FILE_BYTES, readRepoFile } from '../core/files.ts';
 import { appendEvent } from '../core/events.ts';
 import type { CommittedDecision, DecisionEnv, DecisionValues } from '../decisions/kinds.ts';
 import { ulid } from '../store/id.ts';
@@ -125,19 +123,23 @@ export function approvedConfig(
   };
 }
 
-/** The owner's working copy: the bytes on disk, and the digest they hash to. */
-function readWorkingCopy(repo: ConfigRepo): { path: string; text: string; digest: string } {
-  const path = join(repo.local_path, CONFIG_FILE);
-  let text: string;
+/**
+ * The owner's working copy: the bytes in the clone, their sha256, and the text they are.
+ *
+ * A link, a FIFO, an oversized file or text that is not UTF-8 is refused by the reader, so what
+ * an approval files is always the file the owner has in the clone.
+ */
+function readWorkingCopy(repo: ConfigRepo): { text: string; digest: string; bytes: Buffer } {
   try {
-    text = readFileSync(path, 'utf8');
-  } catch {
+    const file = readRepoFile(repo.local_path, CONFIG_FILE, { maxBytes: MAX_TEXT_FILE_BYTES });
+    return { text: file.text, digest: file.digest, bytes: file.bytes };
+  } catch (error) {
+    if (!isAbsentFile(error)) throw error;
     throw refusedError(
       `There is no ${CONFIG_FILE} in ${repo.local_path}.`,
       `Write a starter with "nova init", edit it, then approve it again.`,
     );
   }
-  return { path, text, digest: sha256Hex(text) };
 }
 
 function rightsOf(rightsJson: string): Record<string, unknown> {
@@ -236,7 +238,7 @@ export function applyConfigApproval(db: DatabaseSync, decision: CommittedDecisio
     );
   }
   // Bytes first, under their sha256, and only then the row that names them.
-  blobs.put(Buffer.from(working.text, 'utf8'));
+  blobs.put(working.bytes);
 
   const previous = approvedVersion(db, repo.id);
   const at = decision.at.toISOString();

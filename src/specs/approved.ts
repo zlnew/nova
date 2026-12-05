@@ -14,18 +14,16 @@
  * here reads rows written from an approved version's bytes, never the working copy, so a draft
  * cannot leak into what a later run or context package sees.
  */
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
 import { unifiedDiff } from '../config/diff.ts';
 import type { Config } from '../config/model.ts';
-import { sha256Hex } from '../core/canonical.ts';
 import { conflictError, internalError, notFoundError, refusedError, usageError } from '../core/errors.ts';
+import { isAbsentFile, readRepoFile } from '../core/files.ts';
 import { appendEvent } from '../core/events.ts';
 import type { CommittedDecision, DecisionEnv, DecisionValues } from '../decisions/kinds.ts';
 import { ulid } from '../store/id.ts';
-import type { ParsedSpec, SpecProblem, SpecRequirement } from './model.ts';
+import { MAX_SPEC_BYTES, type ParsedSpec, type SpecProblem, type SpecRequirement } from './model.ts';
 import { formatProblems, parseSpec } from './parse.ts';
 import { anyPathMatches, assertSpecPath, findSpecFiles } from './paths.ts';
 
@@ -57,11 +55,12 @@ interface SpecRepo {
   readonly gh_name: string;
 }
 
-/** The bytes of a spec file in the working copy, or null when it is not there. */
+/** One spec file in the working copy, as it was read. */
 interface WorkingCopy {
-  readonly text: string | null;
-  /** sha256 of the bytes; null when the file is absent. */
-  readonly digest: string | null;
+  readonly bytes: Buffer;
+  readonly text: string;
+  /** sha256 of the bytes themselves. */
+  readonly digest: string;
 }
 
 /** One spec file as `nova spec list` answers it. */
@@ -88,6 +87,8 @@ export interface SpecDifference {
   readonly working_digest: string | null;
   readonly changed: boolean;
   readonly diff: string;
+  /** Why the working copy could not be read, when it could not; empty otherwise. */
+  readonly problems: readonly string[];
 }
 
 export interface SpecDifferences {
@@ -184,15 +185,20 @@ function configForReading(db: DatabaseSync, env: DecisionEnv, repo: SpecRepo): C
   return approved.config;
 }
 
-/** The working copy of one spec file, read as bytes so its digest is the approved one's kind. */
-function readWorkingCopy(repo: SpecRepo, path: string): WorkingCopy {
-  let text: string;
+/**
+ * The working copy of one spec file, or null when the file is not there.
+ *
+ * Anything else the reader refuses — a link, a FIFO, an oversized file, text that is not UTF-8 —
+ * is refused here too, so a file that cannot be read cannot be approved either.
+ */
+function readWorkingCopy(repo: SpecRepo, path: string): WorkingCopy | null {
   try {
-    text = readFileSync(join(repo.local_path, path), 'utf8');
-  } catch {
-    return { text: null, digest: null };
+    const file = readRepoFile(repo.local_path, path, { maxBytes: MAX_SPEC_BYTES });
+    return { bytes: file.bytes, text: file.text, digest: file.digest };
+  } catch (error) {
+    if (isAbsentFile(error)) return null;
+    throw error;
   }
-  return { text, digest: sha256Hex(text) };
 }
 
 function versionOf(row: Record<string, unknown>): SpecVersion {
@@ -371,8 +377,8 @@ function diffAgainst(
   working: WorkingCopy,
 ): string {
   const from = previous === undefined ? `${path} (no approved version)` : `${path} (approved ${previous.digest.slice(0, 8)})`;
-  const to = `${path} (working copy ${working.digest === null ? 'absent' : working.digest.slice(0, 8)})`;
-  return unifiedDiff(previous === undefined ? '' : approvedBytesOf(env, previous), working.text ?? '', { from, to });
+  const to = `${path} (working copy ${working.digest.slice(0, 8)})`;
+  return unifiedDiff(previous === undefined ? '' : approvedBytesOf(env, previous), working.text, { from, to });
 }
 
 /**
@@ -394,11 +400,8 @@ export function approvalFacts(
   assertListed(config, path);
 
   const working = readWorkingCopy(repo, path);
-  if (working.text === null) {
-    throw refusedError(
-      `There is no ${path} in ${repo.local_path}.`,
-      'Write the spec file, then approve it.',
-    );
+  if (working === null) {
+    throw refusedError(`There is no ${path} in ${repo.local_path}.`, 'Write the spec file, then approve it.');
   }
 
   const parsed = parseSpec(working.text);
@@ -437,7 +440,7 @@ export function applySpecApproval(db: DatabaseSync, decision: CommittedDecision,
   }
 
   const working = readWorkingCopy(repo, path);
-  if (working.text === null || working.digest !== digest) {
+  if (working === null || working.digest !== digest) {
     throw conflictError(
       `${path} changed after this approval was shown.`,
       'Approve the file again, so what binds is what you saw.',
@@ -448,7 +451,7 @@ export function applySpecApproval(db: DatabaseSync, decision: CommittedDecision,
   if (parsed.problems.length > 0) throw specRefusal(path, parsed.problems);
 
   // Bytes first, under their sha256, and only then the rows that name them.
-  blobs.put(Buffer.from(working.text, 'utf8'));
+  blobs.put(working.bytes);
 
   const at = decision.at.toISOString();
   const versionId = ulid(decision.at.getTime());
@@ -496,16 +499,23 @@ export function applySpecApproval(db: DatabaseSync, decision: CommittedDecision,
 
 /** One file as the listing answers it, from the working copy and the approved version. */
 function fileListing(db: DatabaseSync, repo: SpecRepo, path: string): SpecFileListing {
-  const working = readWorkingCopy(repo, path);
-  const parsed = working.text === null ? { requirements: [], problems: [] } : parseSpec(working.text);
+  const problems: string[] = [];
+  let working: WorkingCopy | null = null;
+  try {
+    working = readWorkingCopy(repo, path);
+  } catch (error) {
+    // A file that cannot be read is shown with the reason, beside the ones that can be.
+    problems.push((error as Error).message);
+  }
+  const parsed: ParsedSpec = working === null ? { requirements: [], problems: [] } : parseSpec(working.text);
   const approved = approvedVersionOf(db, repo.id, path);
   return {
     path,
-    digest: working.digest,
+    digest: working?.digest ?? null,
     approved_digest: approved?.digest ?? null,
-    changed: working.digest !== (approved?.digest ?? null),
+    changed: (working?.digest ?? null) !== (approved?.digest ?? null),
     requirements: parsed.requirements,
-    problems: formatProblems(parsed.problems),
+    problems: [...problems, ...formatProblems(parsed.problems)],
   };
 }
 
@@ -525,7 +535,7 @@ export function specList(db: DatabaseSync, env: DecisionEnv, repoId: string, onl
   } else {
     const path = assertSpecPath(only);
     assertListed(config, path);
-    if (readWorkingCopy(repo, path).text === null) {
+    if (readWorkingCopy(repo, path) === null) {
       throw notFoundError(`There is no ${path} in ${repo.local_path}.`, 'Run "nova spec list" to see the spec files it lists.');
     }
     paths = [path];
@@ -557,22 +567,34 @@ export function specDiff(db: DatabaseSync, env: DecisionEnv, repoId: string, onl
   } else {
     const path = assertSpecPath(only);
     assertListed(config, path);
-    if (readWorkingCopy(repo, path).text === null && approvedVersionOf(db, repo.id, path) === undefined) {
+    if (readWorkingCopy(repo, path) === null && approvedVersionOf(db, repo.id, path) === undefined) {
       throw notFoundError(`There is no ${path} in ${repo.local_path}.`, 'Run "nova spec list" to see the spec files it lists.');
     }
     paths = [path];
   }
 
   const files = paths.map((path): SpecDifference => {
-    const working = readWorkingCopy(repo, path);
     const approved = approvedVersionOf(db, repo.id, path);
-    return {
-      path,
-      approved_digest: approved?.digest ?? null,
-      working_digest: working.digest,
-      changed: working.digest !== (approved?.digest ?? null),
-      diff: diffAgainst(env, path, approved, working),
-    };
+    try {
+      const working = readWorkingCopy(repo, path);
+      return {
+        path,
+        approved_digest: approved?.digest ?? null,
+        working_digest: working?.digest ?? null,
+        changed: (working?.digest ?? null) !== (approved?.digest ?? null),
+        diff: working === null ? '' : diffAgainst(env, path, approved, working),
+        problems: [],
+      };
+    } catch (error) {
+      return {
+        path,
+        approved_digest: approved?.digest ?? null,
+        working_digest: null,
+        changed: true,
+        diff: '',
+        problems: [(error as Error).message],
+      };
+    }
   });
   return { repo: nameOf(repo), files };
 }
@@ -586,16 +608,22 @@ export function specDraftChanges(db: DatabaseSync, env: DecisionEnv, repoId: str
   const config = configForReading(db, env, repo);
   const drafts: DraftChange[] = [];
   for (const path of pathsToRead(db, repo, config)) {
-    const working = readWorkingCopy(repo, path);
     const approved = approvedVersionOf(db, repo.id, path);
     const approvedDigest = approved?.digest ?? null;
-    if (working.digest === approvedDigest) continue;
+    let workingDigest: string | null = null;
+    try {
+      workingDigest = readWorkingCopy(repo, path)?.digest ?? null;
+    } catch {
+      // A file nothing can read is not approved either: it is something to decide about.
+      workingDigest = null;
+    }
+    if (workingDigest === approvedDigest) continue;
     drafts.push({
       kind: 'draft changes',
       repo: nameOf(repo),
       path,
       approved_digest: approvedDigest,
-      working_digest: working.digest,
+      working_digest: workingDigest,
     });
   }
   return drafts;

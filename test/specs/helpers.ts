@@ -25,6 +25,8 @@ export interface SpecSandbox {
   readonly env: DecisionEnv;
   /** Writes a file inside the clone, creating its folders; `null` removes it. */
   write(path: string, text: string | null): void;
+  /** Writes exact bytes, for a file that is not valid UTF-8. */
+  writeBytes(path: string, bytes: Uint8Array): void;
   read(path: string): string;
   close(): void;
 }
@@ -89,6 +91,11 @@ export function specSandbox(): SpecSandbox {
       }
       mkdirSync(dirname(full), { recursive: true });
       writeFileSync(full, text);
+    },
+    writeBytes: (path, bytes) => {
+      const full = join(clone, path);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, bytes);
     },
     read: (path) => readFileSync(join(clone, path), 'utf8'),
     close: () => {

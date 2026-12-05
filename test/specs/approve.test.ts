@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { sha256Hex } from '../../src/core/canonical.ts';
@@ -9,6 +9,7 @@ import {
   approvedVersionOf,
   showSpec,
   specDraftChanges,
+  specList,
   versionsOf,
 } from '../../src/specs/approved.ts';
 import { parseSpec } from '../../src/specs/parse.ts';
@@ -426,3 +427,45 @@ function seedApprovedSpec(box: ReturnType<typeof specSandbox>, name: string, pat
     }
   }
 }
+
+test('a spec file that is a symbolic link is neither listed nor approved', () => {
+  const box = specSandbox();
+  try {
+    approveConfig(box);
+    writeFileSync(join(box.clone, 'outside.md'), '### FR-101 Outside\n- FR-101.1 One. Verify: auto\n');
+    mkdirSync(join(box.clone, 'docs/specs'), { recursive: true });
+    symlinkSync(join(box.clone, 'outside.md'), join(box.clone, SPEC_PATH));
+
+    // The folder is walked over real files only, so a link is not a spec file at all.
+    assert.deepEqual(specList(box.db, box.env, box.repoId).files, []);
+    assert.throws(
+      () => prepareSpec(box, SPEC_PATH),
+      (error: unknown) => isRefused(error) && /symbolic link/.test(String((error as Error).message)),
+    );
+    assert.equal(versionsOf(box.db, box.repoId).length, 0);
+  } finally {
+    box.close();
+  }
+});
+
+test('a spec file that is not valid UTF-8 is refused, and nothing is stored', () => {
+  const box = specSandbox();
+  try {
+    approveConfig(box);
+    box.writeBytes(
+      SPEC_PATH,
+      Buffer.concat([
+        Buffer.from('### FR-101 One\n# ', 'utf8'),
+        Buffer.from([0xff, 0xfe]),
+        Buffer.from('\n- FR-101.1 One. Verify: auto\n', 'utf8'),
+      ]),
+    );
+    assert.throws(
+      () => prepareSpec(box, SPEC_PATH),
+      (error: unknown) => isRefused(error) && /not valid UTF-8/.test(String((error as Error).message)),
+    );
+    assert.equal(versionsOf(box.db, box.repoId).length, 0);
+  } finally {
+    box.close();
+  }
+});

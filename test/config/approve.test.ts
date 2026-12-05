@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
@@ -260,6 +260,38 @@ test('the approved bytes live in the content-addressed store, and reading them c
     assert.throws(
       () => approvedConfig(box.db, box.env, box.repoId),
       (error: unknown) => (error as { exitCode?: number }).exitCode === 1,
+    );
+  } finally {
+    box.close();
+  }
+});
+
+test('a nova.yaml that is a symbolic link is refused, never followed', () => {
+  const box = configSandbox();
+  try {
+    const outside = join(box.root, 'outside.yaml');
+    writeFileSync(outside, configText({ poll_seconds: 30 }));
+    rmSync(join(box.clone, 'nova.yaml'));
+    symlinkSync(outside, join(box.clone, 'nova.yaml'));
+    assert.throws(
+      () => prepare(box),
+      (error: unknown) => isRefused(error) && /symbolic link/.test(String((error as Error).message)),
+    );
+  } finally {
+    box.close();
+  }
+});
+
+test('a nova.yaml that is not valid UTF-8 is refused', () => {
+  const box = configSandbox();
+  try {
+    writeFileSync(
+      join(box.clone, 'nova.yaml'),
+      Buffer.concat([Buffer.from(configText(), 'utf8'), Buffer.from([0x23, 0x20, 0xff, 0x0a])]),
+    );
+    assert.throws(
+      () => prepare(box),
+      (error: unknown) => isRefused(error) && /not valid UTF-8/.test(String((error as Error).message)),
     );
   } finally {
     box.close();

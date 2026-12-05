@@ -12,7 +12,7 @@
  */
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { refusedError, usageError } from '../core/errors.ts';
+import { repoRelativeSegments } from '../core/files.ts';
 
 /** One element of a glob: a run of stars, one character, or itself. */
 type Token =
@@ -171,22 +171,9 @@ export function findSpecFiles(root: string, globs: readonly string[]): string[] 
  * One repo-relative path as a client gave it, or a refusal.
  *
  * The path is what a decision shows and what a file is read at, so it is refused unless it
- * stays inside the repo: no absolute path, no `..` and no backslash.
+ * stays inside the repo: no absolute path, no `..` and no backslash. The same check guards the
+ * reader, so a path that is accepted here cannot be read from anywhere else.
  */
 export function assertSpecPath(value: unknown): string {
-  if (typeof value !== 'string' || value.trim() === '') {
-    throw usageError('A spec file is named by its path inside the repo.', 'Pass "docs/specs/requirements.md", relative to the repo root.');
-  }
-  const path = value.trim().replace(/^\.\//, '');
-  const segments = segmentsOf(path);
-  if (path.startsWith('/') || path.includes('\\') || segments.length === 0) {
-    throw usageError(`"${value}" is not a path inside the repo.`, 'Pass a path relative to the repo root, such as "docs/specs/requirements.md".');
-  }
-  if (segments.includes('..')) {
-    throw refusedError(
-      `"${value}" points outside the repo.`,
-      'Name a spec file inside the repo, such as "docs/specs/requirements.md".',
-    );
-  }
-  return segments.join('/');
+  return repoRelativeSegments(value).join('/');
 }
