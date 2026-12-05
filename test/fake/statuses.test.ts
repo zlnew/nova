@@ -150,6 +150,17 @@ test('a status list read repeats with 304 and costs no rate limit', async (t) =>
   assert.notEqual(changed.headers.get('etag'), etag);
 });
 
+test('a status for a sha the repository does not have is refused', async (t) => {
+  const { fake, owner } = await sandbox(t);
+
+  const reply = await call(fake, '/repos/acme/widgets/statuses/no-such-commit', {
+    token: owner,
+    body: { state: 'success', context: 'nova/verify' },
+  });
+  assert.equal(reply.status, 422);
+  assert.equal((reply.json as ErrorBody).message, 'Validation Failed');
+});
+
 test('posting a status without push access is refused', async (t) => {
   const { fake, outsider } = await sandbox(t);
 

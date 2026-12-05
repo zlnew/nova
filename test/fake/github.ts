@@ -34,6 +34,9 @@ import {
   MERGE_METHODS,
   STATUS_STATES,
   createState,
+  headSha,
+  isAncestor,
+  isUpToDate,
   mergeRefusal,
   type Access,
   type FakeRepo,
@@ -112,7 +115,7 @@ async function handle(
   const send = (status: number, payload?: unknown, extra?: Record<string, string>): void => {
     if (status !== 304) usage.used += 1;
     response.writeHead(status, {
-      ...rateHeaders(usage.used),
+      ...rateHeaders(usage.used, state.now()),
       'content-type': 'application/json; charset=utf-8',
       ...extra,
     });
@@ -159,7 +162,7 @@ async function handle(
     }
 
     const rest = parts.slice(3);
-    const base = `${origin}/repos/${repo.full_name}`;
+    const root = `${origin}/repos/${repo.full_name}`;
 
     if (rest.length === 0) {
       if (method !== 'GET') {
@@ -171,7 +174,7 @@ async function handle(
     }
 
     if (rest[0] === 'statuses' && rest[1] !== undefined && rest.length === 2) {
-      await postStatus(repo, caller, login, rest[1], request, send, fail, base);
+      await postStatus(repo, caller, login, rest[1], request, send, fail, root);
       return;
     }
 
@@ -181,11 +184,11 @@ async function handle(
         return;
       }
       if (rest[2] === 'statuses') {
-        sendResource(statusListBody(repo, rest[1], base));
+        sendResource(statusListBody(repo, rest[1], root));
         return;
       }
       if (rest[2] === 'status') {
-        sendResource(combinedBody(repo, rest[1], base));
+        sendResource(combinedBody(repo, rest[1], root));
         return;
       }
       fail(404, MESSAGES.notFound);
@@ -193,7 +196,7 @@ async function handle(
     }
 
     if (rest[0] === 'pulls') {
-      await routePulls(state, repo, caller, rest, method, url, request, send, fail, sendResource, base);
+      await routePulls(state, repo, caller, rest, method, url, request, send, fail, sendResource, root);
       return;
     }
 
@@ -204,7 +207,7 @@ async function handle(
           fail(404, MESSAGES.notFound);
           return;
         }
-        send(200, branchBody(repo, ref, base));
+        send(200, branchBody(repo, ref, root));
         return;
       }
       if (rest.length === 3 && rest[2] === 'protection') {
@@ -213,7 +216,7 @@ async function handle(
           fail(404, MESSAGES.branchNotProtected);
           return;
         }
-        send(200, protectionBody(repo, ref, classic, base));
+        send(200, protectionBody(ref, classic, root));
         return;
       }
     }
@@ -254,7 +257,7 @@ async function postStatus(
   request: IncomingMessage,
   send: Send,
   fail: Fail,
-  base: string,
+  root: string,
 ): Promise<void> {
   if (request.method !== 'POST') {
     fail(404, MESSAGES.notFound);
@@ -262,6 +265,12 @@ async function postStatus(
   }
   if (!caller.push) {
     fail(403, MESSAGES.missingPushAccess);
+    return;
+  }
+  if (!repo.commits.has(sha)) {
+    fail(422, MESSAGES.validationFailed, [
+      { resource: 'Status', code: 'custom', field: 'sha', message: `No commit found for SHA: ${sha}` },
+    ]);
     return;
   }
 
@@ -305,7 +314,7 @@ async function postStatus(
     target_url: typeof target === 'string' ? target : null,
     creator: login,
   });
-  send(201, statusBody(repo, sha, record, base));
+  send(201, statusBody(sha, record, root));
 }
 
 async function routePulls(
@@ -319,7 +328,7 @@ async function routePulls(
   send: Send,
   fail: Fail,
   sendResource: (payload: unknown) => void,
-  base: string,
+  root: string,
 ): Promise<void> {
   const numberPart = rest[1];
   const action = rest[2];
@@ -351,21 +360,59 @@ async function routePulls(
         return;
       }
       const headRef = normalizeHead(typeof body['head'] === 'string' ? body['head'] : null);
-      if (headRef === null || !repo.branches.has(headRef)) {
+      const headTip = headRef === null ? undefined : repo.branches.get(headRef);
+      if (headRef === null || headTip === undefined) {
         fail(422, MESSAGES.validationFailed, [
           {
             resource: 'PullRequest',
             code: 'custom',
             field: 'head',
-            message: `No commits between the target and ${headRef ?? ''}`,
+            message: `Unknown head branch: ${headRef ?? ''}`,
           },
         ]);
         return;
       }
-      const given = body['base'];
+      const given = typeof body['base'] === 'string' ? body['base'] : repo.default_branch;
+      const baseTip = repo.branches.get(given);
+      if (baseTip === undefined) {
+        fail(422, MESSAGES.validationFailed, [
+          {
+            resource: 'PullRequest',
+            code: 'custom',
+            field: 'base',
+            message: `Unknown base branch: ${given}`,
+          },
+        ]);
+        return;
+      }
+      if (headTip === baseTip || isAncestor(repo, headTip, baseTip)) {
+        fail(422, MESSAGES.validationFailed, [
+          {
+            resource: 'PullRequest',
+            code: 'custom',
+            field: 'head',
+            message: `No commits between ${given} and ${headRef}`,
+          },
+        ]);
+        return;
+      }
+      const open = repo.pulls.find(
+        (entry) => entry.state === 'open' && !entry.merged && entry.head_ref === headRef && entry.base_ref === given,
+      );
+      if (open !== undefined) {
+        fail(422, MESSAGES.validationFailed, [
+          {
+            resource: 'PullRequest',
+            code: 'custom',
+            field: 'head',
+            message: `A pull request already exists for ${repo.owner}:${headRef}.`,
+          },
+        ]);
+        return;
+      }
       const pull = repo.pull({
         head: headRef,
-        ...(typeof given === 'string' ? { base: given } : {}),
+        base: given,
         title,
         body: typeof body['body'] === 'string' ? body['body'] : '',
       });
@@ -405,8 +452,33 @@ async function routePulls(
         fail(403, MESSAGES.missingPushAccess);
         return;
       }
+      const body = await readBody(request);
+      const expected = body['expected_head_sha'];
+      const head = headSha(repo, pull);
+      if (expected !== undefined && (typeof expected !== 'string' || expected !== head)) {
+        fail(422, MESSAGES.validationFailed, [
+          {
+            resource: 'PullRequest',
+            code: 'custom',
+            field: 'expected_head_sha',
+            message: 'expected_head_sha does not name the head',
+          },
+        ]);
+        return;
+      }
+      if (isUpToDate(repo, pull)) {
+        fail(422, MESSAGES.validationFailed, [
+          {
+            resource: 'PullRequest',
+            code: 'custom',
+            field: 'head',
+            message: 'The pull request is already up to date',
+          },
+        ]);
+        return;
+      }
       const commit = repo.updateBranch(pull);
-      send(202, { message: MESSAGES.updatingBranch, url: `${base}/pulls/${pull.number}`, sha: commit.sha });
+      send(202, { message: MESSAGES.updatingBranch, url: `${root}/pulls/${pull.number}`, sha: commit.sha });
       return;
     }
   }
@@ -530,12 +602,13 @@ async function readBody(request: IncomingMessage): Promise<Record<string, unknow
   return parsed as Record<string, unknown>;
 }
 
-function rateHeaders(used: number): Record<string, string> {
+function rateHeaders(used: number, now: string): Record<string, string> {
+  const reset = Math.floor(Date.parse(now) / 1000) + 3600;
   return {
     'x-ratelimit-limit': String(RATE_LIMIT),
     'x-ratelimit-used': String(used),
     'x-ratelimit-remaining': String(Math.max(0, RATE_LIMIT - used)),
-    'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 3600),
+    'x-ratelimit-reset': String(reset),
     'x-ratelimit-resource': 'core',
   };
 }

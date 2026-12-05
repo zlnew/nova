@@ -26,8 +26,8 @@ const HEAD = 'head-one';
  * A fake holding one repository, one admin account and one account without rights.
  *
  * The repository starts with a target branch at `base-one`, a feature branch at `head-one`
- * and no protection; a caller asks for the protection it wants. The fake is closed when the
- * test ends.
+ * one commit ahead of it (both commits recorded, so ancestry is known), and no protection; a
+ * caller asks for the protection it wants. The fake is closed when the test ends.
  */
 export async function sandbox(t: TestContext, options: SandboxOptions = {}): Promise<Sandbox> {
   const fake = await startFakeGitHub();
@@ -43,7 +43,9 @@ export async function sandbox(t: TestContext, options: SandboxOptions = {}): Pro
   fake.state.grant(repo, 'owner-one', { admin: true, push: true });
 
   repo.branch(repo.default_branch, BASE);
+  repo.commit({ sha: BASE, parents: [], tree: 'tree-base' });
   repo.branch('feature/one', HEAD);
+  repo.commit({ sha: HEAD, parents: [BASE], tree: 'tree-head' });
   if (options.protection !== undefined) repo.protect(repo.default_branch, options.protection);
   if (options.ruleset !== undefined) repo.ruleset(options.ruleset);
 

@@ -88,6 +88,19 @@ test('a merge of a head behind its target is refused under strict protection', a
   assert.equal(merged.status, 200);
 });
 
+test('a head that was already behind the target when the pull was opened is refused', async (t) => {
+  const { fake, owner, repo } = await sandbox(t, { protection: PROTECTED });
+  // The target moved on after the feature branch was cut, so the pull opens on a stale head.
+  repo.commit({ sha: 'base-two', parents: ['base-one'], tree: 'tree-base-two' });
+  repo.branch('develop', 'base-two');
+  const pull = repo.pull({ head: 'feature/one' });
+  await verify(fake, owner);
+
+  const reply = await mergePull(fake, owner, pull.number, { sha: 'head-one' });
+  assert.equal(reply.status, 405);
+  assert.equal((reply.json as ErrorBody).message, 'Required status check "nova/verify" is expected.');
+});
+
 test('an owner who may bypass protection merges without a status', async (t) => {
   const { fake, owner, repo } = await sandbox(t, { protection: ADMINS_BYPASS });
   const pull = repo.pull({ head: 'feature/one' });
@@ -175,7 +188,7 @@ test('update-branch moves the head to a merge commit of the old head and the tar
   const reply = await call(fake, `${PULLS}/${pull.number}/update-branch`, {
     token: owner,
     method: 'PUT',
-    body: {},
+    body: { expected_head_sha: 'head-one' },
   });
   assert.equal(reply.status, 202);
 
@@ -186,7 +199,10 @@ test('update-branch moves the head to a merge commit of the old head and the tar
   const commit = repo.commits.get(updated.head.sha);
   assert.ok(commit !== undefined);
   assert.deepEqual(commit.parents, ['head-one', 'base-two']);
-  assert.equal(commit.tree, 'tree-head');
+  // The updated tree is the merge of both sides, so it matches neither parent's tree.
+  assert.notEqual(commit.tree, 'tree-head');
+  assert.notEqual(commit.tree, 'tree-base-two');
+  assert.match(commit.tree, /^merge-of-/);
 
   // The old head's statuses do not carry over to the new head.
   assert.equal(repo.statuses.get(updated.head.sha), undefined);
@@ -200,6 +216,30 @@ test('update-branch moves the head to a merge commit of the old head and the tar
   });
   const merged = await mergePull(fake, owner, pull.number, { sha: updated.head.sha });
   assert.equal(merged.status, 200);
+});
+
+test('update-branch refuses a wrong expected head and a head that is up to date', async (t) => {
+  const { fake, owner, repo } = await sandbox(t, { protection: PROTECTED });
+  const pull = repo.pull({ head: 'feature/one' });
+  const path = `${PULLS}/${pull.number}/update-branch`;
+
+  const wrong = await call(fake, path, { token: owner, method: 'PUT', body: { expected_head_sha: 'head-nine' } });
+  assert.equal(wrong.status, 422);
+  assert.equal((wrong.json as ErrorBody).message, 'Validation Failed');
+
+  const current = await call(fake, path, { token: owner, method: 'PUT', body: { expected_head_sha: 'head-one' } });
+  assert.equal(current.status, 422);
+  assert.equal((current.json as ErrorBody).message, 'Validation Failed');
+});
+
+test('update-branch takes a tree the caller supplies', async (t) => {
+  const { repo } = await sandbox(t, { protection: PROTECTED });
+  const pull = repo.pull({ head: 'feature/one' });
+  repo.branch('develop', 'base-two');
+
+  const commit = repo.updateBranch(pull, 'tree-merged');
+  assert.equal(commit.tree, 'tree-merged');
+  assert.deepEqual(commit.parents, ['head-one', 'base-two']);
 });
 
 test('a direct push of the head marks the pull merged with the head sha', async (t) => {

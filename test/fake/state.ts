@@ -36,7 +36,6 @@ export interface PullRequest {
   head_ref: string;
   head_sha: string;
   base_ref: string;
-  base_at_creation: string;
   created_at: string;
   updated_at: string;
 }
@@ -167,10 +166,10 @@ export interface FakeRepo {
   /**
    * GitHub's "update branch": a merge commit of the old head and the target tip.
    *
-   * The new head carries the old head's tree: with a clean merge that is the tree the result
-   * has, and a caller that wants a different result records the commit itself.
+   * Its tree is the merge of both sides, derived from both trees so it is neither one of
+   * them; a caller that knows the merged tree passes it.
    */
-  updateBranch(pull: PullRequest): Commit;
+  updateBranch(pull: PullRequest, tree?: string): Commit;
 }
 
 export interface FakeState {
@@ -310,7 +309,6 @@ function createRepo(state: FakeState, options: RepoOptions): FakeRepo {
         head_ref: input.head,
         head_sha: head,
         base_ref: base,
-        base_at_creation: repo.branches.get(base) ?? '',
         created_at: now,
         updated_at: now,
       };
@@ -344,7 +342,7 @@ function createRepo(state: FakeState, options: RepoOptions): FakeRepo {
     },
 
     merge(pull, method) {
-      const tip = repo.branches.get(pull.base_ref) ?? pull.base_at_creation;
+      const tip = branchTip(repo, pull.base_ref);
       const head = headSha(repo, pull);
       const parents = method === 'merge' ? [tip, head] : [tip];
       const commit = record(parents, treeOf(repo, head), `${method} ${pull.head_ref} into ${pull.base_ref}`);
@@ -359,14 +357,14 @@ function createRepo(state: FakeState, options: RepoOptions): FakeRepo {
       return commit;
     },
 
-    updateBranch(pull) {
-      const tip = repo.branches.get(pull.base_ref) ?? pull.base_at_creation;
+    updateBranch(pull, tree) {
+      const tip = branchTip(repo, pull.base_ref);
       const head = headSha(repo, pull);
-      const commit = record([head, tip], treeOf(repo, head), `update ${pull.head_ref}`);
+      const merged = tree ?? mergedTree(treeOf(repo, head), treeOf(repo, tip));
+      const commit = record([head, tip], merged, `update ${pull.head_ref}`);
 
       repo.branches.set(pull.head_ref, commit.sha);
       pull.head_sha = commit.sha;
-      pull.base_at_creation = tip;
       pull.updated_at = state.now();
       return commit;
     },
@@ -393,9 +391,22 @@ export function headSha(repo: FakeRepo, pull: PullRequest): string {
   return repo.branches.get(pull.head_ref) ?? pull.head_sha;
 }
 
+/** The sha a branch points at; empty when the branch is gone. */
+export function branchTip(repo: FakeRepo, ref: string): string {
+  return repo.branches.get(ref) ?? '';
+}
+
 /** The tree a commit holds; a sha the fake has no record of still names a stable tree. */
 export function treeOf(repo: FakeRepo, sha: string): string {
   return repo.commits.get(sha)?.tree ?? `tree-of-${sha}`;
+}
+
+/**
+ * The tree a clean merge of two sides holds, named from both so it differs from each:
+ * a merge adds what the other side brought.
+ */
+export function mergedTree(first: string, second: string): string {
+  return `merge-of-${createHash('sha1').update(`${first}\n${second}`).digest('hex').slice(0, 12)}`;
 }
 
 /** True when `ancestor` is reachable from `descendant` through the commits the fake knows. */
@@ -515,7 +526,6 @@ export function mergeRefusal(repo: FakeRepo, pull: PullRequest, request: MergeRe
   const head = headSha(repo, pull);
   if (request.sha !== undefined && request.sha !== head) return { status: 409, code: 'head-modified', context: '' };
 
-  const tip = repo.branches.get(pull.base_ref) ?? pull.base_at_creation;
   for (const requirement of requirementsFor(repo, pull.base_ref, request.caller)) {
     const latest = latestByContext(repo.statuses.get(head) ?? []);
     for (const context of requirement.contexts) {
@@ -524,7 +534,7 @@ export function mergeRefusal(repo: FakeRepo, pull: PullRequest, request: MergeRe
       if (status.state === 'pending') return refuse(requirement, 'check-pending', context);
       if (status.state === 'failure' || status.state === 'error') return refuse(requirement, 'check-failed', context);
     }
-    if (requirement.strict && !isUpToDate(repo, pull, tip)) {
+    if (requirement.strict && !isUpToDate(repo, pull)) {
       return refuse(requirement, 'check-expected', requirement.contexts[0] ?? '');
     }
   }
@@ -538,8 +548,15 @@ function refuse(requirement: Requirement, code: RefusalCode, context: string): R
   return { status: 405, code, context };
 }
 
-function isUpToDate(repo: FakeRepo, pull: PullRequest, tip: string): boolean {
+/**
+ * True when the head already has everything the target has.
+ *
+ * Only the commits in the graph decide it: a target that has not moved is still behind a
+ * head that never contained it, and GitHub refuses that merge under strict protection.
+ */
+export function isUpToDate(repo: FakeRepo, pull: PullRequest): boolean {
+  const tip = branchTip(repo, pull.base_ref);
+  if (tip === '') return true;
   const head = headSha(repo, pull);
-  if (tip === pull.base_at_creation || tip === head) return true;
-  return isAncestor(repo, tip, head);
+  return tip === head || isAncestor(repo, tip, head);
 }

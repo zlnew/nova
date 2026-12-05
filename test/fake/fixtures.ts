@@ -256,7 +256,7 @@ export function repoBody(repo: FakeRepo, caller: Access): RepoBody {
   };
 }
 
-export function statusBody(repo: FakeRepo, sha: string, status: StatusRecord, base: string): StatusBody {
+export function statusBody(sha: string, status: StatusRecord, root: string): StatusBody {
   return {
     id: status.id,
     state: status.state,
@@ -266,23 +266,23 @@ export function statusBody(repo: FakeRepo, sha: string, status: StatusRecord, ba
     creator: { login: status.creator },
     created_at: status.created_at,
     updated_at: status.created_at,
-    url: `${base}/repos/${repo.full_name}/statuses/${sha}`,
+    url: `${root}/statuses/${sha}`,
   };
 }
 
 /** Newest first, as the list endpoint answers. */
-export function statusListBody(repo: FakeRepo, sha: string, base: string): StatusBody[] {
+export function statusListBody(repo: FakeRepo, sha: string, root: string): StatusBody[] {
   const statuses = repo.statuses.get(sha) ?? [];
-  return [...statuses].reverse().map((status) => statusBody(repo, sha, status, base));
+  return [...statuses].reverse().map((status) => statusBody(sha, status, root));
 }
 
-export function combinedBody(repo: FakeRepo, sha: string, base: string): CombinedBody {
+export function combinedBody(repo: FakeRepo, sha: string, root: string): CombinedBody {
   const statuses = repo.statuses.get(sha) ?? [];
   return {
     state: combinedState(statuses),
     sha,
     total_count: statuses.length,
-    statuses: [...statuses].reverse().map((status) => statusBody(repo, sha, status, base)),
+    statuses: [...statuses].reverse().map((status) => statusBody(sha, status, root)),
   };
 }
 
@@ -291,7 +291,7 @@ function refBody(repo: FakeRepo, ref: string, sha: string): RefBody {
 }
 
 export function pullBody(repo: FakeRepo, pull: PullRequest): PullBody {
-  const tip = repo.branches.get(pull.base_ref) ?? pull.base_at_creation;
+  const tip = repo.branches.get(pull.base_ref) ?? '';
   return {
     number: pull.number,
     state: pull.state,
@@ -309,18 +309,20 @@ export function pullBody(repo: FakeRepo, pull: PullRequest): PullBody {
   };
 }
 
-export function branchBody(repo: FakeRepo, ref: string, base: string): BranchBody {
+export function branchBody(repo: FakeRepo, ref: string, root: string): BranchBody {
   const sha = repo.branches.get(ref) ?? '';
   const classic = repo.protection.get(ref);
   const rules = applicableRulesets(repo, ref);
   const contexts = classic === undefined ? [] : [...classic.required_contexts];
 
+  // 'everyone' is the value that was recorded with admins enforced. The value with admins
+  // let past, 'non_admins', was not observed; it follows GitHub's own naming.
   let enforcementLevel = 'off';
   if (classic !== undefined) enforcementLevel = classic.enforce_admins ? 'everyone' : 'non_admins';
 
   return {
     name: ref,
-    commit: { sha, url: `${base}/repos/${repo.full_name}/commits/${sha}` },
+    commit: { sha, url: `${root}/commits/${sha}` },
     protected: classic !== undefined || rules.length > 0,
     protection: {
       enabled: classic !== undefined,
@@ -330,15 +332,15 @@ export function branchBody(repo: FakeRepo, ref: string, base: string): BranchBod
         checks: contexts.map((context) => ({ context, app_id: null })),
       },
     },
-    protection_url: `${base}/repos/${repo.full_name}/branches/${ref}/protection`,
+    protection_url: `${root}/branches/${ref}/protection`,
   };
 }
 
-export function protectionBody(repo: FakeRepo, ref: string, classic: Protection, base: string): ProtectionBody {
-  const root = `${base}/repos/${repo.full_name}/branches/${ref}/protection`;
-  const checks = `${root}/required_status_checks`;
+export function protectionBody(ref: string, classic: Protection, root: string): ProtectionBody {
+  const protection = `${root}/branches/${ref}/protection`;
+  const checks = `${protection}/required_status_checks`;
   return {
-    url: root,
+    url: protection,
     enabled: true,
     required_status_checks: {
       url: checks,
@@ -347,7 +349,7 @@ export function protectionBody(repo: FakeRepo, ref: string, classic: Protection,
       checks: classic.required_contexts.map((context) => ({ context, app_id: null })),
       contexts_url: `${checks}/contexts`,
     },
-    enforce_admins: { url: `${root}/enforce_admins`, enabled: classic.enforce_admins },
+    enforce_admins: { url: `${protection}/enforce_admins`, enabled: classic.enforce_admins },
     required_pull_request_reviews: null,
     restrictions: null,
     required_linear_history: { enabled: false },

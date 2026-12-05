@@ -43,6 +43,32 @@ test('a pull request for a branch that does not exist is refused', async (t) => 
   assert.equal((reply.json as ErrorBody).message, 'Validation Failed');
 });
 
+test('a pull request whose base branch does not exist is refused', async (t) => {
+  const { fake, owner } = await sandbox(t);
+
+  const reply = await call(fake, PULLS, { token: owner, body: { title: 'x', head: 'feature/one', base: 'release' } });
+  assert.equal(reply.status, 422);
+  assert.equal((reply.json as ErrorBody).message, 'Validation Failed');
+});
+
+test('a head with nothing ahead of its base is refused', async (t) => {
+  const { fake, owner, repo } = await sandbox(t);
+  repo.branch('copy', 'base-one');
+
+  const reply = await call(fake, PULLS, { token: owner, body: { title: 'x', head: 'copy', base: 'develop' } });
+  assert.equal(reply.status, 422);
+  assert.equal((reply.json as ErrorBody).message, 'Validation Failed');
+});
+
+test('a second open pull request for the same head and base is refused', async (t) => {
+  const { fake, owner } = await sandbox(t);
+  assert.equal((await call(fake, PULLS, { token: owner, body: { title: 'one', head: 'feature/one' } })).status, 201);
+
+  const again = await call(fake, PULLS, { token: owner, body: { title: 'two', head: 'acme:feature/one' } });
+  assert.equal(again.status, 422);
+  assert.equal((again.json as ErrorBody).message, 'Validation Failed');
+});
+
 test('open pull requests are listed by head, base and state', async (t) => {
   const { fake, owner, repo } = await sandbox(t);
   const first = repo.pull({ head: 'feature/one', title: 'first' });
