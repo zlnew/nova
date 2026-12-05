@@ -212,10 +212,15 @@ node bin/nova.js task release APP-12 --lease <id>           # give it back
 ```
 
 The lease id is the holder's whole proof: a call naming one that is not the task's — another
-task's, one already released, one that ran out — is refused and changes nothing. Two claims
-cannot both land, so exactly one lease exists. Releasing, or a lease that runs out and is swept
-on the service's own cycle, returns the task to the state the claim took it from — READY or
-CHANGES_REQUESTED, never the other — and keeps its notes.
+task's, one already released, one that ran out — is refused and changes nothing. So it is in
+the claim's answer and in the context the holder asks for, and nowhere else: `task show`, a
+list, a timeline, an event and the log say who holds the task and until when, never the id.
+Two claims cannot both land, so exactly one lease exists — also across two connections. A note
+without a lease is the owner's, and only the terminal writes one. Releasing, or a lease that
+runs out and is swept on the service's own cycle, returns the task to the state the claim took
+it from — READY or CHANGES_REQUESTED, never the other — and keeps its notes. The sweep reads
+each lease again before it acts, so one renewed or claimed again is never revoked, and a task
+it cannot put back is named in the log while the leases after it are still returned.
 
 The package is the task, the full text of each cited requirement and its acceptance criteria at
 the approved version, the config digest, the profile with its check names (never their commands
@@ -223,10 +228,15 @@ or test files), the allowed paths, the target branch, the latest failure once ru
 and the notes. It says an agent must not push or merge and that allowed paths are checked after
 submission. Its core is hashed as canonical JSON and stored beside the inputs it was built
 from, so the same inputs give the same hash on any harness; notes are outside that hash, and a
-note added under the lease is in the next package.
+note added under the lease is in the next package. A claim is refused when a cited requirement
+no longer has an approved version — approve a spec version that declares it again, or cancel
+the task and create one that cites what binds — and nothing about the refused claim is written.
+
+A holder may add at most 100 notes to one task, because every package carries all of them; the
+refusal names the limit. Your own notes are not limited by that count.
 
 Every move out of IN_PROGRESS is still one transition of the state table: a release and an
-expiry each record one event, with the lease they ended.
+expiry each record one event, saying where the task went back to and why.
 
 ## State directory
 
