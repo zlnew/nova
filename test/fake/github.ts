@@ -55,6 +55,8 @@ export interface FakeGitHub {
   /** The base URL to hand to the service, as `http://127.0.0.1:<port>`. */
   readonly url: string;
   readonly state: FakeState;
+  /** Answers every later request only after this long, so a test can stop mid-call. */
+  slow(milliseconds: number): void;
   close(): Promise<void>;
 }
 
@@ -76,8 +78,10 @@ class MalformedBody extends Error {
 export async function startFakeGitHub(options: FakeGitHubOptions = {}): Promise<FakeGitHub> {
   const state = createState(options);
   const usage: Usage = { used: 0 };
+  let delayMs = 0;
   const server: Server = createServer((request, response) => {
-    void handle(state, usage, request, response);
+    const started = delayMs > 0 ? new Promise((resolve) => setTimeout(resolve, delayMs)) : Promise.resolve();
+    void started.then(() => handle(state, usage, request, response));
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -94,6 +98,9 @@ export async function startFakeGitHub(options: FakeGitHubOptions = {}): Promise<
   return {
     url: `http://127.0.0.1:${address.port}`,
     state,
+    slow: (milliseconds: number) => {
+      delayMs = milliseconds;
+    },
     close: async () => {
       server.closeAllConnections();
       await new Promise<void>((resolve, reject) => {

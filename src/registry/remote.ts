@@ -7,8 +7,8 @@
  * Nothing here opens a connection; `ssh -G` only prints the configuration a connection
  * would use.
  */
-import { spawnSync } from 'node:child_process';
 import { refusedError } from '../core/errors.ts';
+import { firstLine, runCommand } from '../process/command.ts';
 
 /** How the remote names its host: an SSH target, or an HTTP(S) URL. */
 export type RemoteKind = 'ssh' | 'https';
@@ -31,6 +31,9 @@ export interface GitHubRemote {
 
 /** Runs `ssh -G <host>` and returns its stdout. Injected so tests need no ssh config. */
 export type SshQuery = (host: string) => string;
+
+/** The same query, awaited: what a caller that runs the real `ssh` needs. */
+export type AsyncSshQuery = (host: string) => Promise<string>;
 
 const OWNER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 const SCP_LIKE = /^[^@/\s]+@([^:/\s]+):(.+)$/;
@@ -95,6 +98,25 @@ export function sshHostname(output: string): string | null {
  * to refuse. An HTTPS URL must name github.com directly.
  */
 export function resolveGitHubRemote(url: string, query: SshQuery): GitHubRemote {
+  const parsed = requireRemote(url);
+  if (parsed.kind === 'https') return decided(parsed, parsed.host.toLowerCase());
+  return decided(parsed, sshHostname(query(parsed.host)));
+}
+
+/**
+ * The same rule, for a query that answers asynchronously.
+ *
+ * The real `ssh -G` takes time, and the service cannot block on it, so a caller that runs
+ * the command itself awaits the answer and then applies the rule the synchronous form uses.
+ */
+export async function resolveGitHubRemoteAsync(url: string, query: AsyncSshQuery): Promise<GitHubRemote> {
+  const parsed = requireRemote(url);
+  if (parsed.kind === 'https') return decided(parsed, parsed.host.toLowerCase());
+  return decided(parsed, sshHostname(await query(parsed.host)));
+}
+
+/** The remote URL as a parsed remote, or a refusal when it names no GitHub repository. */
+function requireRemote(url: string): ParsedRemote {
   const parsed = parseRemote(url);
   if (parsed === null) {
     throw refusedError(
@@ -102,9 +124,13 @@ export function resolveGitHubRemote(url: string, query: SshQuery): GitHubRemote 
       'Point origin at GitHub, for example git@github.com:<owner>/<name>.git.',
     );
   }
+  return parsed;
+}
 
+/** The one decision both forms take: the host a remote really reaches must be github.com. */
+function decided(parsed: ParsedRemote, hostname: string | null): GitHubRemote {
   if (parsed.kind === 'https') {
-    if (parsed.host.toLowerCase() !== 'github.com') {
+    if (hostname !== 'github.com') {
       throw refusedError(
         `The origin remote names ${parsed.host}; a Nova repo is a GitHub repository at github.com.`,
         'Only a GitHub repository is a Nova repo; point origin at github.com.',
@@ -113,7 +139,6 @@ export function resolveGitHubRemote(url: string, query: SshQuery): GitHubRemote 
     return { host: 'github.com', owner: parsed.owner, name: parsed.name };
   }
 
-  const hostname = sshHostname(query(parsed.host));
   if (hostname !== 'github.com') {
     throw refusedError(
       `SSH host ${parsed.host} resolves to ${hostname ?? 'nothing'}, not github.com.`,
@@ -123,28 +148,31 @@ export function resolveGitHubRemote(url: string, query: SshQuery): GitHubRemote 
   return { host: 'github.com', owner: parsed.owner, name: parsed.name };
 }
 
-/** The real `ssh -G`, run with the caller's environment and no prompt possible. */
-export function systemSshQuery(env: NodeJS.ProcessEnv): SshQuery {
-  return (host) => {
-    const result = spawnSync('ssh', ['-G', host], {
-      encoding: 'utf8',
+/**
+ * The real `ssh -G`, run with the caller's environment and no prompt possible.
+ *
+ * The call is asynchronous: it shares the service process with the rest of Nova, and one
+ * slow SSH configuration must not stop an answer to anyone else.
+ */
+export function systemSshQuery(env: NodeJS.ProcessEnv): AsyncSshQuery {
+  return async (host) => {
+    const result = await runCommand('ssh', ['-G', host], {
       env: { ...env, GIT_TERMINAL_PROMPT: '0' },
-      timeout: 10_000,
-      maxBuffer: 1024 * 1024,
+      timeoutMs: 10_000,
     });
-    if (result.error !== undefined) {
+    if (result.failure !== null) {
       throw refusedError(
-        `Cannot resolve SSH host ${host}: ${result.error.message}`,
+        `Cannot resolve SSH host ${host}: ${result.failure}`,
         'Install OpenSSH, or point origin at an HTTPS GitHub URL.',
       );
     }
-    if (result.status !== 0) {
-      const cause = String(result.stderr ?? '').trim() || `exit ${String(result.status)}`;
+    if (result.code !== 0) {
+      const cause = firstLine(result.stderr) || `exit ${String(result.code)}`;
       throw refusedError(
         `ssh -G ${host} failed: ${cause}`,
         'Fix the SSH configuration for that host, or use an HTTPS GitHub URL.',
       );
     }
-    return String(result.stdout ?? '');
+    return result.stdout;
   };
 }

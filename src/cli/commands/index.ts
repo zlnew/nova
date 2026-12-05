@@ -6,6 +6,7 @@
  * command that is not in this list is a usage error, never a stub.
  */
 import { configModule } from './config.ts';
+import { decisionsModule } from './decisions.ts';
 import { initModule } from './init.ts';
 import { projectModule } from './project.ts';
 import { repoModule } from './repo.ts';
@@ -22,6 +23,7 @@ export const COMMAND_MODULES: readonly CommandModule[] = [
   workspaceModule,
   projectModule,
   repoModule,
+  decisionsModule,
   initModule,
   configModule,
   passphraseModule,

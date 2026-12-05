@@ -4,10 +4,10 @@ A local control plane and system of record for coding agents: specifications, ta
 verification, evidence and merges are kept by Nova, not by an agent's chat.
 
 Status: in progress. The storage core, the service skeleton, the repo registry, config and
-spec approval run: `nova serve` holds the state directory, `nova status` answers over its Unix
-socket, workspaces, projects and repos can be registered, a repo's `nova.yaml` binds once the
-owner approves it in the terminal, and a spec file binds once they approve that too. Tasks and
-verification arrive next.
+spec approval and the web UI's decision page run: `nova serve` holds the state directory,
+`nova status` answers over its Unix socket, workspaces, projects and repos can be registered,
+each checked for GitHub access, a repo's `nova.yaml` binds once the owner approves it, and a
+spec file binds once they approve that too. Tasks and verification arrive next.
 
 ## Develop
 
@@ -86,6 +86,35 @@ Nova without a method, or a value outside its range. `poll_seconds` accepts 15 t
 `nova init` writes the smallest usable file: no checks, no rules, and one profile with an
 empty check list, so nothing verifies and nothing merges until you say what should.
 
+## GitHub access
+
+Registering a repo proves Nova can reach it, without any prompt. Two halves are checked and
+both must pass; a failure is refused at registration and prints both, so you see which one
+is wrong:
+
+- **git** — `git ls-remote origin` in your clone, with your own SSH key or credential
+  helper. Over SSH, GitHub's greeting names the git identity.
+- **API** — a token of the repo's account, read through `gh auth token`, must read the
+  repo; the account's rights (`admin`, `push`) are what the access check records.
+
+The account is the one `--account` names, or the only github.com account `gh` holds. When
+`gh` holds several, Nova refuses rather than guesses, and lists them. The token is kept in
+the service's memory, fetched again after a 401, and never written: not to the database, a
+log, an event or an error message.
+
+Every repo is checked again at service start, and after `nova repo account` names a new one.
+
+```sh
+node bin/nova.js repo show      # account, git identity, rights, access result and cause
+node bin/nova.js repo account <id> octocat
+node bin/nova.js decisions      # what waits for you, with the cause
+```
+
+While either half cannot authenticate, that repo's GitHub actions are paused — no push,
+status, pull request or merge — and local work goes on. The repo is listed under
+`nova decisions` and in `nova status` with the failing half and its cause, and a token that
+works again lifts the pause at the next check.
+
 ## Specs
 
 The requirements are the owner's own files. A requirement is a `### <REQ> <title> · <domain>`
@@ -127,6 +156,9 @@ draft: it is listed as `draft changes` and nothing about it binds until it is ap
 | `nova.lock` | a small database the running service holds an OS lock on, so a second start exits 5 |
 | `log/service.log` | JSON lines, rotated at 10 MB keeping 3 files |
 | `blobs/`, `clones/`, `runs/` | reserved for content, clones and verification checkouts |
+
+A test build reads `NOVA_GITHUB_API` only when `NOVA_TEST=1`, and then only a loopback URL, so
+the suite never calls GitHub itself.
 
 The directory is created 0700 and the socket is set 0600. A service refuses to start when
 the directory or a socket path left by an earlier run is looser than that, because a state

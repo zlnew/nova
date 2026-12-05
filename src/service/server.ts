@@ -10,7 +10,9 @@ import type { Server } from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
 import { refusedError, serviceError, toNovaError } from '../core/errors.ts';
 import { BUILT_IN_DECISION_KINDS, createDecisionKinds, type DecisionKind } from '../decisions/kinds.ts';
-import { decisionHandlers } from '../decisions/ops.ts';
+import { decisionHandlers, decisionListHandlers } from '../decisions/ops.ts';
+import { GitHubAccounts } from '../github/accounts.ts';
+import { sweepAccess } from '../registry/access.ts';
 import { passphraseHandlers } from '../ui/ops.ts';
 import { openDatabase } from '../store/db.ts';
 import type { ServiceContext, ServiceInfo } from './context.ts';
@@ -49,6 +51,11 @@ export interface StartServiceOptions {
    * binds no TCP port at all, so a test service never fights another one for one.
    */
   readonly ui?: UiListenerRequest | undefined;
+  /**
+   * Milliseconds between the automatic re-checks of every registered repo. Defaults to a
+   * minute, or to `NOVA_POLL_MS` in a test build.
+   */
+  readonly pollIntervalMs?: number | undefined;
 }
 
 /** Where the UI listener is asked to bind; port 0 asks the system for a free one. */
@@ -108,6 +115,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     const ops = createOpRegistry({
       'service.status': (_request, ctx) => buildStatus(ctx.db, ctx.info),
       ...decisionHandlers(kinds),
+      ...decisionListHandlers(),
       ...registryOpHandlers,
       ...configOpHandlers,
       ...passphraseHandlers(),
@@ -136,7 +144,43 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     });
     if (ui !== undefined) log.write({ level: 'info', event: 'ui.started', origin: ui.origin, port: ui.port });
 
-    const running: ServiceParts = { layout, db, server, log, guard, pid: info.pid, ui };
+    // Every registered repo is checked at start and then each poll cycle: a token that
+    // stopped working, or a check an earlier build never ran, is in `nova status` and in the
+    // decision list within one cycle, and its GitHub actions stay paused until then. Nothing
+    // waits on a check, so an unreachable host cannot keep the service from answering; a stop
+    // cancels the one running and waits for it before the database and the log close.
+    const env = options.env ?? process.env;
+    const store = db;
+    const recheck = new AbortController();
+    let sweep: Promise<void> = Promise.resolve();
+    let inFlight = false;
+    const checkNow = (): Promise<void> => {
+      // One sweep at a time: a cycle that arrives while a check is still running is skipped
+      // rather than queued, so a slow host cannot pile checks up.
+      if (inFlight || recheck.signal.aborted) return sweep;
+      inFlight = true;
+      sweep = recheckRepos(store, log, env, recheck.signal).finally(() => {
+        inFlight = false;
+      });
+      return sweep;
+    };
+    const timer = setInterval(() => {
+      void checkNow();
+    }, pollIntervalOf(options));
+    sweep = checkNow();
+
+    const running: ServiceParts = {
+      layout,
+      db,
+      server,
+      log,
+      guard,
+      pid: info.pid,
+      ui,
+      recheck,
+      sweep: () => sweep,
+      halt: () => clearInterval(timer),
+    };
     let closing: Promise<void> | undefined;
 
     return {
@@ -166,6 +210,55 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
   }
 }
 
+/** The re-check interval: a minute, or `NOVA_POLL_MS` when this is a test build. */
+function pollIntervalOf(options: StartServiceOptions): number {
+  if (options.pollIntervalMs !== undefined && options.pollIntervalMs > 0) return options.pollIntervalMs;
+  const env = options.env ?? process.env;
+  if (env.NOVA_TEST === '1') {
+    const raw = Number.parseInt((env.NOVA_POLL_MS ?? '').trim(), 10);
+    if (Number.isFinite(raw) && raw >= 50) return raw;
+  }
+  return 60_000;
+}
+
+/**
+ * Checks every registered repo once, after the socket answers.
+ *
+ * Failures are logged and never thrown: a start must not depend on a host being reachable,
+ * and the repo row already carries whatever went wrong.
+ */
+async function recheckRepos(
+  db: DatabaseSync,
+  log: ServiceLogger,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+): Promise<void> {
+  try {
+    const changed = await sweepAccess(
+      db,
+      { env, accounts: new GitHubAccounts({ env, signal }), signal },
+      { actor: 'service', route: 'service' },
+    );
+    if (signal.aborted) return;
+    for (const repo of changed) {
+      log.write({
+        level: repo.access === 'ok' ? 'info' : 'warn',
+        event: 'repo.access_checked',
+        repo: repo.id,
+        access: repo.access,
+        cause: repo.access_cause,
+      });
+    }
+  } catch (error) {
+    if (signal.aborted) return;
+    log.write({
+      level: 'error',
+      event: 'repo.access_failed',
+      cause: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 /** Starts the service, keeps it in the foreground, and returns the process exit code. */
 export async function runService(options: StartServiceOptions & { onStart?: (service: RunningService) => void }): Promise<number> {
   const service = await startService(options);
@@ -183,11 +276,24 @@ interface ServiceParts {
   readonly guard: InstanceGuard;
   readonly pid: number;
   readonly ui: UiListener | undefined;
+  /** Cancels the re-check that runs after a start. */
+  readonly recheck: AbortController;
+  /** Settles when that re-check has stopped, whatever it was doing. */
+  readonly sweep: () => Promise<void>;
+  /** Stops the cycle that starts the next re-check. */
+  readonly halt: () => void;
 }
 
 async function stop(parts: ServiceParts): Promise<void> {
   if (parts.ui !== undefined) await parts.ui.close();
   if (parts.server.listening) await closeServer(parts.server);
+
+  // A re-check may still be running. Stop the cycle, cancel the check and wait for it before
+  // the database and the log close, so the cycle writes nothing afterwards and none of its
+  // calls outlives it. A check that a request started still ends at its own timeout.
+  parts.halt();
+  parts.recheck.abort();
+  await parts.sweep();
 
   try {
     parts.db.close();
