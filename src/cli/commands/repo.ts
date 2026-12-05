@@ -5,6 +5,7 @@
  * workspace. Resolution is the service's: the command sends the folder it ran in and the
  * service finds the deepest registered clone that holds it.
  */
+import { githubPaused } from '../../github/access.ts';
 import type { RepoDetail, RepoRow, RepoSummary } from '../../registry/types.ts';
 import { requireFlag } from '../args.ts';
 import { callService } from '../client.ts';
@@ -20,6 +21,19 @@ function renderRepo(repo: RepoRow): string {
   ]);
 }
 
+/** What the account may do, as the API half read it. */
+function renderRights(rightsJson: string): string {
+  try {
+    const rights = JSON.parse(rightsJson) as { admin?: unknown; push?: unknown };
+    if (typeof rights.admin === 'boolean' && typeof rights.push === 'boolean') {
+      return `admin ${rights.admin ? 'yes' : 'no'}, push ${rights.push ? 'yes' : 'no'}`;
+    }
+  } catch {
+    // Not a rights object: show what the row holds rather than guess.
+  }
+  return rightsJson === '' ? '{}' : rightsJson;
+}
+
 function renderRepoDetail(shown: RepoDetail): string {
   const repo = shown.repo;
   const lines: Array<readonly [string, string]> = [
@@ -30,8 +44,11 @@ function renderRepoDetail(shown: RepoDetail): string {
     ['project', shown.project.slug],
     ['workspace', shown.workspace.name],
     ['account', orDash(repo.account)],
+    ['git identity', orDash(repo.git_identity)],
+    ['rights', renderRights(repo.rights_json)],
     ['status', repo.status],
     ['access', repo.access],
+    ['github', githubPaused(repo) ? 'paused' : 'active'],
   ];
   if (repo.access_cause !== null && repo.access_cause !== '') lines.push(['cause', repo.access_cause]);
   return detail(lines);

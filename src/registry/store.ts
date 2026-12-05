@@ -6,14 +6,17 @@
  * Every write runs in one transaction with the event that records it, so a refusal leaves
  * no row and no event behind.
  */
-import { spawnSync } from 'node:child_process';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, resolve, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { appendEvent } from '../core/events.ts';
 import { conflictError, internalError, notFoundError, refusedError } from '../core/errors.ts';
+import { checkAccess, describeAccess, gitEnv } from '../github/access.ts';
+import type { GitHubAccounts } from '../github/accounts.ts';
+import { firstLine, runCommand } from '../process/command.ts';
 import { withTx } from '../store/db.ts';
 import { ulid } from '../store/id.ts';
+import { accessRecordOf } from './access.ts';
 import { resolveGitHubRemote, systemSshQuery } from './remote.ts';
 import type {
   ProjectDetail,
@@ -34,9 +37,6 @@ const PREFIX_PATTERN = /^[A-Z][A-Z0-9]{1,7}$/;
 
 /** GitHub account names: alphanumeric or single hyphens, at most 39 characters. */
 const LOGIN_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
-
-/** A written repo has no access result yet; the access check is a separate step. */
-const UNCHECKED_CAUSE = 'the access check has not run yet';
 
 /** Who caused a change, how, and when. */
 export interface MutationContext {
@@ -71,14 +71,18 @@ export interface AddRepoInput extends MutationContext {
   readonly cwd: string;
   readonly project: string;
   readonly account?: string | undefined;
-  /** Environment for `git` and `ssh`; the service's own by default. */
+  /** Environment for `git` and `ssh`, and the accounts `gh` holds. */
   readonly env: NodeJS.ProcessEnv;
+  readonly accounts: GitHubAccounts;
 }
 
 export interface AccountInput extends MutationContext {
   readonly ref: string;
   readonly cwd: string;
   readonly login: string;
+  /** Environment for `git` and `ssh`, and the accounts `gh` holds. */
+  readonly env: NodeJS.ProcessEnv;
+  readonly accounts: GitHubAccounts;
 }
 
 export interface ResolveRepoInput {
@@ -475,22 +479,22 @@ export function resolveRepo(db: DatabaseSync, input: ResolveRepoInput): RepoDeta
 }
 
 /** What a clone's `origin` points at, or a refusal when `git` cannot say. */
-function gitOrigin(path: string, env: NodeJS.ProcessEnv, ...flags: string[]): string {
-  const result = spawnSync('git', ['-C', path, 'remote', 'get-url', ...flags, 'origin'], {
-    encoding: 'utf8',
-    env: { ...env, GIT_TERMINAL_PROMPT: '0' },
-    timeout: 10_000,
+async function gitOrigin(path: string, env: NodeJS.ProcessEnv, ...flags: string[]): Promise<string> {
+  const result = await runCommand('git', ['-C', path, 'remote', 'get-url', ...flags, 'origin'], {
+    env: gitEnv(env),
+    timeoutMs: 10_000,
   });
-  if (result.error !== undefined) {
+  if (result.failure !== null) {
     throw refusedError(
-      `Cannot run git in ${path}: ${result.error.message}`,
+      `Cannot run git in ${path}: ${result.failure}`,
       'Install git, then try again.',
     );
   }
-  const url = String(result.stdout ?? '').trim();
-  if (result.status !== 0 || url === '') {
+  const url = result.stdout.trim();
+  if (result.code !== 0 || url === '') {
+    const cause = firstLine(result.stderr);
     throw refusedError(
-      `${path} is not a git clone with an "origin" remote.`,
+      `${path} is not a git clone with an "origin" remote.${cause === '' ? '' : ` (${cause})`}`,
       'Register the owner\'s clone, and point origin at GitHub: git remote add origin git@github.com:<owner>/<name>.git.',
     );
   }
@@ -498,20 +502,56 @@ function gitOrigin(path: string, env: NodeJS.ProcessEnv, ...flags: string[]): st
 }
 
 /**
+ * Names the account a repo's API calls use.
+ *
+ * A repo that names none takes the only account `gh` holds; when gh holds several, guessing
+ * would check the wrong identity, so the owner is asked to name one instead.
+ */
+async function accountFor(requested: string | undefined, accounts: GitHubAccounts): Promise<string> {
+  if (requested !== undefined) {
+    assertLogin(requested);
+    return requested;
+  }
+
+  const known = await accounts.logins();
+  if (!known.ok) {
+    throw refusedError(
+      `Nova cannot read the GitHub accounts gh holds: ${known.cause}`,
+      'Run "gh auth status", then register the repo again.',
+    );
+  }
+  const [only, ...rest] = known.logins;
+  if (only === undefined) {
+    throw refusedError(
+      'gh holds no github.com account, so no token can read the repo.',
+      'Run "gh auth login --hostname github.com", then register the repo again.',
+    );
+  }
+  if (rest.length > 0) {
+    throw refusedError(
+      `gh holds ${String(known.logins.length)} github.com accounts (${known.logins.join(', ')}), so the account this repo uses must be named.`,
+      'Run "nova repo add <path> --project <slug> --account <login>".',
+    );
+  }
+  return only;
+}
+
+/**
  * Registers the owner's local clone of a GitHub repo.
  *
- * The clone must exist and have a GitHub `origin`; anything else is refused before a row
- * exists. The access check that proves the SSH key and token work is a separate step, so a
- * new repo records the cause instead of claiming a result.
+ * The clone must exist and have a GitHub `origin`, and the access check must pass for the
+ * account the repo names: git has to reach the remote without a prompt, and that account's
+ * token has to read the repo. A failure records nothing and prints both halves, so the
+ * owner sees which one is wrong.
  */
-export function addRepo(db: DatabaseSync, input: AddRepoInput): RepoDetail {
+export async function addRepo(db: DatabaseSync, input: AddRepoInput): Promise<RepoDetail> {
   const project = requireProject(db, input.project);
   const localPath = directoryOf(input.cwd, input.path);
-  const remoteUrl = gitOrigin(localPath, input.env);
-  const remote = resolveGitHubRemote(remoteUrl, systemSshQuery(input.env));
+  const remoteUrl = await gitOrigin(localPath, input.env);
+  const remote = await resolveGitHubRemote(remoteUrl, systemSshQuery(input.env));
   // A push URL can differ from the fetch URL; what is pushed to must be the same repository.
-  for (const pushUrl of gitOrigin(localPath, input.env, '--push', '--all').split('\n')) {
-    const target = resolveGitHubRemote(pushUrl, systemSshQuery(input.env));
+  for (const pushUrl of (await gitOrigin(localPath, input.env, '--push', '--all')).split('\n')) {
+    const target = await resolveGitHubRemote(pushUrl, systemSshQuery(input.env));
     if (`${target.owner}/${target.name}`.toLowerCase() !== `${remote.owner}/${remote.name}`.toLowerCase()) {
       throw refusedError(
         `origin pushes to ${target.owner}/${target.name} but fetches from ${remote.owner}/${remote.name}.`,
@@ -519,8 +559,21 @@ export function addRepo(db: DatabaseSync, input: AddRepoInput): RepoDetail {
       );
     }
   }
-  const account = input.account ?? '';
-  if (account !== '') assertLogin(account);
+  const account = await accountFor(input.account, input.accounts);
+
+  // The check runs before the row exists: a repo Nova cannot reach is refused, not recorded.
+  const result = await checkAccess(
+    { localPath, remoteUrl, owner: remote.owner, name: remote.name, account },
+    { env: input.env, accounts: input.accounts },
+  );
+  if (!result.ok) {
+    throw refusedError(
+      `Nova will not register ${remote.owner}/${remote.name}: ${describeAccess(result)}.`,
+      'Fix the half that failed, then run "nova repo add" again.',
+    );
+  }
+
+  const record = accessRecordOf(result);
   const at = stamp(input);
 
   return withTx(db, (tx) => {
@@ -536,10 +589,10 @@ export function addRepo(db: DatabaseSync, input: AddRepoInput): RepoDetail {
       gh_name: remote.name,
       remote_url: remoteUrl,
       account,
-      git_identity: '',
-      rights_json: '{}',
-      access: 'git_failed',
-      access_cause: UNCHECKED_CAUSE,
+      git_identity: record.git_identity,
+      rights_json: record.rights_json,
+      access: record.access,
+      access_cause: record.access_cause,
       status: 'inactive',
       created_at: at.toISOString(),
     };
@@ -567,31 +620,86 @@ export function addRepo(db: DatabaseSync, input: AddRepoInput): RepoDetail {
       route: input.route,
       type: 'repo.added',
       subject: repo.local_path,
-      data: { repo: repo.id, project: project.id, owner: remote.owner, name: remote.name, remote: remoteUrl },
+      data: {
+        repo: repo.id,
+        project: project.id,
+        owner: remote.owner,
+        name: remote.name,
+        remote: remoteUrl,
+        account,
+        access: repo.access,
+        identity: repo.git_identity,
+        rights: repo.rights_json,
+      },
       now: at,
     });
     return repoDetail(tx, repo);
   });
 }
 
-/** Names the GitHub account a repo's API calls use, and makes the repo wait for approval. */
-export function setRepoAccount(db: DatabaseSync, input: AccountInput): RepoRow {
+/**
+ * Names the GitHub account a repo's API calls use.
+ *
+ * A new account is checked again, as registration is: the repo waits for its config to be
+ * approved, and a check that fails pauses its GitHub actions and lists the repo under
+ * "needs your decision" with the cause. The account change, the new result and the event are
+ * one write.
+ */
+export async function setRepoAccount(db: DatabaseSync, input: AccountInput): Promise<RepoRow> {
   assertLogin(input.login);
+  const repo = findRepoByRef(db, input.ref, input.cwd);
+  if (repo.account === input.login && repo.status === 'inactive') return repo;
+
+  const result = await checkAccess(
+    {
+      localPath: repo.local_path,
+      remoteUrl: repo.remote_url,
+      owner: repo.gh_owner,
+      name: repo.gh_name,
+      account: input.login,
+    },
+    { env: input.env, accounts: input.accounts },
+  );
+  const record = accessRecordOf(result);
   const at = stamp(input);
 
   return withTx(db, (tx) => {
-    const repo = findRepoByRef(tx, input.ref, input.cwd);
-    if (repo.account === input.login && repo.status === 'inactive') return repo;
-
-    tx.prepare('UPDATE repos SET account = ?, status = ? WHERE id = ?').run(input.login, 'inactive', repo.id);
+    tx.prepare(
+      `UPDATE repos SET account = ?, status = ?, access = ?, access_cause = ?, git_identity = ?, rights_json = ?
+       WHERE id = ?`,
+    ).run(
+      input.login,
+      'inactive',
+      record.access,
+      record.access_cause,
+      record.git_identity,
+      record.rights_json,
+      repo.id,
+    );
     appendEvent(tx, {
       actor: input.actor,
       route: input.route,
       type: 'repo.account_changed',
       subject: repo.local_path,
-      data: { repo: repo.id, from: repo.account, to: input.login },
+      data: {
+        repo: repo.id,
+        from: repo.account,
+        to: input.login,
+        access: record.access,
+        cause: record.access_cause,
+        identity: record.git_identity,
+        rights: record.rights_json,
+      },
       now: at,
     });
-    return { ...repo, account: input.login, status: 'inactive' as const };
+    return {
+      ...repo,
+      account: input.login,
+      status: 'inactive' as const,
+      access: record.access,
+      access_cause: record.access_cause,
+      git_identity: record.git_identity,
+      rights_json: record.rights_json,
+    };
   });
 }

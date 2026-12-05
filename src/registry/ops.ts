@@ -5,6 +5,7 @@
  * validates the body, then calls the store, which writes the row and its event together.
  */
 import { usageError } from '../core/errors.ts';
+import { GitHubAccounts } from '../github/accounts.ts';
 import type { ServiceHandler, ServiceRequest } from '../service/ops.ts';
 import {
   addProject,
@@ -105,6 +106,7 @@ export const registryOpHandlers: Record<string, ServiceHandler> = {
       project: text(body, 'project', request.op, true) as string,
       account: text(body, 'account', request.op, false),
       env: process.env,
+      accounts: new GitHubAccounts({ env: process.env }),
       actor: actorOf(request),
       route: routeOf(request),
     });
@@ -116,6 +118,8 @@ export const registryOpHandlers: Record<string, ServiceHandler> = {
       ref: text(body, 'id', request.op, true) as string,
       login: text(body, 'login', request.op, true) as string,
       cwd: cwdOf(body, request),
+      env: process.env,
+      accounts: new GitHubAccounts({ env: process.env }),
       actor: actorOf(request),
       route: routeOf(request),
     });

@@ -15,6 +15,7 @@ import type { ServiceContext } from '../service/context.ts';
 import type { ServiceHandler, ServiceRequest } from '../service/ops.ts';
 import { challengeTarget, commitDecision, prepareDecision, type CommitRequest, type PrepareRequest } from './challenge.ts';
 import type { DecisionEnv, DecisionKinds, DecisionRoute, DecisionValues } from './kinds.ts';
+import { needsDecisions } from './needs.ts';
 import { createBlobStore } from '../store/blobs.ts';
 
 /** What a kind may reach beside the database: the state directory's blob store. */
@@ -161,5 +162,16 @@ export function decisionHandlers(kinds: DecisionKinds): Record<string, ServiceHa
       };
       return commitDecision(kinds, context.db, commit, envOf(context));
     },
+  };
+}
+
+/**
+ * The reads over owner decisions: what is waiting, in one list.
+ *
+ * A list is not a decision, so it answers any client; nothing here changes a row.
+ */
+export function decisionListHandlers(): Record<string, ServiceHandler> {
+  return {
+    'decisions.list': (_request, context) => needsDecisions(context.db),
   };
 }

@@ -10,7 +10,9 @@ import type { Server } from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
 import { refusedError, serviceError, toNovaError } from '../core/errors.ts';
 import { BUILT_IN_DECISION_KINDS, createDecisionKinds, type DecisionKind } from '../decisions/kinds.ts';
-import { decisionHandlers } from '../decisions/ops.ts';
+import { decisionHandlers, decisionListHandlers } from '../decisions/ops.ts';
+import { GitHubAccounts } from '../github/accounts.ts';
+import { sweepAccess } from '../registry/access.ts';
 import { passphraseHandlers } from '../ui/ops.ts';
 import { openDatabase } from '../store/db.ts';
 import type { ServiceContext, ServiceInfo } from './context.ts';
@@ -107,6 +109,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     const ops = createOpRegistry({
       'service.status': (_request, ctx) => buildStatus(ctx.db, ctx.info),
       ...decisionHandlers(kinds),
+      ...decisionListHandlers(),
       ...registryOpHandlers,
       ...configOpHandlers,
       ...passphraseHandlers(),
@@ -133,6 +136,12 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       socket: layout.socket,
     });
     if (ui !== undefined) log.write({ level: 'info', event: 'ui.started', origin: ui.origin, port: ui.port });
+
+    // Every registered repo is checked again, in the background: a token that stopped
+    // working, or a check an earlier build never ran, is in `nova status` and in the
+    // decision list shortly after the start, and its GitHub actions stay paused until then.
+    // Nothing waits on this, so an unreachable host cannot keep the service from answering.
+    void recheckRepos(db, log, options.env ?? process.env);
 
     const running: ServiceParts = { layout, db, server, log, guard, pid: info.pid, ui };
     let closing: Promise<void> | undefined;
@@ -161,6 +170,36 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     log.close();
     guard?.release();
     throw toNovaError(error);
+  }
+}
+
+/**
+ * Checks every registered repo once, after the socket answers.
+ *
+ * Failures are logged and never thrown: a start must not depend on a host being reachable,
+ * and the repo row already carries whatever went wrong.
+ */
+async function recheckRepos(db: DatabaseSync, log: ServiceLogger, env: NodeJS.ProcessEnv): Promise<void> {
+  try {
+    const changed = await sweepAccess(db, { env, accounts: new GitHubAccounts({ env }) }, {
+      actor: 'service',
+      route: 'service',
+    });
+    for (const repo of changed) {
+      log.write({
+        level: repo.access === 'ok' ? 'info' : 'warn',
+        event: 'repo.access_checked',
+        repo: repo.id,
+        access: repo.access,
+        cause: repo.access_cause,
+      });
+    }
+  } catch (error) {
+    log.write({
+      level: 'error',
+      event: 'repo.access_failed',
+      cause: error instanceof Error ? error.message : String(error),
+    });
   }
 }
 

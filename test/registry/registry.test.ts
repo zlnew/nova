@@ -7,8 +7,10 @@ import { verifyChain } from '../../src/core/events.ts';
 import { parseRemote, resolveGitHubRemote, sshHostname } from '../../src/registry/remote.ts';
 import type { ProjectRow, RepoDetail, RepoRow, WorkspaceRow } from '../../src/registry/types.ts';
 import { openDatabase } from '../../src/store/db.ts';
-import { runNova, sandbox, startService } from '../process/helpers.ts';
-import { cloneWithRemote, fakeSsh, pathWith, sandboxEnv } from './helpers.ts';
+import { accessEnv } from '../access/helpers.ts';
+import { startFakeGitHub, type FakeGitHub } from '../fake/github.ts';
+import { runNova, sandbox, startService, type Sandbox } from '../process/helpers.ts';
+import { cloneWithRemote } from './helpers.ts';
 
 interface Envelope<T> {
   ok: boolean;
@@ -29,6 +31,30 @@ function mkdirOf(box: { path(...segments: string[]): string }, name: string): st
   return path;
 }
 
+/** The dashboard account these tests give `gh`, and the token the fake API accepts for it. */
+const ACCOUNT = 'alice';
+const TOKEN = 'ghp_plantedREGISTRY1';
+
+/**
+ * A fake GitHub holding `acme/app` with one account, and the environment a service under
+ * test runs with: the fake git, `gh` and `ssh` first on `PATH`, and the API on loopback.
+ */
+async function appFake(
+  box: Sandbox,
+  options: { readonly aliases?: Record<string, string> | undefined } = {},
+): Promise<{ fake: FakeGitHub; env: Record<string, string> }> {
+  const fake = await startFakeGitHub();
+  const repo = fake.state.repo({ owner: 'acme', name: 'app' });
+  fake.state.account(ACCOUNT, { token: TOKEN });
+  fake.state.grant(repo, ACCOUNT, { admin: true, push: true });
+  const access = accessEnv(box.root, fake, {
+    accounts: { [ACCOUNT]: TOKEN },
+    greeting: ACCOUNT,
+    ...(options.aliases === undefined ? {} : { aliases: options.aliases }),
+  });
+  return { fake, env: access.env };
+}
+
 function eventTypes(database: string): string[] {
   const db = openDatabase(database);
   try {
@@ -41,7 +67,7 @@ function eventTypes(database: string): string[] {
 
 test('FR-702.1 a workspace records its folder, a project belongs to one workspace and links repos, and a repo without a GitHub remote is refused', async () => {
   const box = sandbox();
-  const env = sandboxEnv(box.root, { PATH: pathWith(fakeSsh(box.root, { 'github.office': 'github.com' })) });
+  const { fake, env } = await appFake(box, { aliases: { 'github.office': 'github.com' } });
   const workspaceDir = box.path('personal');
   mkdirSync(workspaceDir);
 
@@ -140,13 +166,14 @@ test('FR-702.1 a workspace records its folder, a project belongs to one workspac
       db.close();
     }
   } finally {
+    await fake.close();
     box.dispose();
   }
 });
 
 test('FR-702.2 the CLI inside a registered repo resolves its workspace, project and repo from the current folder', async () => {
   const box = sandbox();
-  const env = sandboxEnv(box.root, { PATH: pathWith(fakeSsh(box.root, {})) });
+  const { fake, env } = await appFake(box);
   const workspaceDir = box.path('personal');
   mkdirSync(workspaceDir);
   const clone = cloneWithRemote(box.root, 'app', 'https://github.com/acme/app.git');
@@ -180,6 +207,7 @@ test('FR-702.2 the CLI inside a registered repo resolves its workspace, project 
       await service.stop();
     }
   } finally {
+    await fake.close();
     box.dispose();
   }
 });
@@ -210,7 +238,7 @@ test('FR-702.3 nova init writes a starter nova.yaml with a default profile and n
   }
 });
 
-test('FR-702.1 the GitHub remote forms are accepted and an SSH alias is resolved through ssh -G', () => {
+test('FR-702.1 the GitHub remote forms are accepted and an SSH alias is resolved through ssh -G', async () => {
   assert.deepEqual(parseRemote('git@github.com:acme/app.git'), {
     kind: 'ssh',
     host: 'github.com',
@@ -238,14 +266,17 @@ test('FR-702.1 the GitHub remote forms are accepted and an SSH alias is resolved
     return 'user git\nhostname github.com\nidentityfile none\n';
   };
 
-  assert.deepEqual(resolveGitHubRemote('git@github.office:acme/app.git', ssh), {
+  assert.deepEqual(await resolveGitHubRemote('git@github.office:acme/app.git', ssh), {
     host: 'github.com',
     owner: 'acme',
     name: 'app',
   });
   assert.deepEqual(queried, ['github.office'], 'the SSH host is resolved, not assumed');
-  assert.throws(() => resolveGitHubRemote('git@work.example:acme/app.git', () => 'hostname gitlab.example\n'), /github\.com/);
-  assert.throws(() => resolveGitHubRemote('https://gitlab.example/acme/app.git', ssh), /GitHub/);
+  await assert.rejects(
+    resolveGitHubRemote('git@work.example:acme/app.git', () => 'hostname gitlab.example\n'),
+    /github\.com/,
+  );
+  await assert.rejects(resolveGitHubRemote('https://gitlab.example/acme/app.git', ssh), /GitHub/);
   assert.equal(sshHostname('user git\nhostname github.com\n'), 'github.com');
   assert.equal(sshHostname('user git\n'), null);
 });
@@ -258,7 +289,7 @@ test('FR-702.1 a host that would reach ssh as an option is not a GitHub remote',
 
 test('FR-702.1 a clone that would push anywhere but its GitHub repository is refused', async () => {
   const box = sandbox();
-  const env = sandboxEnv(box.root, { PATH: pathWith(fakeSsh(box.root, {})) });
+  const { fake, env } = await appFake(box);
   const workspaceDir = mkdirOf(box, 'personal');
   try {
     const service = await startService(box.home, { env });
@@ -279,6 +310,7 @@ test('FR-702.1 a clone that would push anywhere but its GitHub repository is ref
       await service.stop();
     }
   } finally {
+    await fake.close();
     box.dispose();
   }
 });
