@@ -7,6 +7,7 @@ import { SPEC_APPROVE_KIND } from '../../src/specs/names.ts';
 import { createBlobStore } from '../../src/store/blobs.ts';
 import { addNote, claimTask, taskContext, type Claimed } from '../../src/tasks/leases.ts';
 import { RULES_FOR_AGENTS, latestPackage, type ContextPackage } from '../../src/tasks/package.ts';
+import { loadTask } from '../../src/tasks/store.ts';
 
 const HOUR = 3_600_000;
 
@@ -23,6 +24,17 @@ Source: an owner note
 ### FR-102 Freeze the approved bytes · technical
 Source: an owner note
 - FR-102.1 WHEN a file is approved, Nova SHALL serve the bytes it approved. Verify: auto
+`;
+
+/** The same file after an approval that no longer declares FR-102. */
+const ONE_REQUIREMENT = `---
+id: app-v1
+phase: 1
+---
+
+### FR-101 Read requirements from files · business-rule
+Source: an owner note
+- FR-101.1 WHEN Nova reads a spec folder, it SHALL list every requirement. Verify: auto
 `;
 
 /** The same file after the owner edited the working copy, which is not what binds. */
@@ -323,6 +335,55 @@ test('a config edited without being approved never reaches a package', async () 
     const task = await box.create();
     const built = packageOf(box, task.key);
     assert.equal(built.core.profile.owner_review, false, 'the approved profile binds, not the file on disk');
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-301.1 a claim is refused when a cited requirement has no approved text any more', async () => {
+  const box = taskSandbox();
+  try {
+    approveSpecText(box, SPEC_PATH, TWO_REQUIREMENTS);
+    const task = await box.create({ req_ids: ['FR-101', 'FR-102'] });
+    // A later approval declares only one of the two the task cites.
+    approveSpecText(box, SPEC_PATH, ONE_REQUIREMENT);
+
+    assert.throws(
+      () => claimNow(box, task.key),
+      (error: unknown) => {
+        const failure = error as { exitCode?: number; message?: string; hint?: string };
+        assert.equal(failure.exitCode, 4);
+        assert.match(failure.message ?? '', /FR-102/, 'the refusal names the id with no approved text');
+        assert.doesNotMatch(failure.message ?? '', /FR-101/, 'and not the ids that are still approved');
+        assert.match(failure.hint ?? '', /approve|new task/i, 'the refusal says what to do about it');
+        return true;
+      },
+    );
+
+    const untouched = loadTask(box.db, task.key);
+    assert.equal(untouched.state, 'READY', 'a refused claim leaves the state as it was');
+    assert.equal(untouched.lease_id, null, 'no lease was granted');
+    assert.equal(untouched.lease_holder, null);
+    assert.equal(untouched.lease_expires_at, null);
+    assert.equal(packageRows(box, task.id).length, 0, 'and no package was stored');
+    assert.equal(
+      Number(
+        (box.db
+          .prepare("SELECT COUNT(*) AS total FROM events WHERE subject = ? AND type = 'task.transition'")
+          .get(task.key) as { total?: number }).total ?? 0,
+      ),
+      2,
+      'and no transition was recorded',
+    );
+
+    // The id it does cite is enough once the task cites nothing else: a task created for the
+    // requirement that still binds can be claimed.
+    const smaller = await box.create({ objective: 'the other task', req_ids: ['FR-101'] });
+    const claimed = claimNow(box, smaller.key);
+    assert.deepEqual(
+      claimed.package.core.requirements.map((requirement) => requirement.id),
+      ['FR-101'],
+    );
   } finally {
     box.close();
   }

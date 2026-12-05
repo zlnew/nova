@@ -145,6 +145,19 @@ export function buildCore(db: DatabaseSync, env: DecisionEnv, task: TaskRow): Pa
     );
   }
 
+  // Every cited requirement must be here in full. One that a later approval dropped is not
+  // something to leave out quietly: the task exists to serve it, so the claim is refused and
+  // the package is not built at all.
+  const requirements = approvedRequirements(db, task.repo_id, task.req_ids);
+  const carried = new Set(requirements.map((requirement) => requirement.id));
+  const missing = task.req_ids.filter((id) => !carried.has(id));
+  if (missing.length > 0) {
+    throw refusedError(
+      `Task ${task.key} cites ${missing.join(', ')}, and no approved spec version declares ${missing.length === 1 ? 'it' : 'them'} any more.`,
+      'Approve a spec version that declares them again, or cancel the task and create a new one that cites what binds.',
+    );
+  }
+
   const checks: PackageCheck[] = [];
   for (const name of profile.checks) {
     const check = approved.config.checks[name];
@@ -163,7 +176,7 @@ export function buildCore(db: DatabaseSync, env: DecisionEnv, task: TaskRow): Pa
       target: task.target,
       allowed_paths: [...task.allowed_paths],
     },
-    requirements: approvedRequirements(db, task.repo_id, task.req_ids),
+    requirements,
     config_digest: approved.version.digest,
     profile: { name: rule.profile, owner_review: profile.owner_review, checks },
     rules_for_agents: RULES_FOR_AGENTS,
