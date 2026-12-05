@@ -3,10 +3,11 @@
 A local control plane and system of record for coding agents: specifications, tasks,
 verification, evidence and merges are kept by Nova, not by an agent's chat.
 
-Status: in progress. The storage core, the service skeleton, the repo registry and config
-approval run: `nova serve` holds the state directory, `nova status` answers over its Unix
-socket, workspaces, projects and repos can be registered, and a repo's `nova.yaml` binds
-once the owner approves it in the terminal. Tasks, specs and verification arrive next.
+Status: in progress. The storage core, the service skeleton, the repo registry, config and
+spec approval run: `nova serve` holds the state directory, `nova status` answers over its Unix
+socket, workspaces, projects and repos can be registered, a repo's `nova.yaml` binds once the
+owner approves it in the terminal, and a spec file binds once they approve that too. Tasks and
+verification arrive next.
 
 ## Develop
 
@@ -84,6 +85,36 @@ Nova without a method, or a value outside its range. `poll_seconds` accepts 15 t
 
 `nova init` writes the smallest usable file: no checks, no rules, and one profile with an
 empty check list, so nothing verifies and nothing merges until you say what should.
+
+## Specs
+
+The requirements are the owner's own files. A requirement is a `### <REQ> <title> · <domain>`
+heading, and each acceptance criterion is a `- <REQ>.<n> <text> Verify: …` line under it, where
+the pointer says how it is proven: `auto`, `manual`, `exit <text>`, `check:<name>` or a test id
+`T-<id>`. A front-matter `phase:` or a `## Phase <n>` heading sets the phase, and a heading
+without a domain has none.
+
+The files are the ones the approved `nova.yaml` lists under `specs:`:
+
+```yaml
+specs: [docs/specs/*.md]      # `*` stops at a folder, `**` crosses one
+```
+
+```sh
+node bin/nova.js spec list [<path>]            # every requirement and AC, with id, phase, domain and Verify
+node bin/nova.js spec diff [<path>]            # working copies against the versions that bind
+node bin/nova.js spec show <path> [--digest]   # the approved bytes of any version
+node bin/nova.js spec approve <path>           # an owner decision, in your terminal
+```
+
+`approve` shows the diff from the previously approved version and asks for the digest it
+printed. It refuses a file whose ids another file of the same project already declares, an AC
+with no Verify pointer, and a `check:` pointer that names no check of the approved
+`nova.yaml` — each problem printed with its line, and nothing recorded.
+
+An approval files the bytes under their sha256, so `spec show --digest` still answers after the
+file changed, was removed, or its branch was rewritten. Editing a spec file afterwards is a
+draft: it is listed as `draft changes` and nothing about it binds until it is approved.
 
 ## State directory
 
