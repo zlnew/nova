@@ -1,0 +1,172 @@
+/**
+ * The fresh checkout and the merge result a run verifies.
+ *
+ * A run verifies what would land, not what was submitted: a detached worktree of the head, and
+ * — when the target has moved on — a merge commit of the head and the target tip, made by
+ * Nova, with the head as first parent. That is the shape GitHub's own "update branch" gives, so
+ * the tree a run judges is the tree a merge would land.
+ *
+ * The worktree is a checkout of somebody's content, so every call here runs with the hardened
+ * environment of the git layer: no hook, no signing, no program a global config could name.
+ * When the head already contains the target tip, no merge is made at all and the head itself
+ * is the merge result.
+ */
+import { GIT_TIMEOUT_MS, gitCause, localGitEnv, runGit } from './git.ts';
+import type { MergeOutcome } from './types.ts';
+
+/** The commit a merge commit is made by. */
+export const NOVA_NAME = 'Nova';
+export const NOVA_EMAIL = 'nova@localhost';
+
+export interface CheckoutOptions {
+  readonly clone: string;
+  readonly worktree: string;
+  readonly head: string;
+  readonly targetTip: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly signal?: AbortSignal | undefined;
+  readonly timeoutMs?: number | undefined;
+}
+
+export interface CheckoutResult {
+  /** The merge result, or the conflicts; null when the checkout itself failed. */
+  readonly outcome: MergeOutcome | null;
+  readonly failure: string | null;
+}
+
+/** Runs one git call for this checkout and reports why it failed, or null when it worked. */
+async function step(
+  options: CheckoutOptions,
+  cwd: string,
+  args: readonly string[],
+): Promise<string | null> {
+  const result = await runGit(args, {
+    cwd,
+    env: localGitEnv(options.env),
+    timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+  if (result.failure !== null) return gitCause(result);
+  if (result.code !== 0) return gitCause(result);
+  return null;
+}
+
+/**
+ * Checks out `head` detached and builds the merge result.
+ *
+ * A failure to create the checkout or to run git is returned as a cause, because a damaged
+ * clone or a full disk is not a verdict about the change: the caller records an undecided run.
+ * A conflict is a verdict, and comes back with its paths.
+ */
+export async function checkoutAndMerge(options: CheckoutOptions): Promise<CheckoutResult> {
+  const created = await step(options, options.clone, ['worktree', 'add', '--detach', '--quiet', options.worktree, options.head]);
+  if (created !== null) return { outcome: null, failure: `the checkout could not be made: ${created}` };
+
+  const ancestor = await runGit(['merge-base', '--is-ancestor', options.targetTip, options.head], {
+    cwd: options.worktree,
+    env: localGitEnv(options.env),
+    timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+  if (ancestor.failure !== null) return { outcome: null, failure: `git could not run: ${ancestor.failure}` };
+  // 0: the head already holds the target tip. 1: it does not, so the two are merged.
+  if (ancestor.code !== 0 && ancestor.code !== 1) {
+    return { outcome: null, failure: `the head and the target tip could not be compared: ${gitCause(ancestor)}` };
+  }
+
+  if (ancestor.code === 0) {
+    const tree = await revParse(options, options.head, '^{tree}');
+    return tree.ok ? { outcome: { kind: 'head', commit: options.head, tree: tree.value }, failure: null } : { outcome: null, failure: tree.cause };
+  }
+
+  return merge(options);
+}
+
+/** Makes the merge commit, or reports what stopped it. */
+async function merge(options: CheckoutOptions): Promise<CheckoutResult> {
+  const identity: NodeJS.ProcessEnv = {
+    GIT_AUTHOR_NAME: NOVA_NAME,
+    GIT_AUTHOR_EMAIL: NOVA_EMAIL,
+    GIT_COMMITTER_NAME: NOVA_NAME,
+    GIT_COMMITTER_EMAIL: NOVA_EMAIL,
+  };
+  const merged = await runGit(
+    [
+      '-c',
+      `user.name=${NOVA_NAME}`,
+      '-c',
+      `user.email=${NOVA_EMAIL}`,
+      'merge',
+      '--no-ff',
+      '--no-edit',
+      options.targetTip,
+    ],
+    {
+      cwd: options.worktree,
+      env: { ...localGitEnv(options.env), ...identity },
+      timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    },
+  );
+  if (merged.failure !== null) return { outcome: null, failure: `the merge could not run: ${merged.failure}` };
+
+  if (merged.code !== 0) {
+    const conflicts = await unmergedPaths(options);
+    if (conflicts === null) return { outcome: null, failure: `the merge failed: ${gitCause(merged)}` };
+    if (conflicts.length === 0) return { outcome: null, failure: `the merge failed: ${gitCause(merged)}` };
+    return { outcome: { kind: 'conflict', paths: conflicts }, failure: null };
+  }
+
+  const commit = await revParse(options, 'HEAD');
+  if (!commit.ok) return { outcome: null, failure: commit.cause };
+  const tree = await revParse(options, 'HEAD', '^{tree}');
+  if (!tree.ok) return { outcome: null, failure: tree.cause };
+  const parentLine = await runGit(['rev-list', '--parents', '-n', '1', 'HEAD'], {
+    cwd: options.worktree,
+    env: localGitEnv(options.env),
+    timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+  if (parentLine.failure !== null || parentLine.code !== 0) {
+    return { outcome: null, failure: `the merge result could not be read back: ${gitCause(parentLine)}` };
+  }
+  const [, first, second] = parentLine.stdout.trim().split(/\s+/);
+  if (first !== options.head || second !== options.targetTip) {
+    return {
+      outcome: null,
+      failure: `the merge result ${commit.value} has parents ${String(first)} and ${String(second)}, not the head and the target tip`,
+    };
+  }
+  return { outcome: { kind: 'merged', commit: commit.value, tree: tree.value, parents: [options.head, options.targetTip] }, failure: null };
+}
+
+/** The paths a merge left unmerged, NUL-separated so a space or a newline in a name is one name. */
+async function unmergedPaths(options: CheckoutOptions): Promise<readonly string[] | null> {
+  const result = await runGit(['diff', '--name-only', '-z', '--diff-filter=U'], {
+    cwd: options.worktree,
+    env: localGitEnv(options.env),
+    timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
+    maxBytes: 8 * 1024 * 1024,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+  if (result.failure !== null || result.code !== 0) return null;
+  const seen = new Set<string>();
+  for (const name of result.stdout.split('\0')) if (name !== '') seen.add(name);
+  return [...seen];
+}
+
+type RevParse = { readonly ok: true; readonly value: string } | { readonly ok: false; readonly cause: string };
+
+/** One revision read from the checkout. */
+async function revParse(options: CheckoutOptions, revision: string, suffix = ''): Promise<RevParse> {
+  const result = await runGit(['rev-parse', '--verify', `${revision}${suffix}`], {
+    cwd: options.worktree,
+    env: localGitEnv(options.env),
+    timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+  if (result.failure !== null || result.code !== 0) {
+    return { ok: false, cause: `the checkout could not be read back: ${gitCause(result)}` };
+  }
+  return { ok: true, value: result.stdout.trim() };
+}

@@ -1,0 +1,80 @@
+/**
+ * What one verification run hands back to the service.
+ *
+ * A run is finished with the database: it makes a checkout, builds the merge result, runs the
+ * checks and stores the bytes those checks wrote, and only the caller turns that into evidence
+ * rows, an outcome and a status. Every value here is what the run itself observed, so a caller
+ * never has to ask the filesystem again after the checkout is gone.
+ */
+
+/** What a check came to. A check that cannot be decided is not a pass and not a fail. */
+export type CheckResult = 'PASS' | 'FAIL' | 'INCONCLUSIVE';
+
+/** Bytes a run stored, named as the evidence row names it. */
+export interface Artifact {
+  /** `log` for what the check printed, `report` for the file it wrote. */
+  readonly name: string;
+  /** The sha256 the bytes are filed under, of the bytes as stored (masked). */
+  readonly digest: string;
+  readonly bytes: number;
+}
+
+/** One check of the profile, as it ran. */
+export interface CheckEvidence {
+  readonly check: string;
+  /** The line the approved config shows beside this check. */
+  readonly proves: string;
+  /** The command the check declares. */
+  readonly command: string;
+  /** The command run before it, or null when the check declares none. */
+  readonly setup: string | null;
+  readonly result: CheckResult;
+  /** The exit code of the command that decided the result; null when there was none. */
+  readonly exit_code: number | null;
+  readonly started_at: string;
+  readonly ended_at: string;
+  /** Why the result is what it is, when the exit code does not say it: a timeout, a report not read. */
+  readonly notes: readonly string[];
+  readonly artifacts: readonly Artifact[];
+}
+
+/** The merge result a run built, or the conflicts that stopped it. */
+export type MergeOutcome =
+  | {
+      /** The head already held the target tip's content, so it stands as the merge result. */
+      readonly kind: 'head';
+      readonly commit: string;
+      readonly tree: string;
+    }
+  | {
+      readonly kind: 'merged';
+      readonly commit: string;
+      readonly tree: string;
+      /** Always the head first and the target tip second. */
+      readonly parents: readonly [string, string];
+    }
+  | {
+      readonly kind: 'conflict';
+      /** Every path the merge could not decide, as git names it. */
+      readonly paths: readonly string[];
+    };
+
+/** Everything one run observed, and the only thing the caller stores. */
+export interface RunEvidence {
+  readonly run_id: string;
+  readonly repo_id: string;
+  readonly head: string;
+  readonly target_tip: string;
+  /** Null when the run never got as far as a merge result. */
+  readonly merge: MergeOutcome | null;
+  readonly started_at: string;
+  readonly ended_at: string;
+  /** Why the run has no merge result and no checks: a clone, a fetch, a checkout that failed. */
+  readonly failure: string | null;
+  readonly checks: readonly CheckEvidence[];
+}
+
+/** The run, plus whether its checkout was taken away afterwards. */
+export interface RunResult extends RunEvidence {
+  readonly cleaned: boolean;
+}
