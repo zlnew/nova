@@ -8,10 +8,15 @@
  */
 import { firstLine } from '../process/command.ts';
 
+/** How a request treats a redirect: a test build never follows one. */
+export type RedirectMode = 'follow' | 'error' | 'manual';
+
 /** Where API calls go, or why this build may not make one. */
 export interface ApiEndpoint {
   readonly base: string | null;
   readonly cause: string | null;
+  /** A test build never follows a redirect, so it cannot be led off loopback. */
+  readonly redirect: RedirectMode;
 }
 
 /** What GitHub says about one account's rights on one repository. */
@@ -29,41 +34,47 @@ export interface RepoLookup {
 
 const PUBLIC_API = 'https://api.github.com';
 const TIMEOUT_MS = 10_000;
-const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost']);
+const LOOPBACK = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
 
 /** The API base this process may use; a test build must stay on loopback. */
 export function apiEndpoint(env: NodeJS.ProcessEnv): ApiEndpoint {
-  if (env.NOVA_TEST !== '1') return { base: PUBLIC_API, cause: null };
+  if (env.NOVA_TEST !== '1') return { base: PUBLIC_API, cause: null, redirect: 'follow' };
 
+  const redirect: RedirectMode = 'manual';
   const given = (env.NOVA_GITHUB_API ?? '').trim();
   if (given === '') {
-    return { base: null, cause: 'NOVA_GITHUB_API is not set, and a test build does not call GitHub' };
+    return {
+      base: null,
+      cause: 'NOVA_GITHUB_API is not set, and a test build does not call GitHub',
+      redirect,
+    };
   }
   let url: URL;
   try {
     url = new URL(given);
   } catch {
-    return { base: null, cause: `NOVA_GITHUB_API is not a URL: ${JSON.stringify(given)}` };
+    return { base: null, cause: `NOVA_GITHUB_API is not a URL: ${JSON.stringify(given)}`, redirect };
   }
   if (!LOOPBACK.has(url.hostname)) {
-    return { base: null, cause: `NOVA_GITHUB_API must name a loopback server, not ${url.hostname}` };
+    return { base: null, cause: `NOVA_GITHUB_API must name a loopback server, not ${url.hostname}`, redirect };
   }
-  return { base: given.replace(/\/+$/, ''), cause: null };
+  return { base: given.replace(/\/+$/, ''), cause: null, redirect };
 }
 
 /** Reads one repository with one token. The token is sent, never echoed anywhere. */
 export async function readRepo(
-  base: string,
+  endpoint: { readonly base: string; readonly redirect: RedirectMode },
   token: string,
   owner: string,
   name: string,
   signal?: AbortSignal | undefined,
 ): Promise<RepoLookup> {
-  const url = `${base}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+  const url = `${endpoint.base}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
   let response: Response;
   try {
     response = await fetch(url, {
       method: 'GET',
+      redirect: endpoint.redirect,
       headers: {
         accept: 'application/vnd.github+json',
         'x-github-api-version': '2022-11-28',

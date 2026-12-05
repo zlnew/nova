@@ -130,8 +130,21 @@ RECORD=${quoted(record ?? '')}
 if [ -n "$RECORD" ]; then
   printf 'git %s terminal_prompt=%s ssh_command=%s\\n' "$*" "\${GIT_TERMINAL_PROMPT:-}" "\${GIT_SSH_COMMAND:-}" >> "$RECORD"
 fi
-if [ "$1" = "-C" ] && [ "$3" = "ls-remote" ]; then
-  dir="$2"
+dir=''
+next_is_dir=no
+wants_ls_remote=no
+for arg in "$@"; do
+  if [ "$next_is_dir" = "yes" ]; then
+    dir="$arg"
+    next_is_dir=no
+    continue
+  fi
+  case "$arg" in
+    -C) next_is_dir=yes ;;
+    ls-remote) wants_ls_remote=yes ;;
+  esac
+done
+if [ -n "$dir" ] && [ "$wants_ls_remote" = "yes" ]; then
   url=$("$REAL" -C "$dir" remote get-url origin 2>/dev/null)
   case "$url" in
     https://github.com/*)
@@ -139,6 +152,8 @@ if [ "$1" = "-C" ] && [ "$3" = "ls-remote" ]; then
       if [ -d "$REMOTES/$name.git" ]; then
         exec "$REAL" -C "$dir" ls-remote "$REMOTES/$name.git"
       fi
+      echo "fake git: no bare clone at $REMOTES/$name.git, and a test never calls GitHub" >&2
+      exit 128
       ;;
   esac
 fi

@@ -99,9 +99,11 @@ export class GitHubAccounts {
       this.#tokens.set(login, printed);
       return { ok: true, token: printed };
     }
-    // The reason is gh's own words, never the value it printed: that value is a secret even
-    // when it is not usable.
-    const cause = firstLine(result.stderr) || firstLine(result.stdout) || `gh exited ${String(result.code)}`;
+    // The reason is gh's own error text, never a word of its stdout: what gh prints there is
+    // the token, so only a failure that says why it failed may become a cause.
+    const cause =
+      firstLine(result.stderr) ||
+      (result.code === 0 ? 'gh printed no usable token' : `gh exited ${String(result.code)}`);
     return { ok: false, cause: `no token for "${login}": ${cause}` };
   }
 

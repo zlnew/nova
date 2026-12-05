@@ -62,12 +62,40 @@ export function githubPaused(repo: { readonly access: RepoRow['access'] }): bool
 /** `Hi <login>!` is GitHub's SSH greeting, and the only place it names the git identity. */
 const GREETING = /Hi ([A-Za-z0-9-]+)!/;
 
-/** The environment a git call gets: no prompt, and no interactive SSH. */
+/**
+ * The config overrides every git call carries.
+ *
+ * git asks a credential program before it reads `GIT_TERMINAL_PROMPT`, and a desktop machine
+ * usually has one configured, so the askpass route is closed by config as well as by the
+ * environment: an empty `core.askPass` names no program, and `credential.interactive=never`
+ * keeps a credential manager from opening a window.
+ */
+export const GIT_NO_PROMPT_ARGS: readonly string[] = [
+  '-c',
+  'credential.interactive=never',
+  '-c',
+  'core.askPass=',
+];
+
+/** The SSH command git uses: no interactive prompt, and no connection left hanging. */
+export const GIT_SSH_COMMAND = 'ssh -o BatchMode=yes -o ConnectTimeout=10';
+
+/**
+ * The environment a git call gets: no prompt, no credential program, no interactive SSH.
+ *
+ * `GIT_ASKPASS` is set to the empty string rather than removed, because an empty name stops
+ * git from falling back to `SSH_ASKPASS` or to a configured `core.askPass`.
+ */
 export function gitEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = { ...env };
+  delete clean['SSH_ASKPASS'];
+  delete clean['SSH_ASKPASS_REQUIRE'];
   return {
-    ...env,
+    ...clean,
     GIT_TERMINAL_PROMPT: '0',
-    GIT_SSH_COMMAND: 'ssh -o BatchMode=yes',
+    GIT_ASKPASS: '',
+    GCM_INTERACTIVE: 'never',
+    GIT_SSH_COMMAND,
   };
 }
 
@@ -96,7 +124,7 @@ export async function checkAccess(target: AccessTarget, deps: AccessDeps): Promi
 }
 
 async function checkGit(target: AccessTarget, deps: AccessDeps): Promise<GitHalf> {
-  const result = await runCommand('git', ['-C', target.localPath, 'ls-remote', 'origin'], {
+  const result = await runCommand('git', [...GIT_NO_PROMPT_ARGS, '-C', target.localPath, 'ls-remote', 'origin'], {
     env: gitEnv(deps.env),
     timeoutMs: deps.timeoutMs ?? 10_000,
     ...(deps.signal === undefined ? {} : { signal: deps.signal }),
@@ -106,7 +134,7 @@ async function checkGit(target: AccessTarget, deps: AccessDeps): Promise<GitHalf
   });
   if (result.failure !== null) return { identity: '', cause: `git could not run: ${result.failure}` };
   if (result.code !== 0) {
-    const cause = firstLine(result.stderr) || firstLine(result.stdout) || `git exited ${String(result.code)}`;
+    const cause = firstLine(result.stderr) || `git exited ${String(result.code)}`;
     return { identity: '', cause: `git ls-remote origin failed: ${cause}` };
   }
 
@@ -115,11 +143,15 @@ async function checkGit(target: AccessTarget, deps: AccessDeps): Promise<GitHalf
   const parsed = parseRemote(target.remoteUrl);
   if (parsed === null || parsed.kind !== 'ssh') return { identity: '', cause: null };
 
-  const greeting = await runCommand('ssh', ['-T', '-o', 'BatchMode=yes', `git@${parsed.host}`], {
+  const greeting = await runCommand(
+    'ssh',
+    ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', `git@${parsed.host}`],
+    {
     env: deps.env,
-    timeoutMs: deps.timeoutMs ?? 10_000,
-    ...(deps.signal === undefined ? {} : { signal: deps.signal }),
-  });
+      timeoutMs: deps.timeoutMs ?? 10_000,
+      ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+    },
+  );
   const text = `${greeting.stdout}\n${greeting.stderr}`;
   const match = GREETING.exec(text);
   return { identity: match?.[1] ?? '', cause: null };
@@ -136,13 +168,14 @@ async function checkApi(target: AccessTarget, deps: AccessDeps): Promise<ApiHalf
   const token = await deps.accounts.token(target.account);
   if (!token.ok) return { rights: null, cause: token.cause };
 
-  let lookup = await readRepo(endpoint.base, token.token, target.owner, target.name, deps.signal);
+  const api = { base: endpoint.base, redirect: endpoint.redirect };
+  let lookup = await readRepo(api, token.token, target.owner, target.name, deps.signal);
   if (lookup.status === 401) {
     // A token can be rotated in `gh` at any time; ask once more before calling it refused.
     deps.accounts.forget(target.account);
     const again = await deps.accounts.token(target.account);
     if (!again.ok) return { rights: null, cause: again.cause };
-    lookup = await readRepo(endpoint.base, again.token, target.owner, target.name, deps.signal);
+    lookup = await readRepo(api, again.token, target.owner, target.name, deps.signal);
   }
 
   if (lookup.status === 200 && lookup.rights !== null) return { rights: lookup.rights, cause: null };

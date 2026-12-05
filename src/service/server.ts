@@ -50,6 +50,11 @@ export interface StartServiceOptions {
    * binds no TCP port at all, so a test service never fights another one for one.
    */
   readonly ui?: UiListenerRequest | undefined;
+  /**
+   * Milliseconds between the automatic re-checks of every registered repo. Defaults to a
+   * minute, or to `NOVA_POLL_MS` in a test build.
+   */
+  readonly pollIntervalMs?: number | undefined;
 }
 
 /** Where the UI listener is asked to bind; port 0 asks the system for a free one. */
@@ -137,13 +142,31 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     });
     if (ui !== undefined) log.write({ level: 'info', event: 'ui.started', origin: ui.origin, port: ui.port });
 
-    // Every registered repo is checked again, in the background: a token that stopped
-    // working, or a check an earlier build never ran, is in `nova status` and in the
-    // decision list shortly after the start, and its GitHub actions stay paused until then.
-    // Nothing waits on this, so an unreachable host cannot keep the service from answering;
-    // a stop cancels it and waits for it before the database and the log close.
+    // Every registered repo is checked at start and then each poll cycle: a token that
+    // stopped working, or a check an earlier build never ran, is in `nova status` and in the
+    // decision list within one cycle, and its GitHub actions stay paused until then. Nothing
+    // waits on a check, so an unreachable host cannot keep the service from answering; a stop
+    // cancels the one running and waits for it before the database and the log close.
+    const env = options.env ?? process.env;
+    const store = db;
     const recheck = new AbortController();
     let sweep: Promise<void> = Promise.resolve();
+    let inFlight = false;
+    const checkNow = (): Promise<void> => {
+      // One sweep at a time: a cycle that arrives while a check is still running is skipped
+      // rather than queued, so a slow host cannot pile checks up.
+      if (inFlight || recheck.signal.aborted) return sweep;
+      inFlight = true;
+      sweep = recheckRepos(store, log, env, recheck.signal).finally(() => {
+        inFlight = false;
+      });
+      return sweep;
+    };
+    const timer = setInterval(() => {
+      void checkNow();
+    }, pollIntervalOf(options));
+    sweep = checkNow();
+
     const running: ServiceParts = {
       layout,
       db,
@@ -154,8 +177,8 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       ui,
       recheck,
       sweep: () => sweep,
+      halt: () => clearInterval(timer),
     };
-    sweep = recheckRepos(db, log, options.env ?? process.env, recheck.signal);
     let closing: Promise<void> | undefined;
 
     return {
@@ -183,6 +206,17 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     guard?.release();
     throw toNovaError(error);
   }
+}
+
+/** The re-check interval: a minute, or `NOVA_POLL_MS` when this is a test build. */
+function pollIntervalOf(options: StartServiceOptions): number {
+  if (options.pollIntervalMs !== undefined && options.pollIntervalMs > 0) return options.pollIntervalMs;
+  const env = options.env ?? process.env;
+  if (env.NOVA_TEST === '1') {
+    const raw = Number.parseInt((env.NOVA_POLL_MS ?? '').trim(), 10);
+    if (Number.isFinite(raw) && raw >= 50) return raw;
+  }
+  return 60_000;
 }
 
 /**
@@ -244,14 +278,18 @@ interface ServiceParts {
   readonly recheck: AbortController;
   /** Settles when that re-check has stopped, whatever it was doing. */
   readonly sweep: () => Promise<void>;
+  /** Stops the cycle that starts the next re-check. */
+  readonly halt: () => void;
 }
 
 async function stop(parts: ServiceParts): Promise<void> {
   if (parts.ui !== undefined) await parts.ui.close();
   if (parts.server.listening) await closeServer(parts.server);
 
-  // A re-check may still be running. Cancel it and wait for it before the database and the
-  // log close, so a stopped service writes nothing afterwards and no call it made outlives it.
+  // A re-check may still be running. Stop the cycle, cancel the check and wait for it before
+  // the database and the log close, so a stopped service writes nothing afterwards and no
+  // call it made outlives it.
+  parts.halt();
   parts.recheck.abort();
   await parts.sweep();
 

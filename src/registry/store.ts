@@ -11,7 +11,7 @@ import { basename, resolve, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { appendEvent } from '../core/events.ts';
 import { conflictError, internalError, notFoundError, refusedError } from '../core/errors.ts';
-import { checkAccess, describeAccess, gitEnv } from '../github/access.ts';
+import { checkAccess, describeAccess, GIT_NO_PROMPT_ARGS, gitEnv } from '../github/access.ts';
 import type { GitHubAccounts } from '../github/accounts.ts';
 import { firstLine, runCommand } from '../process/command.ts';
 import { withTx } from '../store/db.ts';
@@ -480,7 +480,7 @@ export function resolveRepo(db: DatabaseSync, input: ResolveRepoInput): RepoDeta
 
 /** What a clone's `origin` points at, or a refusal when `git` cannot say. */
 async function gitOrigin(path: string, env: NodeJS.ProcessEnv, ...flags: string[]): Promise<string> {
-  const result = await runCommand('git', ['-C', path, 'remote', 'get-url', ...flags, 'origin'], {
+  const result = await runCommand('git', [...GIT_NO_PROMPT_ARGS, '-C', path, 'remote', 'get-url', ...flags, 'origin'], {
     env: gitEnv(env),
     timeoutMs: 10_000,
   });

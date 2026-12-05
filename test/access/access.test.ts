@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { configText } from '../config/helpers.ts';
 import type { NeededDecision } from '../../src/decisions/needs.ts';
 import { githubPaused } from '../../src/github/access.ts';
+import { GitHubAccounts } from '../../src/github/accounts.ts';
+import { apiEndpoint } from '../../src/github/api.ts';
+import { recordAccess } from '../../src/registry/access.ts';
+import { setRepoAccount } from '../../src/registry/store.ts';
 import type { RepoDetail, RepoRow } from '../../src/registry/types.ts';
 import type { StatusPayload } from '../../src/service/status.ts';
 import { openDatabase } from '../../src/store/db.ts';
@@ -311,6 +316,15 @@ test('FR-702.5 a repo whose API authentication fails is paused, listed under nee
       assert.equal(humanStatus.code, 0, humanStatus.stderr);
       assert.match(humanStatus.stdout, /api_failed/);
       assert.match(humanStatus.stdout, /401/);
+
+      // Local work still runs on the paused repo: its working copy is compared to the
+      // approved version with no GitHub call at all.
+      mkdirSync(clone, { recursive: true });
+      writeFileSync(join(clone, 'nova.yaml'), configText());
+      const diff = await runNova(box.home, ['config', 'diff', '--json'], { env: access.env, cwd: clone });
+      assert.equal(diff.code, 0, diff.stderr);
+      assert.equal(dataOf<{ changed: boolean }>(diff).changed, true, 'the local comparison ran');
+      assert.equal((await runNova(box.home, ['repo', 'list', '--json'], { env: access.env })).code, 0);
     } finally {
       await restarted.stop();
     }
@@ -456,6 +470,216 @@ test('NFR-02.1 a planted token is never written to the database, the log, an eve
     await fake.close();
     box.dispose();
   }
+});
+
+test('a result for an account that changed while the check ran is never written onto the new account', async () => {
+  const box = sandbox();
+  const fake = await widgets();
+  const clone = cloneWithRemote(box.root, 'widgets', 'git@github.com:acme/widgets.git');
+  const access = accessEnv(box.root, fake, { accounts: { 'owner-one': OWNER_TOKEN }, greeting: 'owner-one' });
+
+  try {
+    const service = await startService(box.home, { env: access.env });
+    let id = '';
+    try {
+      await projectOf(box, access.env);
+      const added = await runNova(
+        box.home,
+        ['repo', 'add', clone, '--project', 'app', '--account', 'owner-one', '--json'],
+        { env: access.env },
+      );
+      assert.equal(added.code, 0, added.stderr);
+      id = dataOf<RepoDetail>(added).repo.id;
+    } finally {
+      await service.stop();
+    }
+
+    const database = join(box.home, 'nova.db');
+    const db = openDatabase(database);
+    try {
+      // What a check of the old account saw, held while the owner names another one.
+      const checked = db.prepare('SELECT * FROM repos WHERE id = ?').get(id) as Record<string, unknown>;
+      const accounts = new GitHubAccounts({ env: access.env });
+      const changed = await setRepoAccount(db, {
+        ref: id,
+        cwd: box.root,
+        login: 'ghost',
+        env: access.env,
+        accounts,
+        actor: 'owner',
+        route: 'terminal',
+      });
+      assert.equal(changed.account, 'ghost');
+      assert.equal(changed.access, 'api_failed', 'the new account cannot be read');
+
+      const events = eventTypesOf(database).length;
+      const written = recordAccess(
+        db,
+        {
+          id: String(checked['id']),
+          project_id: String(checked['project_id']),
+          local_path: String(checked['local_path']),
+          gh_owner: String(checked['gh_owner']),
+          gh_name: String(checked['gh_name']),
+          remote_url: String(checked['remote_url']),
+          account: String(checked['account']),
+          git_identity: String(checked['git_identity']),
+          rights_json: String(checked['rights_json']),
+          access: String(checked['access']) as RepoRow['access'],
+          access_cause: null,
+          status: String(checked['status']) as RepoRow['status'],
+          created_at: String(checked['created_at']),
+        },
+        {
+          // What that check found once its token was refused, while the row still said ok.
+          ok: false,
+          account: 'owner-one',
+          gitIdentity: 'owner-one',
+          rights: null,
+          gitCause: null,
+          apiCause: 'the token for "owner-one" was refused (401)',
+        },
+        { actor: 'service', route: 'service' },
+      );
+
+      assert.equal(written, null, 'the stale check records nothing');
+      const final = db
+        .prepare('SELECT account, access, access_cause, git_identity FROM repos WHERE id = ?')
+        .get(id) as Record<string, unknown>;
+      assert.equal(String(final['account']), 'ghost');
+      assert.equal(String(final['access']), 'api_failed');
+      assert.match(String(final['access_cause']), /ghost|no token/, 'the cause is the new account\'s, not the old one\'s');
+      assert.equal(eventTypesOf(database).length, events, 'and appends no event');
+    } finally {
+      db.close();
+    }
+  } finally {
+    await fake.close();
+    box.dispose();
+  }
+});
+
+test('NFR-02.1 what gh writes on stdout never becomes a cause, even when it is a token', async () => {
+  const planted = 'ghp_plantedSTDOUT01';
+  const failed = new GitHubAccounts({
+    env: {},
+    run: async () => ({ command: 'gh', args: [], code: 1, stdout: `${planted}\n`, stderr: '', failure: null }),
+  });
+  const refused = await failed.token('owner-one');
+  assert.equal(refused.ok, false);
+  if (!refused.ok) {
+    assert.ok(!refused.cause.includes(planted), 'the printed value is not repeated');
+    assert.match(refused.cause, /gh exited 1/, 'the cause names the exit code instead');
+  }
+
+  const odd = new GitHubAccounts({
+    env: {},
+    run: async () => ({ command: 'gh', args: [], code: 0, stdout: `${planted}\ntrailing\n`, stderr: '', failure: null }),
+  });
+  const unexpected = await odd.token('owner-one');
+  assert.equal(unexpected.ok, false, 'two lines are not a token');
+  if (!unexpected.ok) assert.ok(!unexpected.cause.includes(planted));
+});
+
+test('a poll cycle that arrives while a re-check is still running is skipped, not queued', async () => {
+  const box = sandbox();
+  const fake = await widgets();
+  const clone = cloneWithRemote(box.root, 'widgets', 'git@github.com:acme/widgets.git');
+  const record = join(box.root, 'calls.log');
+  const access = accessEnv(box.root, fake, {
+    accounts: { 'owner-one': OWNER_TOKEN },
+    greeting: 'owner-one',
+    record,
+    extra: { NOVA_POLL_MS: '100' },
+  });
+  const checks = (): number => callsOf(record).filter((line) => line.includes('ls-remote')).length;
+
+  try {
+    const service = await startService(box.home, { env: access.env });
+    try {
+      await projectOf(box, access.env);
+      const added = await runNova(
+        box.home,
+        ['repo', 'add', clone, '--project', 'app', '--account', 'owner-one', '--json'],
+        { env: access.env },
+      );
+      assert.equal(added.code, 0, added.stderr);
+
+      // Every answer takes 700 ms, so a cycle every 100 ms would stack up if they queued.
+      fake.slow(700);
+      const before = checks();
+      await new Promise((resolve) => setTimeout(resolve, 1_200));
+      const ran = checks() - before;
+
+      assert.ok(ran >= 1, 'the cycle re-checks at all');
+      assert.ok(ran <= 4, `${String(ran)} checks in 1.2 s means they queued instead of being skipped`);
+    } finally {
+      await service.stop();
+    }
+  } finally {
+    await fake.close();
+    box.dispose();
+  }
+});
+
+test('NFR-09.4 a token revoked while the service runs is reported within one poll cycle and the retry lifts it', async () => {
+  const box = sandbox();
+  const fake = await widgets();
+  const clone = cloneWithRemote(box.root, 'widgets', 'git@github.com:acme/widgets.git');
+  const access = accessEnv(box.root, fake, {
+    accounts: { 'owner-one': OWNER_TOKEN },
+    greeting: 'owner-one',
+    extra: { NOVA_POLL_MS: '250' },
+  });
+
+  try {
+    const service = await startService(box.home, { env: access.env });
+    try {
+      await projectOf(box, access.env);
+      const added = await runNova(
+        box.home,
+        ['repo', 'add', clone, '--project', 'app', '--account', 'owner-one', '--json'],
+        { env: access.env },
+      );
+      assert.equal(added.code, 0, added.stderr);
+      await waitForAccess(box, access.env, (row) => row.access === 'ok');
+
+      // The token stops being accepted while the service keeps running.
+      fake.state.accounts.delete(OWNER_TOKEN);
+      const revoked = Date.now();
+      await waitForAccess(box, access.env, (row) => row.access === 'api_failed');
+      const noticed = Date.now() - revoked;
+      assert.ok(noticed < 5_000, `the failure was reported after ${String(noticed)} ms`);
+
+      // Put it back: the next cycle reads it again and the pause lifts without a restart.
+      fake.state.account('owner-one', { token: OWNER_TOKEN });
+      await waitForAccess(box, access.env, (row) => row.access === 'ok');
+      const needed = dataOf<NeededDecision[]>(
+        await runNova(box.home, ['decisions', '--json'], { env: access.env }),
+      );
+      assert.deepEqual(needed, []);
+    } finally {
+      await service.stop();
+    }
+  } finally {
+    await fake.close();
+    box.dispose();
+  }
+});
+
+test('a test build reads the API only from a loopback URL, in any of its forms, and never follows a redirect', () => {
+  const test = { NOVA_TEST: '1' } as NodeJS.ProcessEnv;
+
+  assert.deepEqual(apiEndpoint({ ...test, NOVA_GITHUB_API: 'http://[::1]:8080' }), {
+    base: 'http://[::1]:8080',
+    cause: null,
+    redirect: 'manual',
+  });
+  assert.equal(apiEndpoint({ ...test, NOVA_GITHUB_API: 'http://127.0.0.1:8080/' }).base, 'http://127.0.0.1:8080');
+  assert.equal(apiEndpoint({ ...test, NOVA_GITHUB_API: 'http://localhost:8080' }).base, 'http://localhost:8080');
+  assert.equal(apiEndpoint({ ...test, NOVA_GITHUB_API: 'https://api.github.com' }).base, null);
+  assert.equal(apiEndpoint({ ...test, NOVA_GITHUB_API: 'http://10.0.0.1:8080' }).base, null);
+  assert.equal(apiEndpoint({}).redirect, 'follow');
 });
 
 test('a service stopped while a re-check still waits on GitHub exits at once and writes nothing after close', async () => {

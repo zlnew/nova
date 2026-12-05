@@ -85,20 +85,46 @@ export function accessRecordOf(result: AccessResult): AccessRecord {
   };
 }
 
-const SET_ACCESS =
-  'UPDATE repos SET access = ?, access_cause = ?, git_identity = ?, rights_json = ? WHERE id = ?';
+/**
+ * The write is conditional on the row still being what was checked.
+ *
+ * A check takes time, and the owner may name another account or change the remote while it
+ * runs. The row carries the account, the remote and the result that were checked; when any
+ * of them moved, no row changes, nothing is recorded, and the newer state stands.
+ */
+const SET_ACCESS = `UPDATE repos SET access = ?, access_cause = ?, git_identity = ?, rights_json = ?
+  WHERE id = ? AND account = ? AND remote_url = ?
+    AND access = ? AND access_cause IS ? AND git_identity = ? AND rights_json = ?`;
 
-/** Applies a result to a row in its own transaction, event included. */
+/**
+ * Applies a result to a row in its own transaction, event included.
+ *
+ * Returns false when the row moved on while the check ran, or when the repo is gone: a
+ * skipped write leaves no event behind.
+ */
 function writeAccess(
   db: DatabaseSync,
   repo: RepoRow,
   result: AccessResult,
   context: AccessContext,
-): void {
+): boolean {
   const record = accessRecordOf(result);
   const at = context.now ?? new Date();
-  withTx(db, (tx) => {
-    tx.prepare(SET_ACCESS).run(record.access, record.access_cause, record.git_identity, record.rights_json, repo.id);
+  return withTx(db, (tx) => {
+    const outcome = tx.prepare(SET_ACCESS).run(
+      record.access,
+      record.access_cause,
+      record.git_identity,
+      record.rights_json,
+      repo.id,
+      repo.account,
+      repo.remote_url,
+      repo.access,
+      repo.access_cause,
+      repo.git_identity,
+      repo.rights_json,
+    );
+    if (Number(outcome.changes) === 0) return false;
     appendEvent(tx, {
       actor: context.actor,
       route: context.route,
@@ -114,6 +140,7 @@ function writeAccess(
       },
       now: at,
     });
+    return true;
   });
 }
 
@@ -136,7 +163,7 @@ export function recordAccess(
     repo.git_identity === record.git_identity &&
     repo.rights_json === record.rights_json;
   if (same) return null;
-  writeAccess(db, repo, result, context);
+  if (!writeAccess(db, repo, result, context)) return null;
   return {
     ...repo,
     access: record.access,
