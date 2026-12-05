@@ -1,0 +1,155 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { commitDecision } from '../../src/decisions/challenge.ts';
+import { readSecret } from '../../src/ui/passphrase.ts';
+import { countRows, PASSPHRASE, RESET_SUBJECT, uiSandbox } from './helpers.ts';
+
+/** The readable text of a page, for matching what the owner was told. */
+function theText(html: string): string {
+  return html.replace(/<[^>]+>/g, ' ');
+}
+
+test('NFR-03.3 a UI decision is refused unless Origin and Host are the UI itself and the fetch site is same-origin', async () => {
+  const ui = await uiSandbox();
+  try {
+    const challenge = ui.prepare('test.probe', 'probe-subject');
+    const path = `/decide/${challenge.challenge_id}`;
+    const form = { challenge_id: challenge.challenge_id, passphrase: PASSPHRASE };
+
+    const refused: ReadonlyArray<readonly [string, Record<string, string | undefined>]> = [
+      ['an Origin naming another port', { origin: `http://127.0.0.1:${ui.port + 1}` }],
+      ['an Origin naming localhost', { origin: `http://localhost:${ui.port}` }],
+      ['no Origin at all', { origin: undefined }],
+      ['a Host naming localhost', { host: `localhost:${ui.port}` }],
+      ['a Host naming another port', { host: `127.0.0.1:${ui.port + 1}` }],
+      ['a cross-site fetch', { 'sec-fetch-site': 'cross-site' }],
+      ['a same-site fetch', { 'sec-fetch-site': 'same-site' }],
+      ['a user-typed fetch', { 'sec-fetch-site': 'none' }],
+    ];
+
+    for (const [label, headers] of refused) {
+      const answer = await ui.post(path, form, headers);
+      assert.equal(answer.status, 403, `${label} is refused:\n${answer.text}`);
+    }
+    assert.equal(countRows(ui.db, 'decisions'), 0, 'a refused request decides nothing');
+
+    const browser = await ui.post(path, form, { 'sec-fetch-site': 'same-origin' });
+    assert.equal(browser.status, 200, browser.text);
+    assert.equal(countRows(ui.db, 'decisions'), 1);
+  } finally {
+    await ui.dispose();
+  }
+});
+
+test('NFR-03.4 five wrong passphrases in ten minutes refuse UI decisions for ten minutes, and each attempt is recorded', async () => {
+  const ui = await uiSandbox();
+  try {
+    const challenge = ui.prepare('test.probe', 'probe-subject');
+    const path = `/decide/${challenge.challenge_id}`;
+
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      const answer = await ui.post(path, { challenge_id: challenge.challenge_id, passphrase: `guess ${attempt}` });
+      assert.equal(answer.status, 403, `attempt ${attempt} is refused`);
+    }
+
+    const secret = readSecret(ui.db);
+    assert.ok(secret !== undefined);
+    assert.equal(secret.failedAttempts.length, 5, 'every wrong passphrase is recorded');
+
+    const recorded = ui.db
+      .prepare("SELECT subject, data_json FROM events WHERE type = 'ui.passphrase.rejected' ORDER BY seq")
+      .all();
+    assert.equal(recorded.length, 5, 'each attempt is on the chain');
+    for (const row of recorded) {
+      assert.equal(row['subject'], 'probe-subject');
+      assert.match(String(row['data_json']), /"reason":"wrong"/);
+    }
+    assert.equal(JSON.stringify(recorded).includes(PASSPHRASE), false, 'no attempt record holds a passphrase');
+
+    // The right passphrase does not open a locked UI either.
+    const locked = await ui.post(path, { challenge_id: challenge.challenge_id, passphrase: PASSPHRASE });
+    assert.equal(locked.status, 403);
+    assert.match(locked.text, /lock/i);
+    assert.equal(readSecret(ui.db)?.failedAttempts.length, 5, 'a lockout refusal is not a wrong passphrase');
+
+    const lockedEvents = ui.db
+      .prepare("SELECT data_json FROM events WHERE type = 'ui.passphrase.rejected' AND data_json LIKE '%locked%'")
+      .all();
+    assert.equal(lockedEvents.length, 1, 'the locked attempt is recorded too');
+
+    // Nine minutes on, still refused, because the lockout outlasts the challenge.
+    ui.advance(9 * 60 * 1000);
+    const nineMinutes = await ui.post(path, { challenge_id: challenge.challenge_id, passphrase: PASSPHRASE });
+    assert.equal(nineMinutes.status, 403);
+    assert.match(nineMinutes.text, /lock/i);
+
+    // Ten minutes and one second after the fifth wrong passphrase, the UI decides again.
+    ui.advance(60 * 1000 + 1000);
+    const fresh = ui.prepare('test.probe', 'probe-subject');
+    const open = await ui.post(`/decide/${fresh.challenge_id}`, {
+      challenge_id: fresh.challenge_id,
+      passphrase: PASSPHRASE,
+    });
+    assert.equal(open.status, 200, open.text);
+    assert.equal(countRows(ui.db, 'decisions'), 1);
+  } finally {
+    await ui.dispose();
+  }
+});
+
+test('NFR-03.4 FR-801.2 the UI cannot make a passphrase reset; the terminal route clears the lockout', async () => {
+  const ui = await uiSandbox();
+  try {
+    // The reset is a terminal decision, so the UI refuses it even with the right passphrase.
+    const early = ui.prepare('passphrase.reset', RESET_SUBJECT, { at: ui.now().toISOString() });
+    assert.equal(early.shown.facts['configured'], true, 'the reset shows when the passphrase was set');
+    const fromTheUi = await ui.post(`/decide/${early.challenge_id}`, {
+      challenge_id: early.challenge_id,
+      passphrase: PASSPHRASE,
+    });
+    assert.equal(fromTheUi.status, 403);
+    assert.match(theText(fromTheUi.text), /interactive terminal/i);
+    assert.equal(countRows(ui.db, 'decisions'), 0);
+
+    // Five wrong passphrases lock the UI.
+    const challenge = ui.prepare('test.probe', 'probe-subject');
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      await ui.post(`/decide/${challenge.challenge_id}`, {
+        challenge_id: challenge.challenge_id,
+        passphrase: `guess ${attempt}`,
+      });
+    }
+    assert.equal(readSecret(ui.db)?.failedAttempts.length, 5);
+
+    // The reset the owner runs now shows the lockout, and committing it in the terminal with
+    // its digest empties the record.
+    const reset = ui.prepare('passphrase.reset', RESET_SUBJECT, { at: ui.now().toISOString() });
+    const lockout = reset.shown.facts['lockout'] as { locked: boolean; until: string | null; recorded: number };
+    assert.equal(lockout.locked, true, 'the owner is shown that the UI is locked');
+    assert.equal(lockout.recorded, 5);
+    assert.equal(lockout.until, '2026-12-05T09:10:00.000Z', 'and for how long');
+    const committed = commitDecision(ui.kinds, ui.db, {
+      challenge_id: reset.challenge_id,
+      route: 'terminal',
+      typed: reset.digest,
+      now: ui.now(),
+    });
+    assert.equal(committed.route, 'terminal');
+    assert.deepEqual(readSecret(ui.db)?.failedAttempts, [], 'the reset clears the lockout');
+
+    const fresh = ui.prepare('test.probe', 'probe-subject');
+    const open = await ui.post(`/decide/${fresh.challenge_id}`, {
+      challenge_id: fresh.challenge_id,
+      passphrase: PASSPHRASE,
+    });
+    assert.equal(open.status, 200, theText(open.text));
+    const decided = ui.db
+      .prepare('SELECT kind, route FROM decisions')
+      .all()
+      .map((row) => `${String(row['kind'])}:${String(row['route'])}`)
+      .sort();
+    assert.deepEqual(decided, ['passphrase.reset:terminal', 'test.probe:ui']);
+  } finally {
+    await ui.dispose();
+  }
+});

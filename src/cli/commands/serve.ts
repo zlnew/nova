@@ -28,9 +28,9 @@ export const serveModule: CommandModule = {
           name: 'ui-port',
           kind: 'int',
           placeholder: '<port>',
-          min: 1,
+          min: 0,
           max: MAX_PORT,
-          description: 'Port the local UI listener asks for (default 7477)',
+          description: 'Port the local UI listener asks for; 0 asks for a free one (default 7477)',
         },
         {
           name: 'parallel',
@@ -52,6 +52,7 @@ export const serveModule: CommandModule = {
         await runService({
           env: context.env,
           version: VERSION,
+          ui: { port: uiPort },
           settings: {
             ui_port: uiPort,
             parallel: context.args.int('parallel') ?? DEFAULT_SETTINGS.parallel,
@@ -62,6 +63,9 @@ export const serveModule: CommandModule = {
             context.streams.stdout(
               `nova serve: listening on ${service.layout.socket} (pid ${service.info.pid})\n`,
             );
+            if (service.ui !== undefined) {
+              context.streams.stdout(`nova serve: the web UI is at ${service.ui.origin}/\n`);
+            }
           },
         });
 
