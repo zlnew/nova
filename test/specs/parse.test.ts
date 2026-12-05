@@ -446,7 +446,7 @@ test('FR-101.1 a very long line of markup is read without stalling', () => {
 
 test('FR-101.1 a line of markup with no id costs no more than its length to read', () => {
   // Each piece can be read as more than one run of punctuation if the patterns overlap, and
-  // then every further one doubles the work; thirty of them are enough to show it.
+  // then every further one doubles the work; twenty-two of them are enough to show it.
   const pieces = ['[ ] ', '[]', '[x] ', '| [ ] ', '- [ ] ', '()', '> [ ]', '1. [ ] ', 'a. ', '`', '*_', '<a ', '<!--'];
   const started = Date.now();
   for (const piece of pieces) {
@@ -454,7 +454,7 @@ test('FR-101.1 a line of markup with no id costs no more than its length to read
       parseSpec(`### FR-1 One\n${lead}${piece.repeat(22)}todo\n`);
     }
   }
-  assert.ok(Date.now() - started < 5_000);
+  assert.ok(Date.now() - started < 2_000);
 });
 
 test('FR-101.1 a Unicode line separator ends a line, so nothing after it is swallowed', () => {
