@@ -1,0 +1,379 @@
+/**
+ * The bare clone a repository's runs work in, and the refresh that fills it.
+ *
+ * Nova keeps one bare clone per repository under `clones/<repo-id>.git`, with the clone's URL
+ * as `origin` and the owner's working copy as `local`. The owner's clone is only ever read
+ * from — its config is read to learn which SSH command it uses, and it is the `local` remote a
+ * submission is fetched from — so nothing here writes into it.
+ *
+ * Reaching `origin` uses the owner's credentials, so those calls go through the access layer
+ * and its environment: no prompt, no askpass, batch-mode SSH. The commit a run asks for must
+ * then be in the clone. A submission fetched from `local` put the head there, a fetch of
+ * `origin` put the target tip there, and a commit that is in neither is reported rather than
+ * looked for somewhere else.
+ */
+import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { internalError } from '../core/errors.ts';
+import { remoteGitEnv } from '../github/access.ts';
+import { runCommand } from '../process/command.ts';
+import { removeTree } from './cleanup.ts';
+import { gitCause, GIT_HARDENED_ARGS, GIT_TIMEOUT_MS, localGitEnv, runGit } from './git.ts';
+import { bareClonePath, commitId } from './paths.ts';
+
+interface CloneCall {
+  readonly env: NodeJS.ProcessEnv;
+  readonly signal?: AbortSignal | undefined;
+  readonly timeoutMs?: number | undefined;
+}
+
+/** What making (or reusing) a bare clone needs. */
+export interface BareCloneOptions extends CloneCall {
+  readonly clonesDir: string;
+  readonly repoId: string;
+  /** The URL the clone was made from, which `origin` keeps. */
+  readonly remoteUrl: string;
+  /** The owner's working copy, which `local` keeps. */
+  readonly localPath: string;
+}
+
+/** The bare clones that exist under `clones/`, for a start that has no database to ask. */
+export function bareClones(clonesDir: string): readonly string[] {
+  let entries;
+  try {
+    entries = readdirSync(clonesDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  return entries
+    .filter((entry) => entry.isDirectory() && entry.name.endsWith('.git'))
+    .map((entry) => join(clonesDir, entry.name));
+}
+
+/** A clone as nova knows it: what nova itself writes into it, and nothing else. */
+export interface CloneRestoreOptions extends CloneCall {
+  readonly clone: string;
+  /** The URL `origin` must point at. */
+  readonly remoteUrl: string;
+  /** The owner's working copy `local` must point at. */
+  readonly localPath: string;
+}
+
+/**
+ * The settings that say how a clone stores its objects and refs, with the values git gives
+ * them. Anything else under `extensions` is not carried over: a check can write the config, and
+ * some of those settings change what git reads or where it reads it from.
+ */
+const FORMAT_SETTINGS: ReadonlyArray<readonly [string, RegExp]> = [
+  ['extensions.objectformat', /^(sha1|sha256)$/],
+  ['extensions.refstorage', /^(files|reftable)$/],
+];
+
+/** The format settings a clone's config holds now, read before the config is replaced. */
+async function cloneFormat(
+  config: string,
+  call: { env: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal },
+): Promise<ReadonlyArray<readonly [string, string]>> {
+  try {
+    // Only a plain file is read: anything else under that name is not a config.
+    if (!lstatSync(config).isFile()) return [];
+  } catch {
+    return [];
+  }
+  const found: Array<readonly [string, string]> = [];
+  for (const [key, allowed] of FORMAT_SETTINGS) {
+    const result = await runGit(['config', '--file', config, '--get', key], call);
+    if (result.failure !== null) {
+      // The read never answered. Writing a config without the format would leave the clone
+      // unreadable, so nothing is changed and the phase fails.
+      throw internalError(
+        `nova could not check the clone config ${config} for its format: ${result.failure}`,
+        'Nothing was changed; the next run reads it again.',
+      );
+    }
+    const value = result.stdout.trim();
+    if (result.code === 0 && allowed.test(value)) found.push([key, value]);
+  }
+  return found;
+}
+
+/**
+ * Puts a clone back to exactly what nova writes into it.
+ *
+ * A run's checkout is a linked worktree, so the check running in it can reach the clone: it can
+ * write the clone's config (a smudge filter, a merge driver, a different `origin` URL or fetch
+ * program), repository-local `info/attributes`, hooks, and an alternates file. Any of those
+ * would make nova's own next fetch, checkout or merge run somebody's program or read somebody's
+ * objects. So before each phase nova wipes them: the config file is replaced by the settings
+ * nova relies on — the two remotes with their refspecs, and the object and ref format the clone
+ * was made with, without which git cannot read it — `hooks/` and `info/` are removed, and
+ * `objects/info/alternates` with them. The dangerous keys are also pinned on the command line (see the git layer), which
+ * covers what a concurrent check could write between this reset and the call — the remaining
+ * limit, which no reset can close without a sweeper.
+ *
+ * A reset that cannot be written fails the phase: a clone whose config is unknown is not used.
+ */
+export async function restoreClone(options: CloneRestoreOptions): Promise<void> {
+  const env = localGitEnv(options.env);
+  const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
+  const signal = options.signal === undefined ? {} : { signal: options.signal };
+
+  const config = join(options.clone, 'config');
+  const format = await cloneFormat(config, { env, timeoutMs, ...signal });
+
+  removeTree(join(options.clone, 'hooks'));
+  removeTree(join(options.clone, 'info'));
+  removeTree(join(options.clone, 'objects', 'info', 'alternates'));
+
+  // The new config is built beside the old one and renamed over it only when it is complete,
+  // so a write that fails leaves the clone as it was rather than a clone with no settings.
+  const built = `${config}.nova-tmp`;
+  removeTree(built);
+  writeFileSync(built, '', { mode: 0o600 });
+
+  const write = async (args: readonly string[]): Promise<void> => {
+    const result = await runGit(['config', '--file', built, ...args], { env, timeoutMs, ...signal });
+    if (result.failure !== null || result.code !== 0) {
+      removeTree(built);
+      throw internalError(
+        `nova could not put the config of ${options.clone} back: ${gitCause(result)}`,
+        'The clone is left as it was and the run fails; nothing is read through it.',
+      );
+    }
+  };
+  try {
+    if (format.length > 0) await write(['core.repositoryformatversion', '1']);
+    for (const [key, value] of format) await write([key, value]);
+    await write(['core.bare', 'true']);
+    await write(['remote.origin.url', options.remoteUrl]);
+    await write(['--replace-all', 'remote.origin.fetch', ORIGIN_FETCH]);
+    await write(['remote.local.url', options.localPath]);
+    await write(['--replace-all', 'remote.local.fetch', LOCAL_FETCH]);
+    // A config that is a link or a folder is not a config nova can replace in one rename.
+    try {
+      if (!lstatSync(config).isFile()) removeTree(config);
+    } catch {
+      // Absent, so the rename below creates it.
+    }
+    renameSync(built, config);
+  } catch (error) {
+    removeTree(built);
+    throw error;
+  }
+}
+
+/** What a refresh needs. */
+export interface RefreshOptions extends CloneCall {
+  readonly clone: string;
+  readonly localPath: string;
+  readonly head: string;
+  readonly targetTip: string;
+}
+
+/** Whether the path is a folder, without following a link at it. */
+function isFolder(path: string): boolean {
+  try {
+    return lstatSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** What a probe of an existing folder is allowed to conclude. */
+type CloneProbe =
+  /** The folder is a bare repository nova may use. */
+  | { readonly state: 'bare' }
+  /** git ran and answered: this is not a bare repository, so it is not one of ours. */
+  | { readonly state: 'not-bare' }
+  /** git never finished — stopped, timed out or could not start — so nothing is known. */
+  | { readonly state: 'unknown'; readonly cause: string };
+
+/**
+ * Asks git whether the folder is a bare repository, and tells "no" apart from "no answer".
+ *
+ * The difference decides whether the folder is deleted: a cancelled or timed-out probe knows
+ * nothing about what is in it, and a stop that happens while a run waits for a clone must not
+ * take that clone — with the submissions fetched into it and the objects under other runs'
+ * worktrees — with it.
+ */
+async function probeClone(path: string, options: CloneCall): Promise<CloneProbe> {
+  const result = await runGit(['rev-parse', '--is-bare-repository'], {
+    cwd: path,
+    env: localGitEnv(options.env),
+    timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+  if (result.failure !== null) return { state: 'unknown', cause: result.failure };
+  return { state: result.code === 0 && result.stdout.trim() === 'true' ? 'bare' : 'not-bare' };
+}
+
+/** The environment a call that reaches `origin` runs with: the owner's own credentials. */
+async function remoteEnv(options: CloneCall & { readonly localPath: string }): Promise<NodeJS.ProcessEnv> {
+  return remoteGitEnv(options.localPath, {
+    env: options.env,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+  });
+}
+
+/**
+ * The bare clone of one repository, made if it is absent.
+ *
+ * A second call for the same repository puts back everything nova writes into a clone — the
+ * config, and no hooks or repository-local attributes at all — and then asks git whether what
+ * is there is a bare repository. Only a definite "no" is answered by clearing the folder away
+ * and cloning again, because that is the remains of a clone a crash cut in half. A probe that
+ * was stopped or timed out answers nothing, so the folder stays as it is and the run fails.
+ */
+export async function ensureBareClone(options: BareCloneOptions): Promise<string> {
+  const path = bareClonePath(options.clonesDir, options.repoId);
+  const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
+
+  if (existsSync(path) && !isFolder(path)) {
+    // A clone is a folder. A file or a link under its name is not one of ours, and nothing in
+    // it is worth keeping; the link is removed, never followed.
+    removeTree(path);
+  } else if (existsSync(path)) {
+    await restoreClone({
+      clone: path,
+      remoteUrl: options.remoteUrl,
+      localPath: options.localPath,
+      env: options.env,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    });
+    const probe = await probeClone(path, options);
+    if (probe.state === 'unknown') {
+      throw internalError(
+        `nova could not check the clone ${path}: ${probe.cause}`,
+        'Nothing was removed; the next run checks it again.',
+      );
+    }
+    if (probe.state === 'bare') {
+      await configureClone(path, options);
+      return path;
+    }
+    // Half a clone, left by a crash: nothing in it is worth keeping, so it is made again.
+    removeTree(path);
+  }
+
+  mkdirSync(options.clonesDir, { recursive: true, mode: 0o700 });
+  const env = await remoteEnv(options);
+  const cloned = await runCommand('git', [...GIT_HARDENED_ARGS, 'clone', '--bare', '--quiet', options.remoteUrl, path], {
+    env,
+    timeoutMs,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+  if (cloned.failure !== null || cloned.code !== 0) {
+    throw internalError(
+      `nova could not clone ${options.remoteUrl}: ${gitCause(cloned)}`,
+      'Check the repository access; the next run tries again.',
+    );
+  }
+
+  await configureClone(path, options);
+  return path;
+}
+
+/** The refspec a fetch of `origin` updates the clone's own branch heads with. */
+const ORIGIN_FETCH = '+refs/heads/*:refs/heads/*';
+
+/** The refspec a fetch of the owner's copy keeps that copy's branches under. */
+const LOCAL_FETCH = '+refs/heads/*:refs/remotes/local/*';
+
+/**
+ * Makes a bare clone fit to work in.
+ *
+ * A bare clone from `git clone --bare` has no fetch refspec, so a plain `git fetch origin` would
+ * ask for `HEAD` and fetch nothing; and a crash between the clone and the next step can leave
+ * the owner's copy unnamed. Both are repaired here, once, so every later refresh is a plain
+ * fetch.
+ */
+async function configureClone(path: string, options: BareCloneOptions): Promise<void> {
+  const env = localGitEnv(options.env);
+  const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
+  const signal = options.signal === undefined ? {} : { signal: options.signal };
+
+  const configured = await runGit(['config', '--replace-all', 'remote.origin.fetch', ORIGIN_FETCH], {
+    cwd: path,
+    env,
+    timeoutMs,
+    ...signal,
+  });
+  if (configured.failure !== null || configured.code !== 0) {
+    throw internalError(
+      `nova could not set the fetch refspec of ${path}: ${gitCause(configured)}`,
+      'The state directory cannot be written; check its permissions.',
+    );
+  }
+
+  const local = await runGit(['remote', 'get-url', 'local'], { cwd: path, env, timeoutMs, ...signal });
+  if (local.failure !== null) {
+    // The call never answered, so what `local` points at is not known; changing it could be wrong.
+    throw internalError(
+      `nova could not read the local remote of ${path}: ${local.failure}`,
+      'Nothing was changed; the next run reads it again.',
+    );
+  }
+  if (local.code === 0 && local.stdout.trim() === options.localPath) return;
+
+  await runGit(['remote', 'remove', 'local'], { cwd: path, env, timeoutMs, ...signal });
+  const added = await runGit(['remote', 'add', 'local', options.localPath], { cwd: path, env, timeoutMs, ...signal });
+  if (added.failure !== null || added.code !== 0) {
+    throw internalError(
+      `nova could not name ${options.localPath} as the local remote of ${path}: ${gitCause(added)}`,
+      'The state directory cannot be written; check its permissions.',
+    );
+  }
+}
+
+/**
+ * Fetches `origin` and proves the clone holds both commits the run is about.
+ *
+ * The head comes from a submission fetched into this clone, the target tip from parsing the
+ * remote's branches, so a commit that is in neither is a damaged record, not something to go
+ * looking for in the owner's clone.
+ */
+export async function refreshClone(options: RefreshOptions): Promise<void> {
+  const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
+  const env = await remoteEnv(options);
+
+  // The two keys that decide which program a fetch runs are pinned to what the owner's own
+  // setup already says, so a value written into the clone's config is not what this call uses.
+  const pinned = [
+    '-c',
+    `core.sshCommand=${env['GIT_SSH_COMMAND'] ?? 'ssh -o BatchMode=yes -o ConnectTimeout=10'}`,
+    '-c',
+    'remote.origin.uploadpack=git-upload-pack',
+  ];
+  const fetched = await runCommand(
+    'git',
+    [...GIT_HARDENED_ARGS, ...pinned, '-C', options.clone, 'fetch', '--prune', 'origin'],
+    {
+      env,
+      timeoutMs,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    },
+  );
+  if (fetched.failure !== null || fetched.code !== 0) {
+    throw internalError(
+      `nova could not fetch ${options.clone}: ${gitCause(fetched)}`,
+      'The repository access may be paused; the run is queued again once a fetch succeeds.',
+    );
+  }
+
+  for (const commit of [commitId(options.head), commitId(options.targetTip)]) {
+    const present = await runGit(['cat-file', '-e', `${commit}^{commit}`], {
+      cwd: options.clone,
+      env: localGitEnv(options.env),
+      timeoutMs,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+    if (present.failure !== null || present.code !== 0) {
+      throw internalError(
+        `the commit ${commit} is not in the clone ${options.clone}.`,
+        'The run names a commit nobody fetched; the next submission of that branch replaces it.',
+      );
+    }
+  }
+}

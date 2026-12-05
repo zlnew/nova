@@ -1,0 +1,370 @@
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { DEFAULT_LIMITS, runCheck } from '../../src/runner/check.ts';
+import type { Artifact, CheckEvidence } from '../../src/runner/types.ts';
+import { check, fixture, type Fixture } from './helpers.ts';
+
+/** The bytes one artifact of a check was stored as. */
+function artifactOf(f: Fixture, evidence: CheckEvidence | undefined, name: string): string {
+  assert.ok(evidence !== undefined, 'the check ran');
+  const artifact: Artifact | undefined = evidence.artifacts.find((entry) => entry.name === name);
+  assert.ok(artifact !== undefined, `the check stored its ${name}`);
+  return Buffer.from(f.blobs.get(artifact.digest)).toString('utf8');
+}
+
+test('FR-403.1 each check runs its setup and its command, in the order the profile declares', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+
+    let order = '';
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [
+        check('one', 'echo run-1 >> "$(dirname "$NOVA_REPORT")/order.txt"', {
+          setup: 'echo setup-1 >> "$(dirname "$NOVA_REPORT")/order.txt"',
+        }),
+        check('two', 'echo run-2 >> "$(dirname "$NOVA_REPORT")/order.txt"; echo "report=$NOVA_REPORT" > "$NOVA_REPORT"'),
+      ],
+      deps: {
+        store: (evidence) => {
+          order = readFileSync(join(f.layout.runs, evidence.run_id, 'out', 'order.txt'), 'utf8');
+        },
+      },
+    });
+
+    assert.deepEqual(
+      result.checks.map((entry) => [entry.check, entry.result, entry.exit_code]),
+      [
+        ['one', 'PASS', 0],
+        ['two', 'PASS', 0],
+      ],
+    );
+    assert.equal(result.failure, null);
+    assert.equal(order, 'setup-1\nrun-1\nrun-2\n');
+
+    const report = artifactOf(f, result.checks[1], 'report');
+    assert.match(report.trim(), new RegExp(`^report=.*/${String(result.run_id)}/out/two$`));
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-403.1 a check records the exit code and the output of both its steps', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+
+    let order = '';
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [check('unit', 'echo from-run; echo to-stderr >&2; exit 0', { setup: 'echo from-setup; echo setup-to-stderr >&2' })],
+      deps: {
+        store: (evidence) => {
+          const log = evidence.checks[0]?.artifacts.find((entry) => entry.name === 'log');
+          assert.ok(log !== undefined);
+          order = Buffer.from(f.blobs.get(log.digest)).toString('utf8');
+        },
+      },
+    });
+
+    assert.equal(result.checks[0]?.result, 'PASS');
+    assert.equal(result.checks[0]?.exit_code, 0);
+    for (const text of ['from-setup', 'setup-to-stderr', 'from-run', 'to-stderr']) {
+      assert.ok(order.includes(text), `the log holds ${text}`);
+    }
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-403.1 a check that exits non-zero fails and the checks after it still run', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+    let second = false;
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [check('broken', 'echo bad; exit 3'), check('fine', 'true')],
+      deps: {
+        store: (evidence) => {
+          second = evidence.checks.length === 2;
+        },
+      },
+    });
+
+    assert.deepEqual(
+      result.checks.map((entry) => [entry.check, entry.result, entry.exit_code]),
+      [
+        ['broken', 'FAIL', 3],
+        ['fine', 'PASS', 0],
+      ],
+    );
+    assert.equal(second, true);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-403.1 a failing setup fails the check and its command is not started', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [check('unit', 'echo ran > "command-ran"', { setup: 'exit 7' })],
+    });
+
+    const evidence = result.checks[0];
+    assert.equal(evidence?.result, 'FAIL');
+    assert.equal(evidence?.exit_code, 7);
+    assert.match(evidence?.notes.join(' ') ?? '', /setup finished with exit code 7/);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-403.2 a check that runs past its timeout is undecided, never a pass', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+
+    const started = Date.now();
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [
+        check('slow', 'sleep 30', { timeout_seconds: 1 }),
+        check('after', 'echo last > last.txt'),
+      ],
+      deps: { graceMs: 200 },
+    });
+    const took = Date.now() - started;
+
+    assert.equal(result.checks[0]?.result, 'INCONCLUSIVE');
+    assert.equal(result.checks[0]?.exit_code, null);
+    assert.match(result.checks[0]?.notes.join(' ') ?? '', /did not finish within 1 s/);
+    assert.ok(took < 10_000, `the run was stopped after ${String(took)} ms`);
+    // A stopped check does not stop the profile: the checks after it still run.
+    assert.equal(result.checks[1]?.result, 'PASS');
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-403.2 the timeout covers the setup and the command together', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [check('unit', 'echo "<-command" >> steps.txt', { setup: 'sleep 30', timeout_seconds: 1 })],
+      deps: { graceMs: 200 },
+    });
+
+    assert.equal(result.checks[0]?.result, 'INCONCLUSIVE');
+    assert.match(result.checks[0]?.notes.join(' ') ?? '', /setup did not finish within 1 s/);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-403.2 a check that cannot start is undecided rather than failed', async () => {
+  const f = fixture();
+  try {
+    const evidence = await runCheck({
+      check: check('unit', 'true'),
+      worktree: join(f.root, 'no-such-checkout'),
+      outDir: join(f.root, 'out'),
+      reportPath: join(f.root, 'out', 'unit'),
+      env: { PATH: f.env['PATH'] ?? '/usr/bin:/bin' },
+      secrets: [],
+      graceMs: 100,
+      limits: DEFAULT_LIMITS,
+      blobs: f.blobs,
+      now: () => Date.now(),
+    });
+
+    assert.equal(evidence.result, 'INCONCLUSIVE');
+    assert.match(evidence.notes.join(' '), /could not start/);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-403.2 a check stopped by a signal is undecided, not failed', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [check('unit', 'kill -TERM $$')],
+      deps: { graceMs: 100 },
+    });
+
+    assert.equal(result.checks[0]?.result, 'INCONCLUSIVE');
+    assert.equal(result.checks[0]?.exit_code, null);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('a check that leaves a child in the background neither hangs the run nor outlives it', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+
+    let pid = 0;
+    const started = Date.now();
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [check('unit', 'sleep 60 & echo $! > "child.pid"; echo started')],
+      deps: {
+        store: (evidence) => {
+          const text = readFileSync(join(f.layout.runs, evidence.run_id, 'wt', 'child.pid'), 'utf8');
+          pid = Number.parseInt(text.trim(), 10);
+        },
+      },
+    });
+    const took = Date.now() - started;
+
+    assert.equal(result.checks[0]?.result, 'PASS');
+    assert.ok(took < 10_000, `the run ended after ${String(took)} ms`);
+    assert.ok(pid > 1);
+    let alive = true;
+    for (let attempt = 0; attempt < 40 && alive; attempt += 1) {
+      try {
+        process.kill(pid, 0);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      } catch {
+        alive = false;
+      }
+    }
+    assert.equal(alive, false, `the check's background child ${String(pid)} is gone`);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('a cancelled run stops the check it is running and runs no further check', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+    const control = new AbortController();
+    setTimeout(() => control.abort(), 1000);
+
+    const started = Date.now();
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [check('slow', 'sleep 30'), check('next', 'true')],
+      deps: { graceMs: 100, signal: control.signal },
+    });
+    const took = Date.now() - started;
+
+    assert.equal(result.checks.length, 1);
+    assert.equal(result.checks[0]?.result, 'INCONCLUSIVE');
+    assert.match(result.checks[0]?.notes.join(' ') ?? '', /cancelled/);
+    assert.ok(took < 10_000, `the run ended after ${String(took)} ms`);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('a report that is a symbolic link, a pipe or a directory is not read and never waited on', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+    const outside = join(f.root, 'outside.txt');
+    writeFileSync(outside, 'outside\n');
+
+    const started = Date.now();
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [
+        check('link', `ln -s "${outside}" "$NOVA_REPORT"; echo linked`),
+        check('pipe', 'rm -f "$NOVA_REPORT"; mkfifo "$NOVA_REPORT"; echo piped'),
+        check('folder', 'rm -f "$NOVA_REPORT"; mkdir "$NOVA_REPORT"; echo foldered'),
+      ],
+    });
+    const took = Date.now() - started;
+
+    const notes = result.checks.map((entry) => entry.notes.join(' ')).join(' | ');
+    assert.match(notes, /symbolic link/);
+    assert.match(notes, /not a regular file/);
+    for (const evidence of result.checks) {
+      assert.equal(evidence.artifacts.some((entry) => entry.name === 'report'), false);
+    }
+    assert.equal(result.checks[0]?.result, 'PASS');
+    assert.ok(took < 10_000, `the run ended after ${String(took)} ms`);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('a report over the stored limit is refused rather than read into memory', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [check('unit', 'yes x | head -c 4096 > "$NOVA_REPORT"')],
+      deps: { limits: { outputBytes: 1024, reportBytes: 1024 } },
+    });
+
+    assert.equal(result.checks[0]?.artifacts.some((entry) => entry.name === 'report'), false);
+    assert.match(result.checks[0]?.notes.join(' ') ?? '', /over the 1024/);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('a check that prints without end has its output bounded, in memory and in the store', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+    let stored = 0;
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [check('unit', 'yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', { timeout_seconds: 1 })],
+      deps: {
+        limits: { outputBytes: 2048, reportBytes: 1024 },
+        store: (evidence) => {
+          for (const evidenceCheck of evidence.checks) {
+            for (const artifact of evidenceCheck.artifacts) stored = Math.max(stored, artifact.bytes);
+          }
+        },
+      },
+    });
+
+    assert.equal(result.checks[0]?.result, 'INCONCLUSIVE');
+    assert.ok(stored <= 2048, `the stored output was ${String(stored)} bytes`);
+    assert.match(result.checks[0]?.notes.join(' ') ?? '', /longer than 2048 bytes/);
+  } finally {
+    f.dispose();
+  }
+});
