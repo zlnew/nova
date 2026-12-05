@@ -60,15 +60,54 @@ export interface CloneRestoreOptions extends CloneCall {
 }
 
 /**
+ * The settings that say how a clone stores its objects and refs, with the values git gives
+ * them. Anything else under `extensions` is not carried over: a check can write the config, and
+ * some of those settings change what git reads or where it reads it from.
+ */
+const FORMAT_SETTINGS: ReadonlyArray<readonly [string, RegExp]> = [
+  ['extensions.objectformat', /^(sha1|sha256)$/],
+  ['extensions.refstorage', /^(files|reftable)$/],
+];
+
+/** The format settings a clone's config holds now, read before the config is replaced. */
+async function cloneFormat(
+  config: string,
+  call: { env: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal },
+): Promise<ReadonlyArray<readonly [string, string]>> {
+  try {
+    // Only a plain file is read: anything else under that name is not a config.
+    if (!lstatSync(config).isFile()) return [];
+  } catch {
+    return [];
+  }
+  const found: Array<readonly [string, string]> = [];
+  for (const [key, allowed] of FORMAT_SETTINGS) {
+    const result = await runGit(['config', '--file', config, '--get', key], call);
+    if (result.failure !== null) {
+      // The read never answered. Writing a config without the format would leave the clone
+      // unreadable, so nothing is changed and the phase fails.
+      throw internalError(
+        `nova could not check the clone config ${config} for its format: ${result.failure}`,
+        'Nothing was changed; the next run reads it again.',
+      );
+    }
+    const value = result.stdout.trim();
+    if (result.code === 0 && allowed.test(value)) found.push([key, value]);
+  }
+  return found;
+}
+
+/**
  * Puts a clone back to exactly what nova writes into it.
  *
  * A run's checkout is a linked worktree, so the check running in it can reach the clone: it can
  * write the clone's config (a smudge filter, a merge driver, a different `origin` URL or fetch
  * program), repository-local `info/attributes`, hooks, and an alternates file. Any of those
  * would make nova's own next fetch, checkout or merge run somebody's program or read somebody's
- * objects. So before each phase nova wipes them: the config file is replaced by the four
- * settings nova relies on, `hooks/` and `info/` are removed, and `objects/info/alternates` with
- * them. The dangerous keys are also pinned on the command line (see the git layer), which
+ * objects. So before each phase nova wipes them: the config file is replaced by the settings
+ * nova relies on — the two remotes with their refspecs, and the object and ref format the clone
+ * was made with, without which git cannot read it — `hooks/` and `info/` are removed, and
+ * `objects/info/alternates` with them. The dangerous keys are also pinned on the command line (see the git layer), which
  * covers what a concurrent check could write between this reset and the call — the remaining
  * limit, which no reset can close without a sweeper.
  *
@@ -79,13 +118,15 @@ export async function restoreClone(options: CloneRestoreOptions): Promise<void> 
   const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
   const signal = options.signal === undefined ? {} : { signal: options.signal };
 
+  const config = join(options.clone, 'config');
+  const format = await cloneFormat(config, { env, timeoutMs, ...signal });
+
   removeTree(join(options.clone, 'hooks'));
   removeTree(join(options.clone, 'info'));
   removeTree(join(options.clone, 'objects', 'info', 'alternates'));
 
   // The new config is built beside the old one and renamed over it only when it is complete,
   // so a write that fails leaves the clone as it was rather than a clone with no settings.
-  const config = join(options.clone, 'config');
   const built = `${config}.nova-tmp`;
   removeTree(built);
   writeFileSync(built, '', { mode: 0o600 });
@@ -101,10 +142,13 @@ export async function restoreClone(options: CloneRestoreOptions): Promise<void> 
     }
   };
   try {
+    if (format.length > 0) await write(['core.repositoryformatversion', '1']);
+    for (const [key, value] of format) await write([key, value]);
     await write(['core.bare', 'true']);
     await write(['remote.origin.url', options.remoteUrl]);
-    await write(['--replace-all', 'remote.origin.fetch', '+refs/heads/*:refs/heads/*']);
+    await write(['--replace-all', 'remote.origin.fetch', ORIGIN_FETCH]);
     await write(['remote.local.url', options.localPath]);
+    await write(['--replace-all', 'remote.local.fetch', LOCAL_FETCH]);
     // A config that is a link or a folder is not a config nova can replace in one rename.
     try {
       if (!lstatSync(config).isFile()) removeTree(config);
@@ -233,6 +277,9 @@ export async function ensureBareClone(options: BareCloneOptions): Promise<string
 
 /** The refspec a fetch of `origin` updates the clone's own branch heads with. */
 const ORIGIN_FETCH = '+refs/heads/*:refs/heads/*';
+
+/** The refspec a fetch of the owner's copy keeps that copy's branches under. */
+const LOCAL_FETCH = '+refs/heads/*:refs/remotes/local/*';
 
 /**
  * Makes a bare clone fit to work in.
