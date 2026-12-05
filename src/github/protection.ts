@@ -296,8 +296,10 @@ function classicOf(body: unknown): ClassicSource | undefined {
   if (!isObject(admins) || typeof admins['enabled'] !== 'boolean') return undefined;
   const enforceAdmins = admins['enabled'];
 
+  // GitHub leaves the key out when the branch has no required status checks at all, and
+  // sends it as null when they were turned off: either way, nothing is required here.
   const checks = body['required_status_checks'];
-  if (checks === null) return { contexts: [], strict: false, enforceAdmins };
+  if (checks === undefined || checks === null) return { contexts: [], strict: false, enforceAdmins };
   if (!isObject(checks)) return undefined;
   if (typeof checks['strict'] !== 'boolean') return undefined;
   const contexts = contextsOf(checks);

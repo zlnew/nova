@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { call } from '../fake/call.ts';
 import type { RuleBody } from '../fake/fixtures.ts';
 import { ADMINS_BYPASS, MESSAGES, PROTECTED, RULESET_STRICT, errorBody } from '../fake/fixtures.ts';
 import type { Protection, RulesetInput } from '../fake/state.ts';
-import { trustFixture } from './helpers.ts';
+import { TOKEN, trustFixture } from './helpers.ts';
 
 const BRANCH = 'develop';
 
@@ -54,6 +55,36 @@ test('FR-610.1 classic protection that does not require nova/verify is L0 "nova/
   const box = await trustFixture({ protection: NOTHING_REQUIRED });
   try {
     assert.deepEqual(await box.read(BRANCH), { level: 'L0', reason: 'nova/verify not required' });
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-610.1 classic protection that turns status checks off altogether is L0 "nova/verify not required"', async () => {
+  // GitHub leaves `required_status_checks` out of the answer when a branch has none.
+  const box = await trustFixture({ protection: { ...NOTHING_REQUIRED, omit_status_checks: true } });
+  try {
+    const answer = await call(box.fake, `/repos/acme/app/branches/${BRANCH}/protection`, { token: TOKEN });
+    assert.equal(answer.status, 200);
+    assert.equal('required_status_checks' in (answer.json as Record<string, unknown>), false);
+    assert.deepEqual(await box.read(BRANCH), { level: 'L0', reason: 'nova/verify not required' });
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-610.1 classic protection with no required checks does not stop a qualifying ruleset from making the target L1', async () => {
+  const box = await trustFixture({
+    protection: { required_contexts: [], strict: false, enforce_admins: true, omit_status_checks: true },
+    rulesets: [ruleset()],
+  });
+  try {
+    const answer = await call(box.fake, `/repos/acme/app/branches/${BRANCH}/protection`, { token: TOKEN });
+    assert.equal('required_status_checks' in (answer.json as Record<string, unknown>), false);
+
+    const trust = await box.read(BRANCH);
+    assert.equal(trust.level, 'L1');
+    assert.match(trust.reason, /ruleset/);
   } finally {
     box.close();
   }
@@ -198,6 +229,27 @@ test('FR-610.1 a ruleset whose bypass setting cannot be read is L0 "unreadable"'
   const box = await trustFixture({ rulesets: [ruleset()] });
   try {
     box.fake.fail({ match: `/rulesets/${RULESET_STRICT.id}`, status: 404, body: errorBody(MESSAGES.notFound) });
+    const trust = await box.read(BRANCH);
+    assert.equal(trust.level, 'L0');
+    assert.match(trust.reason, /^unreadable \(/);
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-610.1 a classic protection whose required status checks are present but malformed is L0 "unreadable"', async () => {
+  const box = await trustFixture({ protection: PROTECTED });
+  try {
+    box.fake.fail({
+      match: `/branches/${BRANCH}/protection`,
+      status: 200,
+      body: {
+        url: `${box.fake.url}/repos/acme/app/branches/${BRANCH}/protection`,
+        enabled: true,
+        required_status_checks: { strict: 'yes', contexts: ['nova/verify'] },
+        enforce_admins: { url: '', enabled: true },
+      },
+    });
     const trust = await box.read(BRANCH);
     assert.equal(trust.level, 'L0');
     assert.match(trust.reason, /^unreadable \(/);
