@@ -629,7 +629,12 @@ export function specDraftChanges(db: DatabaseSync, env: DecisionEnv, repoId: str
   return drafts;
 }
 
-/** The version a `--digest` argument names, which may be any prefix from eight characters. */
+/**
+ * The version a `--digest` argument names, which may be any prefix from eight characters.
+ *
+ * The same bytes approved twice are the same version of the file, so a digest that several rows
+ * carry picks the one that binds; only a prefix that reaches different digests is ambiguous.
+ */
 function versionByDigest(versions: readonly SpecVersion[], wanted: string): SpecVersion | undefined {
   const needle = wanted.trim().toLowerCase();
   if (!/^[0-9a-f]+$/.test(needle) || needle.length < SHORTEST_DIGEST) {
@@ -638,14 +643,15 @@ function versionByDigest(versions: readonly SpecVersion[], wanted: string): Spec
       `A digest is at least ${SHORTEST_DIGEST} lowercase hex characters, as an approval recorded it.`,
     );
   }
+  const exact = versions.filter((version) => version.digest === needle);
+  if (exact.length > 0) return exact.find((version) => version.status === 'approved') ?? exact[exact.length - 1];
+
   const matches = versions.filter((version) => version.digest.startsWith(needle));
-  if (matches.length > 1) {
-    throw refusedError(
-      `"${wanted}" names more than one version of this file.`,
-      'Give more characters of the digest.',
-    );
+  const digests = new Set(matches.map((version) => version.digest));
+  if (digests.size > 1) {
+    throw refusedError(`"${wanted}" names more than one version of this file.`, 'Give more characters of the digest.');
   }
-  return matches[0];
+  return matches.find((version) => version.status === 'approved') ?? matches[0];
 }
 
 /**

@@ -469,3 +469,51 @@ test('a spec file that is not valid UTF-8 is refused, and nothing is stored', ()
     box.close();
   }
 });
+
+test('FR-102.3 a version whose bytes were approved more than once is served by its full digest', () => {
+  const box = specSandbox();
+  try {
+    approveConfig(box);
+    box.write(SPEC_PATH, V1);
+    approveSpec(box, SPEC_PATH);
+    box.write(SPEC_PATH, V2);
+    approveSpec(box, SPEC_PATH);
+    box.write(SPEC_PATH, V1);
+    approveSpec(box, SPEC_PATH);
+
+    // The same bytes approved twice are one version of the file, not two to choose between.
+    const shown = showSpec(box.db, box.env, box.repoId, SPEC_PATH, sha256Hex(V1));
+    assert.equal(shown.bytes, V1);
+    assert.equal(shown.status, 'approved');
+    assert.equal(showSpec(box.db, box.env, box.repoId, SPEC_PATH, sha256Hex(V1).slice(0, 8)).bytes, V1);
+    assert.equal(showSpec(box.db, box.env, box.repoId, SPEC_PATH, sha256Hex(V2)).bytes, V2);
+  } finally {
+    box.close();
+  }
+});
+
+test('a digest prefix that names more than one version is refused', () => {
+  const box = specSandbox();
+  try {
+    approveConfig(box);
+    // Two versions whose digests share their first eight characters cannot be told apart.
+    for (const [index, digest] of [`${'a'.repeat(63)}1`, `${'a'.repeat(63)}2`].entries()) {
+      const at = `2026-12-0${index + 1}T00:00:00.000Z`;
+      box.db
+        .prepare('INSERT INTO decisions (id, kind, subject, route, shown_digest, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(`DC-v${index}`, 'spec.approve', box.repoId, 'terminal', '00000000', null, at);
+      box.db
+        .prepare(
+          `INSERT INTO spec_versions (id, repo_id, path, digest, blob, status, decision_id, created_at)
+           VALUES (?, ?, ?, ?, ?, 'approved', ?, ?)`,
+        )
+        .run(`SV-v${index}`, box.repoId, SPEC_PATH, digest, digest, `DC-v${index}`, at);
+    }
+    assert.throws(
+      () => showSpec(box.db, box.env, box.repoId, SPEC_PATH, 'aaaaaaaa'),
+      (error: unknown) => isRefused(error) && /more than one version/.test(String((error as Error).message)),
+    );
+  } finally {
+    box.close();
+  }
+});
