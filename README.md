@@ -9,7 +9,8 @@ directory, `nova status` answers over its Unix socket, workspaces, projects and 
 registered, each checked for GitHub access, a repo's `nova.yaml` binds once the owner approves
 it, a spec file binds once they approve that too, each merge target's protection is read from
 GitHub and shown with its trust level, and a task is created, checked and moved through its
-states. Verification arrives next.
+states, claimed under a lease with a context package, noted and given back. Verification
+arrives next.
 
 ## Develop
 
@@ -196,6 +197,36 @@ BLOCKED and CANCELLED as exceptions, and a move the table does not hold is refus
 nothing changed. A task citing only approved requirement ids becomes READY as soon as nothing
 it depends on is open; a maintenance task waits for your approval; cancelling is yours alone.
 Each move is one event, so `task show` is the whole history of how a task got where it is.
+
+### Claim, work, release
+
+An agent takes a task by claiming it. The claim grants one lease — a random id, lasting the
+repo's `lease_hours` — and prints the package it works from:
+
+```sh
+node bin/nova.js task claim APP-12 --agent claude           # lease id and package
+node bin/nova.js task context APP-12 --lease <id>           # the package again; renews the lease
+node bin/nova.js task note APP-12 --lease <id> "half done"  # the holder's note; renews too
+node bin/nova.js task note APP-12 "a remark from you"       # no lease: the owner's note
+node bin/nova.js task release APP-12 --lease <id>           # give it back
+```
+
+The lease id is the holder's whole proof: a call naming one that is not the task's — another
+task's, one already released, one that ran out — is refused and changes nothing. Two claims
+cannot both land, so exactly one lease exists. Releasing, or a lease that runs out and is swept
+on the service's own cycle, returns the task to the state the claim took it from — READY or
+CHANGES_REQUESTED, never the other — and keeps its notes.
+
+The package is the task, the full text of each cited requirement and its acceptance criteria at
+the approved version, the config digest, the profile with its check names (never their commands
+or test files), the allowed paths, the target branch, the latest failure once runs record one,
+and the notes. It says an agent must not push or merge and that allowed paths are checked after
+submission. Its core is hashed as canonical JSON and stored beside the inputs it was built
+from, so the same inputs give the same hash on any harness; notes are outside that hash, and a
+note added under the lease is in the next package.
+
+Every move out of IN_PROGRESS is still one transition of the state table: a release and an
+expiry each record one event, with the lease they ended.
 
 ## State directory
 
