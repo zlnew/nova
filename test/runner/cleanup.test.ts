@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ensureBareClone, refreshClone } from '../../src/runner/clone.ts';
@@ -192,6 +192,40 @@ test('NFR-07.2 a crash leaves one directory per run, and the next start removes 
     assert.equal(existsSync(join(f.layout.runs, 'not-a-run')), true);
     const worktrees = worktreesOf(f, clone);
     assert.equal(worktrees.includes(crashedTree), false, 'the clone no longer holds the dead worktree');
+  } finally {
+    f.dispose();
+  }
+});
+
+test('NFR-07.2 a folder that cannot be removed is reported, and the others are still tried', async () => {
+  const f = fixture();
+  try {
+    mkdirSync(f.layout.runs, { recursive: true, mode: 0o700 });
+    const first = ulid();
+    const second = ulid();
+    mkdirSync(join(f.layout.runs, first, 'out'), { recursive: true });
+    mkdirSync(join(f.layout.runs, second, 'out'), { recursive: true });
+    // Nothing can be unlinked from a folder that refuses writes, so neither can go.
+    chmodSync(f.layout.runs, 0o500);
+    const failures: string[] = [];
+    try {
+      const removed = await recoverRuns({
+        runsDir: f.layout.runs,
+        live: new Set(),
+        clones: [],
+        env: f.env,
+        onFailure: (run) => failures.push(run),
+      });
+      assert.deepEqual(removed, []);
+      assert.deepEqual(failures.sort(), [first, second].sort());
+    } finally {
+      chmodSync(f.layout.runs, 0o700);
+    }
+
+    // With the folder writable again, the same call clears both.
+    const removed = await recoverRuns({ runsDir: f.layout.runs, live: new Set(), clones: [], env: f.env });
+    assert.deepEqual([...removed].sort(), [first, second].sort());
+    assert.deepEqual(pathsUnder(f.layout.runs), []);
   } finally {
     f.dispose();
   }

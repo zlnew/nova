@@ -12,7 +12,8 @@
  * `origin` put the target tip there, and a commit that is in neither is reported rather than
  * looked for somewhere else.
  */
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { internalError } from '../core/errors.ts';
 import { remoteGitEnv } from '../github/access.ts';
 import { runCommand } from '../process/command.ts';
@@ -34,6 +35,19 @@ export interface BareCloneOptions extends CloneCall {
   readonly remoteUrl: string;
   /** The owner's working copy, which `local` keeps. */
   readonly localPath: string;
+}
+
+/** The bare clones that exist under `clones/`, for a start that has no database to ask. */
+export function bareClones(clonesDir: string): readonly string[] {
+  let entries;
+  try {
+    entries = readdirSync(clonesDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  return entries
+    .filter((entry) => entry.isDirectory() && entry.name.endsWith('.git'))
+    .map((entry) => join(clonesDir, entry.name));
 }
 
 /** What a refresh needs. */

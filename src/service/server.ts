@@ -30,6 +30,8 @@ import { configOpHandlers } from '../config/ops.ts';
 import { specOpHandlers } from '../specs/ops.ts';
 import { taskOpHandlers } from '../tasks/ops.ts';
 import { sweepExpiredLeases } from '../tasks/leases.ts';
+import { bareClones } from '../runner/clone.ts';
+import { recoverRuns } from '../runner/cleanup.ts';
 
 export interface StartServiceOptions {
   /** Defaults to the layout resolved from `env`. */
@@ -106,6 +108,12 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     removeStaleSocket(layout.socket);
 
     db = openDatabase(layout.database);
+
+    // Recovery, before anything is bound (A§13 row 2): no run is running at start, so every
+    // folder under `runs/` is the remains of one a crash cut short, and the clones that exist
+    // are told to forget the worktrees whose folders are gone.
+    await recoverRunsAfterCrash(layout, log, options.env ?? process.env);
+
     const info: ServiceInfo = {
       version: options.version,
       pid: process.pid,
@@ -219,6 +227,38 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     log.close();
     guard?.release();
     throw toNovaError(error);
+  }
+}
+
+/**
+ * Removes what a crash left under `runs/` before anything is bound.
+ *
+ * A folder that cannot be removed is logged by name and the rest still goes; a start must not
+ * depend on the state directory being pristine, and nothing here is a source of truth: an
+ * evidence row is written only by a run that finished, so a folder with no run is debris.
+ */
+async function recoverRunsAfterCrash(
+  layout: StateLayout,
+  log: ServiceLogger,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  try {
+    const removed = await recoverRuns({
+      runsDir: layout.runs,
+      live: new Set<string>(),
+      clones: bareClones(layout.clones),
+      env,
+      onFailure: (run, cause) => {
+        log.write({ level: 'error', event: 'run.recovery_failed', run, cause });
+      },
+    });
+    for (const run of removed) log.write({ level: 'info', event: 'run.recovered', run });
+  } catch (error) {
+    log.write({
+      level: 'error',
+      event: 'run.recovery_failed',
+      cause: error instanceof Error ? error.message : String(error),
+    });
   }
 }
 

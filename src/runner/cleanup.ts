@@ -144,13 +144,17 @@ export interface RecoveryOptions {
   readonly env: NodeJS.ProcessEnv;
   readonly signal?: AbortSignal | undefined;
   readonly timeoutMs?: number | undefined;
+  /** Called for each folder that could not be removed; the folders after it are still removed. */
+  readonly onFailure?: ((runId: string, cause: string) => void) | undefined;
 }
 
 /**
  * At start: removes what a crash left under `runs/` and prunes the worktrees of the clones.
  *
  * A folder whose name is not a run id, or which is a link, is left alone: it was not made by a
- * run, and deleting something this code cannot explain is not recovery.
+ * run, and deleting something this code cannot explain is not recovery. A folder that cannot
+ * be removed is reported through `onFailure` and the walk goes on, because one state directory
+ * entry that refuses to go must not keep the service from starting.
  */
 export async function recoverRuns(options: RecoveryOptions): Promise<readonly string[]> {
   const removed: string[] = [];
@@ -166,8 +170,18 @@ export async function recoverRuns(options: RecoveryOptions): Promise<readonly st
     if (options.live.has(entry.name)) continue;
     // A run is named by its ULID; anything else in this folder was not put there by a run.
     if (!isUlid(entry.name)) continue;
-    removeTree(join(options.runsDir, entry.name));
-    if (!existsSync(join(options.runsDir, entry.name))) removed.push(entry.name);
+    const path = join(options.runsDir, entry.name);
+    try {
+      removeTree(path);
+    } catch (error) {
+      options.onFailure?.(entry.name, error instanceof Error ? error.message : String(error));
+      continue;
+    }
+    if (existsSync(path)) {
+      options.onFailure?.(entry.name, `${path} is still there`);
+      continue;
+    }
+    removed.push(entry.name);
   }
 
   for (const clone of options.clones) {
