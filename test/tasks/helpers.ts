@@ -244,7 +244,12 @@ function seedRemote(root: string, env: NodeJS.ProcessEnv): { clone: string; remo
  * One repo whose clone is real, whose remote is a bare clone reached through a fake `ssh`, and
  * whose `nova.yaml` and spec file can be approved the way the owner approves them.
  */
-export function taskSandbox(): TaskSandbox {
+export interface TaskSandboxOptions {
+  /** A file to keep the database in, so a second connection can be opened on the same rows. */
+  readonly databaseFile?: string | undefined;
+}
+
+export function taskSandbox(options: TaskSandboxOptions = {}): TaskSandbox {
   const root = mkdtempSync(join(tmpdir(), `nova-tasks-${process.pid}-`));
   const ssh = fakeSsh(root, { remotes: join(root, 'remotes'), greeting: 'octocat' });
   const env: NodeJS.ProcessEnv = {
@@ -253,7 +258,7 @@ export function taskSandbox(): TaskSandbox {
     GIT_TERMINAL_PROMPT: '0',
   };
   const seeded = seedRemote(root, env);
-  const db = openDatabase(':memory:');
+  const db = openDatabase(options.databaseFile ?? ':memory:');
   const { projectId, repoId } = registerRows(db, root, seeded.clone);
   const blobsRoot = join(root, 'blobs');
   const decisionEnv: DecisionEnv = { blobs: createBlobStore(blobsRoot) };

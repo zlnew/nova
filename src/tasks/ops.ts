@@ -2,14 +2,19 @@
  * The service operations of tasks.
  *
  * Creating a task is one op, so the command line and any other client go through the same
- * validation and the same event. Listing and showing are reads. Approval and cancellation are
- * owner decisions, so they are not here: they are prepared and committed through the decision
- * machinery, which only an interactive terminal reaches.
+ * validation and the same event. Listing and showing are reads. Claiming a task, reading its
+ * package, adding a note and releasing it are the lease ops: the claim takes no lease, and the
+ * other three are refused unless the caller names the one it holds. The one exception is a
+ * note: without a lease it is the owner's, which only the terminal may write, because a tool
+ * call always carries the lease it holds. Approval and cancellation are owner decisions, so
+ * they are not here: they are prepared and committed through the decision machinery, which
+ * only an interactive terminal reaches.
  */
-import { usageError } from '../core/errors.ts';
+import { refusedError, usageError } from '../core/errors.ts';
 import { envOf } from '../decisions/ops.ts';
 import type { ServiceHandler, ServiceRequest } from '../service/ops.ts';
 import { createTask } from './create.ts';
+import { addNote, claimTask, releaseTask, taskContext } from './leases.ts';
 import { listTasks, showTask } from './read.ts';
 
 type Body = Record<string, unknown>;
@@ -96,5 +101,54 @@ export const taskOpHandlers: Record<string, ServiceHandler> = {
   'task.show': (request, context) => {
     const body = bodyOf(request);
     return showTask(context.db, requiredText(body, 'key', request.op));
+  },
+
+  'task.claim': (request, context) => {
+    const body = bodyOf(request);
+    return claimTask(context.db, {
+      key: requiredText(body, 'key', request.op),
+      agent: text(body, 'agent'),
+      fallback_agent: request.client === 'mcp' ? 'nova' : 'cli',
+      route: routeOf(request),
+      env: envOf(context),
+    });
+  },
+
+  'task.context': (request, context) => {
+    const body = bodyOf(request);
+    return taskContext(context.db, {
+      key: requiredText(body, 'key', request.op),
+      lease_id: requiredText(body, 'lease_id', request.op),
+      env: envOf(context),
+    });
+  },
+
+  'task.note': (request, context) => {
+    const body = bodyOf(request);
+    const lease = text(body, 'lease_id');
+    // A tool call always carries the lease it holds; a note without one is the owner's, and
+    // only the owner in a terminal writes one.
+    if (lease === undefined && request.client !== 'cli') {
+      throw refusedError(
+        `A note made through ${request.client} has to name the lease it holds.`,
+        'Send the lease id the claim answered with; only the owner in a terminal writes a note without one.',
+      );
+    }
+    return addNote(context.db, {
+      key: requiredText(body, 'key', request.op),
+      lease_id: lease,
+      text: requiredText(body, 'text', request.op),
+      env: envOf(context),
+    });
+  },
+
+  'task.release': (request, context) => {
+    const body = bodyOf(request);
+    return releaseTask(context.db, {
+      key: requiredText(body, 'key', request.op),
+      lease_id: requiredText(body, 'lease_id', request.op),
+      route: routeOf(request),
+      env: envOf(context),
+    });
   },
 };

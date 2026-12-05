@@ -706,9 +706,11 @@ export function approvedRequirementIds(db: DatabaseSync, projectId: string): str
  *
  * The rows were written from the bytes that were approved, and the digest beside them names
  * whose file they came from, so a later edit to the working copy cannot reach a package or a
- * verification run.
+ * verification run. `only` narrows the answer to the ids a caller names, which is what a task
+ * cites; the rows are filtered with a set, so the work stays linear in what is approved.
  */
-export function approvedRequirements(db: DatabaseSync, repoId: string): PackageRequirement[] {
+export function approvedRequirements(db: DatabaseSync, repoId: string, only?: readonly string[]): PackageRequirement[] {
+  const wanted = only === undefined ? undefined : new Set(only);
   const rows = db
     .prepare(
       `SELECT s.path AS path, s.digest AS digest, r.spec_version_id AS version_id,
@@ -732,6 +734,7 @@ export function approvedRequirements(db: DatabaseSync, repoId: string): PackageR
 
   const acsOf = new Map<string, Array<{ id: string; text: string; verify: string }>>();
   for (const row of criteria) {
+    if (wanted !== undefined && !wanted.has(String(row['req_id']))) continue;
     const key = `${String(row['version_id'])}:${String(row['req_id'])}`;
     const list = acsOf.get(key) ?? [];
     list.push({
@@ -742,7 +745,8 @@ export function approvedRequirements(db: DatabaseSync, repoId: string): PackageR
     acsOf.set(key, list);
   }
 
-  return rows.map((row) => {
+  const cited = wanted === undefined ? rows : rows.filter((row) => wanted.has(String(row['req_id'])));
+  return cited.map((row) => {
     const path = String(row['path']);
     const versionId = String(row['version_id']);
     const requirementId = String(row['req_id']);

@@ -5,11 +5,14 @@
  * and the service refuses it if anything it names is not there: an unknown project, repo or
  * requirement id, a target branch the remote does not have, or an allowed path the profile its
  * rule names does not allow. `list` and `show` answer what the tasks are and how each one got
- * there. `approve` and `cancel` are owner decisions, so they print what they decide in the
- * terminal and read the digest back; a JSON envelope has no way to carry that.
+ * there. `claim`, `context`, `note` and `release` are the agent's side of a lease: the claim
+ * prints the lease and the package, and every later call has to name that lease. `approve` and
+ * `cancel` are owner decisions, so they print what they decide in the terminal and read the
+ * digest back; a JSON envelope has no way to carry that.
  */
 import { decisionRefusedError, usageError } from '../../core/errors.ts';
 import { TASK_CANCEL_KIND, TASK_APPROVE_KIND } from '../../tasks/names.ts';
+import type { ContextPackage } from '../../tasks/package.ts';
 import type { TaskList, TaskShow, TaskSummary } from '../../tasks/read.ts';
 import { requireFlag, splitList } from '../args.ts';
 import { callService } from '../client.ts';
@@ -45,7 +48,7 @@ function renderShow(task: TaskShow): string {
   rows.push(`approved: ${task.approved ? 'yes' : 'no'}`);
   rows.push(
     `lease: ${
-      task.lease === null ? 'none' : `${task.lease.id} held by ${task.lease.holder} until ${task.lease.expires_at}`
+      task.lease === null ? 'none' : `held by ${task.lease.holder} until ${task.lease.expires_at}`
     }`,
   );
   rows.push(`pull request: ${task.pr ?? 'none'}`);
@@ -74,6 +77,20 @@ function assertTerminalDecision(context: CliContext): void {
     `An owner decision prints what it decides and reads the digest back in the terminal, so it has no JSON envelope.`,
     `Run "nova ${context.command}" without --json, in your terminal.`,
   );
+}
+
+/** The package as the terminal prints it: the document itself, since an agent reads all of it. */
+function renderPackage(pkg: ContextPackage): string {
+  return `${JSON.stringify(pkg, null, 2)}\n`;
+}
+
+/** The positional a note's text is passed as, after the key. */
+function noteTextOf(context: CliContext): string {
+  const text = context.args.positionals[1];
+  if (text === undefined || text.trim() === '') {
+    throw usageError(`nova ${context.command} needs the note's text.`, 'Pass the key, then the text, in quotes.');
+  }
+  return text;
 }
 
 export const taskModule: CommandModule = {
@@ -159,6 +176,77 @@ export const taskModule: CommandModule = {
           { env: context.env, cwd: context.cwd },
         );
         return { data: task, human: renderShow(task) };
+      },
+    },
+    {
+      verb: 'claim',
+      command: 'task.claim',
+      summary: 'Claim a task and print the lease and the package an agent works from',
+      usage: 'nova task claim <key> [--agent <label>]',
+      positionals: ['key'],
+      flags: [{ name: 'agent', kind: 'string', placeholder: '<label>', description: 'The agent the lease is held by' }],
+      examples: ['nova task claim APP-12 --agent claude'],
+      run: async (context) => {
+        const claimed = await callService<{ lease_id: string; expires_at: string; package: ContextPackage }>(
+          'task.claim',
+          { key: keyOf(context), agent: context.args.get('agent') },
+          { env: context.env, cwd: context.cwd },
+        );
+        return {
+          data: claimed,
+          human: `lease ${claimed.lease_id} until ${claimed.expires_at}\n${renderPackage(claimed.package)}`,
+        };
+      },
+    },
+    {
+      verb: 'context',
+      command: 'task.context',
+      summary: 'Print the package of a task you hold the lease on; this renews the lease',
+      usage: 'nova task context <key> --lease <id>',
+      positionals: ['key'],
+      flags: [{ name: 'lease', kind: 'string', placeholder: '<id>', description: 'The lease the claim gave you' }],
+      examples: ['nova task context APP-12 --lease 3f2a91c0d4e5b60718293a4b5c6d7e8f'],
+      run: async (context) => {
+        const pkg = await callService<ContextPackage>(
+          'task.context',
+          { key: keyOf(context), lease_id: requireFlag(context.args, 'lease', context.command) },
+          { env: context.env, cwd: context.cwd },
+        );
+        return { data: pkg, human: renderPackage(pkg) };
+      },
+    },
+    {
+      verb: 'note',
+      command: 'task.note',
+      summary: 'Add a note the next holder will read in the context package',
+      usage: 'nova task note <key> [--lease <id>] <text>',
+      positionals: ['key', 'text'],
+      flags: [{ name: 'lease', kind: 'string', placeholder: '<id>', description: 'The lease you hold; without it the note is the owner\'s' }],
+      examples: ['nova task note APP-12 --lease 3f2a91c0d4e5b60718293a4b5c6d7e8f "the parser is half done"'],
+      run: async (context) => {
+        const added = await callService<{ note_id: string }>(
+          'task.note',
+          { key: keyOf(context), lease_id: context.args.get('lease'), text: noteTextOf(context) },
+          { env: context.env, cwd: context.cwd },
+        );
+        return { data: added, human: `note ${added.note_id} added\n` };
+      },
+    },
+    {
+      verb: 'release',
+      command: 'task.release',
+      summary: 'Give a task back, so another agent can claim it',
+      usage: 'nova task release <key> --lease <id>',
+      positionals: ['key'],
+      flags: [{ name: 'lease', kind: 'string', placeholder: '<id>', description: 'The lease the claim gave you' }],
+      examples: ['nova task release APP-12 --lease 3f2a91c0d4e5b60718293a4b5c6d7e8f'],
+      run: async (context) => {
+        const released = await callService<{ state: string }>(
+          'task.release',
+          { key: keyOf(context), lease_id: requireFlag(context.args, 'lease', context.command) },
+          { env: context.env, cwd: context.cwd },
+        );
+        return { data: released, human: `released ${keyOf(context)} (${released.state})\n` };
       },
     },
     {
