@@ -7,6 +7,7 @@
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { refusedError } from '../core/errors.ts';
+import { resolveRepo } from '../registry/store.ts';
 import { TASK_STATES, isTaskState, type TaskState } from './states.ts';
 import { dependencyKeysOf, loadTask, taskOf, type TaskRow } from './store.ts';
 
@@ -40,6 +41,10 @@ export interface TaskListFilter {
   readonly ready?: boolean | undefined;
   /** One project's slug. */
   readonly project?: string | undefined;
+  /** One repo, as its id, an id prefix or a clone path. */
+  readonly repo?: string | undefined;
+  /** Base for a relative repo path; defaults to the process folder. */
+  readonly cwd?: string | undefined;
 }
 
 /** One row of a task's timeline: a transition as its event recorded it. */
@@ -128,6 +133,11 @@ export function listTasks(db: DatabaseSync, filter: TaskListFilter = {}): TaskLi
   if (filter.project !== undefined) {
     where.push('p.slug = ?');
     params.push(filter.project.trim());
+  }
+  if (filter.repo !== undefined) {
+    const detail = resolveRepo(db, { ref: filter.repo.trim(), cwd: filter.cwd ?? process.cwd() });
+    where.push('r.id = ?');
+    params.push(detail.repo.id);
   }
 
   const rows = db

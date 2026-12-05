@@ -8,6 +8,7 @@
 import { configModule } from './config.ts';
 import { decisionsModule } from './decisions.ts';
 import { initModule } from './init.ts';
+import { mcpModule } from './mcp.ts';
 import { projectModule } from './project.ts';
 import { repoModule } from './repo.ts';
 import { serveModule } from './serve.ts';
@@ -30,6 +31,7 @@ export const COMMAND_MODULES: readonly CommandModule[] = [
   configModule,
   passphraseModule,
   specModule,
+  mcpModule,
   targetModule,
   taskModule,
 ];

@@ -7,7 +7,7 @@
  */
 import { request } from 'node:http';
 import { ERROR_CODES, internalError, NovaError, serviceError, type NovaErrorCode } from '../core/errors.ts';
-import { API_PREFIX, CLIENT_HEADER, VERSION_HEADER } from '../service/protocol.ts';
+import { API_PREFIX, CLIENT_HEADER, DEADLINE_HEADER, VERSION_HEADER } from '../service/protocol.ts';
 import { resolveStateLayout } from '../service/home.ts';
 import type { ServiceClientKind } from '../service/ops.ts';
 import { VERSION } from './version.ts';
@@ -25,6 +25,8 @@ export interface CallOptions {
   /** Who is calling; defaults to `cli`. */
   readonly client?: ServiceClientKind;
   readonly timeoutMs?: number;
+  /** Epoch ms after which the caller has given up; the service must not write after it. */
+  readonly deadline?: number | undefined;
 }
 
 interface Envelope {
@@ -56,6 +58,14 @@ function send(
   return new Promise((resolve, reject) => {
     let timedOut = false;
 
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+      'content-length': String(Buffer.byteLength(payload)),
+      [CLIENT_HEADER]: options.client ?? 'cli',
+      [VERSION_HEADER]: VERSION,
+    };
+    if (options.deadline !== undefined) headers[DEADLINE_HEADER] = String(options.deadline);
+
     const call = request(
       {
         socketPath: socket,
@@ -63,12 +73,7 @@ function send(
         method: 'POST',
         agent: false,
         timeout: timeoutMs,
-        headers: {
-          'content-type': 'application/json',
-          'content-length': Buffer.byteLength(payload),
-          [CLIENT_HEADER]: options.client ?? 'cli',
-          [VERSION_HEADER]: VERSION,
-        },
+        headers,
       },
       (response) => {
         const chunks: Buffer[] = [];

@@ -18,6 +18,8 @@ export interface ServiceRequest {
   /** `X-Nova-Version` of the client. */
   readonly version: string;
   readonly body: unknown;
+  /** Epoch ms after which the caller has given up; a write must not land after it. */
+  readonly deadline?: number | undefined;
 }
 
 /** Answers one op; returning a value puts it in the `data` half of the envelope. */

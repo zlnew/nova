@@ -14,5 +14,13 @@ export const CLIENT_HEADER = 'x-nova-client';
 /** Header naming the calling binary's version. */
 export const VERSION_HEADER = 'x-nova-version';
 
+/**
+ * Header naming the epoch millisecond after which the caller has given up.
+ *
+ * A write that lands after its caller was told the call failed is a write nobody asked for,
+ * so the service stops before it commits once this has passed.
+ */
+export const DEADLINE_HEADER = 'x-nova-deadline';
+
 /** Largest request body accepted; ops carry identifiers and small documents. */
 export const MAX_BODY_BYTES = 4 * 1024 * 1024;

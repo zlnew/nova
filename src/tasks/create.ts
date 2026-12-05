@@ -61,6 +61,8 @@ export interface CreateTaskInput {
   /** Where the approved `nova.yaml` bytes come from. */
   readonly env: DecisionEnv;
   readonly git: GitCall;
+  /** Epoch ms after which the caller has given up; absent when it named none. */
+  readonly deadline?: number | undefined;
 }
 
 function text(value: string, field: string): string {
@@ -202,6 +204,20 @@ async function remoteHeads(repo: RepoRow, git: GitCall): Promise<Map<string, str
     heads.set(ref.slice('refs/heads/'.length), sha);
   }
   return heads;
+}
+
+/**
+ * Refuses to go on once the caller's deadline has passed.
+ *
+ * The caller owns the clock it gave up on. A task written after that moment is one it was
+ * told had failed, and nobody would ever see it, so the service stops rather than finish.
+ */
+function assertBeforeDeadline(deadline: number | undefined): void {
+  if (deadline === undefined || Date.now() <= deadline) return;
+  throw refusedError(
+    'The request ran out of time before the task was written, so nothing was written.',
+    'Call again; a slow remote leaves no half-made task behind.',
+  );
 }
 
 /** The repo and project the task hangs from, with the field named when either is unknown. */
@@ -368,6 +384,9 @@ export async function createTask(db: DatabaseSync, input: CreateTaskInput): Prom
   checkAllowedPaths(db, input.env, repo, project, source, target, allowedPaths);
 
   const heads = await remoteHeads(repo, input.git);
+  // The read that reaches the remote is the only wait before the write; a caller that has
+  // given up by now must not see a task appear afterwards.
+  assertBeforeDeadline(input.deadline);
   if (!heads.has(target)) {
     throw refusedError(
       `--target ${target} is not a branch on the remote of ${repo.gh_owner}/${repo.gh_name}.`,
@@ -379,6 +398,7 @@ export async function createTask(db: DatabaseSync, input: CreateTaskInput): Prom
   const dependencies = dependenciesOf(db, dependencyKeys);
 
   return withTx(db, (tx) => {
+    assertBeforeDeadline(input.deadline);
     const key = nextKey(tx, project);
     const at = now.toISOString();
     const id = ulid(now.getTime());

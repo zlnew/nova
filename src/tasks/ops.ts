@@ -15,7 +15,18 @@ import { envOf } from '../decisions/ops.ts';
 import type { ServiceHandler, ServiceRequest } from '../service/ops.ts';
 import { createTask } from './create.ts';
 import { addNote, claimTask, releaseTask, taskContext } from './leases.ts';
+import { latestPackage } from './package.ts';
 import { listTasks, showTask } from './read.ts';
+import { loadTask } from './store.ts';
+
+/**
+ * How long a create an agent asked for may wait on the remote.
+ *
+ * A tool call has ten seconds in total, and the service owns the write: it stops waiting well
+ * before the client does, so a call that ran long is refused and leaves no task behind rather
+ * than finishing after the caller gave up.
+ */
+export const AGENT_REMOTE_TIMEOUT_MS = 3_500;
 
 type Body = Record<string, unknown>;
 
@@ -82,7 +93,11 @@ export const taskOpHandlers: Record<string, ServiceHandler> = {
       actor: actorOf(request),
       route: routeOf(request),
       env: envOf(context),
-      git: { env: process.env },
+      git: {
+        env: process.env,
+        timeoutMs: request.client === 'mcp' ? AGENT_REMOTE_TIMEOUT_MS : undefined,
+      },
+      deadline: request.deadline,
     });
     return { key: created.key, state: created.state };
   },
@@ -94,7 +109,23 @@ export const taskOpHandlers: Record<string, ServiceHandler> = {
         state: text(body, 'state'),
         ready: body['ready'] === true,
         project: text(body, 'project'),
+        repo: text(body, 'repo'),
+        cwd: text(body, 'cwd') ?? process.cwd(),
       }),
+    };
+  },
+
+  'task.status': (request, context) => {
+    const body = bodyOf(request);
+    const task = loadTask(context.db, requiredText(body, 'key', request.op));
+    const shown = showTask(context.db, task.key);
+    const stored = latestPackage(context.db, envOf(context), task.id);
+    return {
+      key: task.key,
+      state: shown.state,
+      pr: shown.pr,
+      failures: shown.failures,
+      last_failure: stored?.core.last_failure ?? null,
     };
   },
 
