@@ -17,6 +17,7 @@ import {
   SCRYPT_N,
   SCRYPT_P,
   SCRYPT_R,
+  constantTimeEquals,
   hashPassphrase,
   lockoutOf,
   passphraseResetKind,
@@ -198,7 +199,18 @@ test('NFR-02.4 the stored passphrase is a salted scrypt hash, compared in consta
   assert.equal(one.hash.length, KEY_BYTES * 2, 'the key is KEY_BYTES, hex');
   assert.notEqual(one.salt, two.salt, 'every hash gets a fresh salt');
   assert.notEqual(one.hash, two.hash, 'a fresh salt gives a different hash for the same passphrase');
-  assert.match(readFileSync(new URL('../../src/ui/passphrase.ts', import.meta.url), 'utf8'), /timingSafeEqual/, 'the comparison is constant time');
+
+  // Constant time is a property of how the keys are compared, so it is shown by what the
+  // comparison does: equal keys answer true, one differing byte answers false, and two
+  // lengths are refused outright. A comparison that returns false for different lengths (a
+  // plain string or buffer equality) fails the third assertion, and the verification below
+  // fails with it, because a stored hash of the wrong size must be refused, not compared.
+  assert.equal(constantTimeEquals(Buffer.from([0, 1, 2]), Buffer.from([0, 1, 2])), true);
+  assert.equal(constantTimeEquals(Buffer.from([0, 1, 2]), Buffer.from([0, 1, 9])), false);
+  assert.throws(
+    () => constantTimeEquals(Buffer.from([0, 1, 2]), Buffer.from([0, 1, 2, 3])),
+    /byte length/,
+  );
 
   const running = await runningService();
   try {
@@ -214,6 +226,15 @@ test('NFR-02.4 the stored passphrase is a salted scrypt hash, compared in consta
     assert.equal(String(row['hash']).length, KEY_BYTES * 2);
     assert.notEqual(String(row['hash']), FIRST, 'the passphrase itself is not the stored value');
     assert.equal(JSON.stringify(row).includes(FIRST), false, 'the stored row never holds the passphrase');
+
+    const stored = readSecret(running.service.db);
+    assert.ok(stored !== undefined);
+    const shortHash = { ...stored, hash: stored.hash.slice(0, 40) };
+    assert.throws(
+      () => verifyPassphrase(shortHash, FIRST),
+      (error: unknown) => (error as { code?: string }).code === 'INTERNAL',
+      'a stored hash the comparison cannot compare byte for byte is refused, not answered false',
+    );
 
     const events = JSON.stringify(running.service.db.prepare('SELECT data_json, subject FROM events').all());
     assert.equal(events.includes(FIRST), false, 'no event carries the passphrase');

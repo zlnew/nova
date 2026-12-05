@@ -111,15 +111,28 @@ export function hashPassphrase(passphrase: string): SecretMaterial {
   };
 }
 
-/** True when the candidate derives the stored key. The comparison is constant time. */
+/**
+ * Compares two derived keys byte by byte without stopping at the first difference, so how long
+ * the comparison runs does not depend on how much of the key matched (NFR-02.4). Two keys of
+ * different lengths cannot be compared this way, and that is a refusal rather than a false.
+ */
+export function constantTimeEquals(left: Buffer, right: Buffer): boolean {
+  return timingSafeEqual(left, right);
+}
+
+/** True when the candidate derives the stored key. */
 export function verifyPassphrase(secret: SecretRecord, candidate: string): boolean {
   if (typeof candidate !== 'string' || candidate === '') return false;
   const stored = Buffer.from(secret.hash, 'hex');
-  if (stored.length === 0 || stored.length * 2 !== secret.hash.length) {
-    throw internalError('The stored passphrase hash is not hex.', 'Run "nova passphrase reset" to set a new passphrase.');
+  const derived = derive(candidate, Buffer.from(secret.salt, 'hex'), secret, KEY_BYTES);
+  try {
+    return constantTimeEquals(stored, derived);
+  } catch (error) {
+    throw internalError(
+      `The stored passphrase hash cannot be compared with the one derived: ${(error as Error).message}`,
+      'The stored row is damaged; set a new passphrase in your terminal.',
+    );
   }
-  const derived = derive(candidate, Buffer.from(secret.salt, 'hex'), secret, stored.length);
-  return timingSafeEqual(stored, derived);
 }
 
 /** Every instant of the stored list, oldest first, ignoring damaged members. */
