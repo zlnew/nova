@@ -11,6 +11,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { refusedError, serviceError, toNovaError } from '../core/errors.ts';
 import { BUILT_IN_DECISION_KINDS, createDecisionKinds, type DecisionKind } from '../decisions/kinds.ts';
 import { decisionHandlers } from '../decisions/ops.ts';
+import { passphraseHandlers } from '../ui/ops.ts';
 import { openDatabase } from '../store/db.ts';
 import type { ServiceContext, ServiceInfo } from './context.ts';
 import { DEFAULT_SETTINGS, type ServiceSettings } from './settings.ts';
@@ -19,6 +20,7 @@ import { createApiServer } from './http.ts';
 import { alreadyRunningError, claimInstance, inspectSocket, type InstanceGuard } from './instance.ts';
 import { createServiceLogger, type ServiceLogger } from './log.ts';
 import { createOpRegistry, type ServiceHandler } from './ops.ts';
+import { startUiListener, type UiListener } from '../ui/listener.ts';
 import { ensureStateDirectory, formatMode, secureSocket, SOCKET_MODE } from './permissions.ts';
 import { buildStatus } from './status.ts';
 import { registryOpHandlers } from '../registry/ops.ts';
@@ -41,6 +43,16 @@ export interface StartServiceOptions {
    * transport; `service.status` is always present.
    */
   readonly handlers?: Record<string, ServiceHandler>;
+  /**
+   * Start the web UI on this port, as `nova serve` does. A start that does not ask for the UI
+   * binds no TCP port at all, so a test service never fights another one for one.
+   */
+  readonly ui?: UiListenerRequest | undefined;
+}
+
+/** Where the UI listener is asked to bind; port 0 asks the system for a free one. */
+export interface UiListenerRequest {
+  readonly port: number;
 }
 
 export interface RunningService {
@@ -49,6 +61,8 @@ export interface RunningService {
   readonly db: DatabaseSync;
   readonly server: Server;
   readonly log: ServiceLogger;
+  /** The web UI, when this start asked for one. */
+  readonly ui: UiListener | undefined;
   /** Stops listening, closes the database, writes the log tail and releases the lock. */
   close(): Promise<void>;
 }
@@ -66,6 +80,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
   let guard: InstanceGuard | undefined;
   let db: DatabaseSync | undefined;
   let server: Server | undefined;
+  let ui: UiListener | undefined;
   let bound = false;
 
   try {
@@ -88,11 +103,13 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     };
 
     const context: ServiceContext = { db, log, info };
+    const kinds = createDecisionKinds(options.decisionKinds ?? BUILT_IN_DECISION_KINDS);
     const ops = createOpRegistry({
       'service.status': (_request, ctx) => buildStatus(ctx.db, ctx.info),
-      ...decisionHandlers(createDecisionKinds(options.decisionKinds ?? BUILT_IN_DECISION_KINDS)),
+      ...decisionHandlers(kinds),
       ...registryOpHandlers,
       ...configOpHandlers,
+      ...passphraseHandlers(),
     });
     for (const [op, handler] of Object.entries(options.handlers ?? {})) ops.register(op, handler);
 
@@ -100,6 +117,12 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     await listen(server, layout.socket);
     bound = true;
     secureSocket(layout.socket);
+
+    // The UI is bound after the socket and before the service says it is up, so a refused UI
+    // port leaves no start behind.
+    if (options.ui !== undefined) {
+      ui = await startUiListener({ context, kinds, port: options.ui.port });
+    }
 
     log.write({
       level: 'info',
@@ -109,8 +132,9 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       home: layout.home,
       socket: layout.socket,
     });
+    if (ui !== undefined) log.write({ level: 'info', event: 'ui.started', origin: ui.origin, port: ui.port });
 
-    const running = { layout, db, server, log, guard, pid: info.pid };
+    const running: ServiceParts = { layout, db, server, log, guard, pid: info.pid, ui };
     let closing: Promise<void> | undefined;
 
     return {
@@ -119,9 +143,11 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       db,
       server,
       log,
+      ui,
       close: () => (closing ??= stop(running)),
     };
   } catch (error) {
+    if (ui !== undefined) await ui.close();
     if (server !== undefined) await closeServer(server);
     if (db !== undefined) {
       try {
@@ -154,9 +180,11 @@ interface ServiceParts {
   readonly log: ServiceLogger;
   readonly guard: InstanceGuard;
   readonly pid: number;
+  readonly ui: UiListener | undefined;
 }
 
 async function stop(parts: ServiceParts): Promise<void> {
+  if (parts.ui !== undefined) await parts.ui.close();
   if (parts.server.listening) await closeServer(parts.server);
 
   try {

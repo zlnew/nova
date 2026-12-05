@@ -106,7 +106,10 @@ export interface LaunchedServe {
 
 /** Spawns `nova serve` without waiting for it; the caller decides how to follow it. */
 export function launchServe(home: string, options: RunOptions & { args?: readonly string[] } = {}): LaunchedServe {
-  const child = spawn(process.execPath, [CLI_ENTRY, 'serve', ...(options.args ?? [])], {
+  // Test services run side by side, so each asks the system for a free UI port instead of
+  // competing for the one a real install uses.
+  const args = options.args ?? ['--ui-port', '0'];
+  const child = spawn(process.execPath, [CLI_ENTRY, 'serve', ...args], {
     cwd: options.cwd ?? dirname(home),
     env: childEnv(home, options.env),
     stdio: ['ignore', 'pipe', 'pipe'],

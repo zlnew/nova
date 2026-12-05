@@ -12,6 +12,7 @@ import { repoModule } from './repo.ts';
 import { serveModule } from './serve.ts';
 import { statusModule } from './status.ts';
 import { workspaceModule } from './workspace.ts';
+import { passphraseModule } from './passphrase.ts';
 import type { CommandModule } from '../types.ts';
 
 export const COMMAND_MODULES: readonly CommandModule[] = [
@@ -22,6 +23,7 @@ export const COMMAND_MODULES: readonly CommandModule[] = [
   repoModule,
   initModule,
   configModule,
+  passphraseModule,
 ];
 
 export function findModule(name: string): CommandModule | undefined {
