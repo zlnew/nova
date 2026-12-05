@@ -15,6 +15,7 @@ import {
   dataOf,
   errorCodeOf,
   hangingSsh,
+  slowSsh,
   mcpFixture,
   payloadOf,
   sshOf,
@@ -415,6 +416,52 @@ test('NFR-06.2 a propose the caller gave up on is refused before it writes', asy
       'no task was committed after the caller was told the call failed',
     );
     assert.ok(!after.stdout.includes('the caller gave up'));
+  } finally {
+    await client.close();
+    await server.close();
+    await service.stop();
+    await fixture.dispose();
+  }
+});
+
+test('NFR-06.2 a remote that answers after the caller gave up does not get a task written', async () => {
+  const fixture = await mcpFixture();
+  // Later than the client's wait, sooner than the service's own bound on the remote, so only
+  // the deadline the call carries stands between the answer and a write.
+  const slow = slowSsh(sshOf(fixture.env), 2);
+  const env = { ...fixture.env, PATH: `${slow.bin}:${fixture.env['PATH'] ?? ''}` };
+  const service = await startFixtureService(fixture, env);
+  const server = createNovaMcpServer({ env: { NOVA_HOME: fixture.home }, cwd: fixture.box.root, timeoutMs: 1_200 });
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverSide);
+  const client = new Client({ name: 'nova-test', version: '0.0.0' });
+  await client.connect(clientSide);
+
+  try {
+    const before = await runNova(fixture.home, ['task', 'list', '--json'], { env });
+    assert.equal(before.code, 0, before.stderr);
+    writeFileSync(slow.marker, 'slow\n');
+
+    const result = (await client.callTool({
+      name: 'nova_propose',
+      arguments: {
+        repo: fixture.repoId,
+        objective: 'the remote answered too late',
+        req_ids: ['FR-101'],
+        source: 'feature/late',
+        target: 'main',
+      },
+    })) as CallToolResult;
+    assert.equal(errorCodeOf(result), 'SERVICE', 'the client gave up waiting');
+
+    await new Promise((resolve) => setTimeout(resolve, 4_000));
+    const after = await runNova(fixture.home, ['task', 'list', '--json'], { env });
+    assert.equal(after.code, 0, after.stderr);
+    assert.equal(
+      cliDataOf<{ tasks: unknown[] }>(after).tasks.length,
+      cliDataOf<{ tasks: unknown[] }>(before).tasks.length,
+      'no task was committed after the caller was told the call failed',
+    );
   } finally {
     await client.close();
     await server.close();

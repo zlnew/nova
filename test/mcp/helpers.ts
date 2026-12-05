@@ -284,6 +284,27 @@ exec ${quoted(realSsh)} "$@"
   return { bin, marker };
 }
 
+/**
+ * A directory holding one `ssh` that, once a marker file exists, answers truthfully but only
+ * after `seconds`.
+ */
+export function slowSsh(realSsh: string, seconds: number): { bin: string; marker: string } {
+  const bin = mkdtempSync(join(tmpdir(), `nova-mcp-slow-ssh-${process.pid}-`));
+  const marker = join(bin, 'slow');
+  const quoted = (value: string): string => `'${value.replaceAll("'", `'\\''`)}'`;
+  writeFileSync(
+    join(bin, 'ssh'),
+    `#!/bin/sh
+if [ -f ${quoted(marker)} ]; then
+  sleep ${String(seconds)}
+fi
+exec ${quoted(realSsh)} "$@"
+`,
+    { mode: 0o755 },
+  );
+  return { bin, marker };
+}
+
 /** The fake `ssh` the fixture's `PATH` leads to. */
 export function sshOf(env: Record<string, string>): string {
   for (const directory of (env['PATH'] ?? '').split(':')) {
