@@ -7,7 +7,7 @@ import { parseRemote, resolveGitHubRemote, sshHostname } from '../../src/registr
 import type { ProjectRow, RepoDetail, RepoRow, WorkspaceRow } from '../../src/registry/types.ts';
 import { openDatabase } from '../../src/store/db.ts';
 import { runNova, sandbox, startService } from '../process/helpers.ts';
-import { cloneWithRemote, fakeSsh, pathWith } from './helpers.ts';
+import { cloneWithRemote, fakeSsh, pathWith, sandboxEnv } from './helpers.ts';
 
 interface Envelope<T> {
   ok: boolean;
@@ -40,7 +40,7 @@ function eventTypes(database: string): string[] {
 
 test('FR-702.1 a workspace records its folder, a project belongs to one workspace and links repos, and a repo without a GitHub remote is refused', async () => {
   const box = sandbox();
-  const env = { PATH: pathWith(fakeSsh(box.root, { 'github.office': 'github.com' })) };
+  const env = sandboxEnv(box.root, { PATH: pathWith(fakeSsh(box.root, { 'github.office': 'github.com' })) });
   const workspaceDir = box.path('personal');
   mkdirSync(workspaceDir);
 
@@ -145,7 +145,7 @@ test('FR-702.1 a workspace records its folder, a project belongs to one workspac
 
 test('FR-702.2 the CLI inside a registered repo resolves its workspace, project and repo from the current folder', async () => {
   const box = sandbox();
-  const env = { PATH: pathWith(fakeSsh(box.root, {})) };
+  const env = sandboxEnv(box.root, { PATH: pathWith(fakeSsh(box.root, {})) });
   const workspaceDir = box.path('personal');
   mkdirSync(workspaceDir);
   const clone = cloneWithRemote(box.root, 'app', 'https://github.com/acme/app.git');
