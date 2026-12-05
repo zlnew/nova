@@ -378,6 +378,8 @@ describe('store/schema', () => {
       'events_no_update',
       'evidence_no_delete',
       'evidence_no_update',
+      'runs_judged_frozen',
+      'runs_no_delete_after_evidence',
     ]);
 
     db.prepare(

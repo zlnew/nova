@@ -13,6 +13,13 @@ export interface Migration {
   readonly name: string;
   /** Full DDL applied inside one transaction. */
   readonly sql: string;
+  /**
+   * Set when the DDL rebuilds a table another table points at. SQLite cannot relax a column
+   * constraint in place, so such a migration copies the rows into a new table and replaces the
+   * old one; while it runs, foreign keys are off and the migration runner checks them before
+   * the transaction commits.
+   */
+  readonly rebuild?: boolean;
 }
 
 const MIGRATION_0001_INIT = String.raw`
@@ -396,8 +403,78 @@ BEGIN
 END;
 `;
 
+const MIGRATION_0002_RUNS = String.raw`
+-- A task's pull request exists before GitHub has given it a number, and a queued run has no
+-- target tip until it fetches one, so both columns may be absent. SQLite cannot relax a NOT
+-- NULL constraint in place: each table is rebuilt, copied and renamed, which the migration
+-- runner does with foreign keys off.
+
+CREATE TABLE managed_prs_new (
+  id           TEXT PRIMARY KEY,
+  repo_id      TEXT NOT NULL REFERENCES repos(id),
+  number       INTEGER,
+  source       TEXT NOT NULL,
+  target       TEXT NOT NULL,
+  task_id      TEXT REFERENCES tasks(id),
+  rule_index   INTEGER NOT NULL,
+  merger       TEXT NOT NULL,
+  profile      TEXT NOT NULL,
+  method       TEXT NOT NULL,
+  state        TEXT NOT NULL,
+  head_sha     TEXT,
+  content_head TEXT,
+  review_head  TEXT,
+  adopted      INTEGER NOT NULL DEFAULT 0,
+  decision_id  TEXT REFERENCES decisions(id),
+  pr_etag      TEXT,
+  status_etag  TEXT,
+  created_at   TEXT NOT NULL
+);
+
+INSERT INTO managed_prs_new SELECT * FROM managed_prs;
+DROP TABLE managed_prs;
+ALTER TABLE managed_prs_new RENAME TO managed_prs;
+
+CREATE TABLE runs_new (
+  id                TEXT PRIMARY KEY,
+  pr_id             TEXT NOT NULL REFERENCES managed_prs(id),
+  head              TEXT NOT NULL,
+  published         TEXT,
+  target_tip        TEXT,
+  merge_result      TEXT,
+  merge_tree        TEXT,
+  spec_digests_json TEXT NOT NULL DEFAULT '{}',
+  config_digest     TEXT NOT NULL,
+  state             TEXT NOT NULL CHECK (state IN ('queued', 'running', 'done', 'interrupted', 'cancelled')),
+  outcome           TEXT,
+  created_at        TEXT NOT NULL
+);
+
+INSERT INTO runs_new SELECT * FROM runs;
+DROP TABLE runs;
+ALTER TABLE runs_new RENAME TO runs;
+
+-- What a run was judged on is settled when its evidence is written: those columns cannot move
+-- afterwards, and a run with evidence is not deleted. The state and the outcome stay writable,
+-- so a run whose evidence was written but whose outcome was not can still be settled.
+CREATE TRIGGER runs_judged_frozen BEFORE UPDATE OF pr_id, head, target_tip, merge_result, merge_tree, spec_digests_json, config_digest ON runs
+WHEN EXISTS (SELECT 1 FROM evidence WHERE run_id = NEW.id)
+BEGIN
+  SELECT RAISE(ABORT, 'the judged columns of a run are frozen once its evidence exists');
+END;
+
+CREATE TRIGGER runs_no_delete_after_evidence BEFORE DELETE ON runs
+WHEN EXISTS (SELECT 1 FROM evidence WHERE run_id = OLD.id)
+BEGIN
+  SELECT RAISE(ABORT, 'a run with evidence is not deleted');
+END;
+`;
+
 /** Every migration this binary knows, oldest first. */
-export const MIGRATIONS: readonly Migration[] = [{ version: 1, name: '0001_init', sql: MIGRATION_0001_INIT }];
+export const MIGRATIONS: readonly Migration[] = [
+  { version: 1, name: '0001_init', sql: MIGRATION_0001_INIT },
+  { version: 2, name: '0002_run_evidence', sql: MIGRATION_0002_RUNS, rebuild: true },
+];
 
 /** Highest schema version this binary can run. */
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;
