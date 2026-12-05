@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { FakeGitHub } from '../fake/github.ts';
+import { startFakeGitHub, type FakeGitHub } from '../fake/github.ts';
 import { fakeGh, type FakeGh } from '../fake/gh.ts';
 import { fakeGit, fakeSsh } from '../fake/git-remote.ts';
 import { pathWith, sandboxEnv } from '../registry/helpers.ts';
@@ -78,4 +78,35 @@ export function filesUnder(directory: string): string[] {
     else if (entry.isFile()) found.push(path);
   }
   return found;
+}
+
+export interface AppFake {
+  readonly fake: FakeGitHub;
+  readonly env: Record<string, string>;
+}
+
+/**
+ * A fake GitHub holding `acme/app` and one account, with the environment a service under
+ * test runs with: the fake git, `gh` and `ssh` first on `PATH`, the API on loopback, and
+ * nothing that reaches a real host or the real home directory.
+ */
+export async function appFake(
+  root: string,
+  login: string,
+  options: {
+    readonly aliases?: Record<string, string> | undefined;
+    readonly token?: string | undefined;
+  } = {},
+): Promise<AppFake> {
+  const fake = await startFakeGitHub();
+  const repo = fake.state.repo({ owner: 'acme', name: 'app' });
+  const token = options.token ?? 'ghp_plantedAPPFAKE1';
+  fake.state.account(login, { token });
+  fake.state.grant(repo, login, { admin: true, push: true });
+  const access = accessEnv(root, fake, {
+    accounts: { [login]: token },
+    greeting: login,
+    ...(options.aliases === undefined ? {} : { aliases: options.aliases }),
+  });
+  return { fake, env: access.env };
 }

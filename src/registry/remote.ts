@@ -30,7 +30,10 @@ export interface GitHubRemote {
 }
 
 /** Runs `ssh -G <host>` and returns its stdout. Injected so tests need no ssh config. */
-export type SshQuery = (host: string) => string | Promise<string>;
+export type SshQuery = (host: string) => string;
+
+/** The same query, awaited: what a caller that runs the real `ssh` needs. */
+export type AsyncSshQuery = (host: string) => Promise<string>;
 
 const OWNER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 const SCP_LIKE = /^[^@/\s]+@([^:/\s]+):(.+)$/;
@@ -94,7 +97,26 @@ export function sshHostname(output: string): string | null {
  * machine's SSH config decides where a host goes, and a config that sends it elsewhere has
  * to refuse. An HTTPS URL must name github.com directly.
  */
-export async function resolveGitHubRemote(url: string, query: SshQuery): Promise<GitHubRemote> {
+export function resolveGitHubRemote(url: string, query: SshQuery): GitHubRemote {
+  const parsed = requireRemote(url);
+  if (parsed.kind === 'https') return decided(parsed, parsed.host.toLowerCase());
+  return decided(parsed, sshHostname(query(parsed.host)));
+}
+
+/**
+ * The same rule, for a query that answers asynchronously.
+ *
+ * The real `ssh -G` takes time, and the service cannot block on it, so a caller that runs
+ * the command itself awaits the answer and then applies the rule the synchronous form uses.
+ */
+export async function resolveGitHubRemoteAsync(url: string, query: AsyncSshQuery): Promise<GitHubRemote> {
+  const parsed = requireRemote(url);
+  if (parsed.kind === 'https') return decided(parsed, parsed.host.toLowerCase());
+  return decided(parsed, sshHostname(await query(parsed.host)));
+}
+
+/** The remote URL as a parsed remote, or a refusal when it names no GitHub repository. */
+function requireRemote(url: string): ParsedRemote {
   const parsed = parseRemote(url);
   if (parsed === null) {
     throw refusedError(
@@ -102,9 +124,13 @@ export async function resolveGitHubRemote(url: string, query: SshQuery): Promise
       'Point origin at GitHub, for example git@github.com:<owner>/<name>.git.',
     );
   }
+  return parsed;
+}
 
+/** The one decision both forms take: the host a remote really reaches must be github.com. */
+function decided(parsed: ParsedRemote, hostname: string | null): GitHubRemote {
   if (parsed.kind === 'https') {
-    if (parsed.host.toLowerCase() !== 'github.com') {
+    if (hostname !== 'github.com') {
       throw refusedError(
         `The origin remote names ${parsed.host}; a Nova repo is a GitHub repository at github.com.`,
         'Only a GitHub repository is a Nova repo; point origin at github.com.',
@@ -113,7 +139,6 @@ export async function resolveGitHubRemote(url: string, query: SshQuery): Promise
     return { host: 'github.com', owner: parsed.owner, name: parsed.name };
   }
 
-  const hostname = sshHostname(await query(parsed.host));
   if (hostname !== 'github.com') {
     throw refusedError(
       `SSH host ${parsed.host} resolves to ${hostname ?? 'nothing'}, not github.com.`,
@@ -129,7 +154,7 @@ export async function resolveGitHubRemote(url: string, query: SshQuery): Promise
  * The call is asynchronous: it shares the service process with the rest of Nova, and one
  * slow SSH configuration must not stop an answer to anyone else.
  */
-export function systemSshQuery(env: NodeJS.ProcessEnv): SshQuery {
+export function systemSshQuery(env: NodeJS.ProcessEnv): AsyncSshQuery {
   return async (host) => {
     const result = await runCommand('ssh', ['-G', host], {
       env: { ...env, GIT_TERMINAL_PROMPT: '0' },

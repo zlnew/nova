@@ -17,7 +17,7 @@ import { firstLine, runCommand } from '../process/command.ts';
 import { withTx } from '../store/db.ts';
 import { ulid } from '../store/id.ts';
 import { accessRecordOf } from './access.ts';
-import { resolveGitHubRemote, systemSshQuery } from './remote.ts';
+import { resolveGitHubRemoteAsync, systemSshQuery } from './remote.ts';
 import type {
   ProjectDetail,
   ProjectRow,
@@ -548,10 +548,10 @@ export async function addRepo(db: DatabaseSync, input: AddRepoInput): Promise<Re
   const project = requireProject(db, input.project);
   const localPath = directoryOf(input.cwd, input.path);
   const remoteUrl = await gitOrigin(localPath, input.env);
-  const remote = await resolveGitHubRemote(remoteUrl, systemSshQuery(input.env));
+  const remote = await resolveGitHubRemoteAsync(remoteUrl, systemSshQuery(input.env));
   // A push URL can differ from the fetch URL; what is pushed to must be the same repository.
   for (const pushUrl of (await gitOrigin(localPath, input.env, '--push', '--all')).split('\n')) {
-    const target = await resolveGitHubRemote(pushUrl, systemSshQuery(input.env));
+    const target = await resolveGitHubRemoteAsync(pushUrl, systemSshQuery(input.env));
     if (`${target.owner}/${target.name}`.toLowerCase() !== `${remote.owner}/${remote.name}`.toLowerCase()) {
       throw refusedError(
         `origin pushes to ${target.owner}/${target.name} but fetches from ${remote.owner}/${remote.name}.`,
