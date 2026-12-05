@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { listen } from '../../src/service/server.ts';
 import { runNova, sandbox, startService } from './helpers.ts';
 
 function modeOf(path: string): number {
@@ -105,6 +107,26 @@ test('NFR-01.3 a directory on the socket path refuses the start and names it', a
     assert.match(run.stderr, /directory/);
     assert.ok(!existsSync(join(box.home, 'nova.db')), 'no database is opened');
   } finally {
+    box.dispose();
+  }
+});
+
+test('NFR-01.2 the API socket is 0600 from the moment it exists, so no start sees a looser one', async () => {
+  const box = sandbox();
+  mkdirSync(box.home, { recursive: true, mode: 0o700 });
+  const socket = join(box.home, 'nova.sock');
+  const server = createServer();
+  const umask = process.umask(0o022);
+  try {
+    // The path is bound before listen() returns; read its mode before anything can tighten it.
+    const listening = listen(server, socket);
+    const born = modeOf(socket);
+    await listening;
+    assert.equal(born, 0o600);
+    assert.equal(process.umask(0o022), 0o022, 'the process umask is put back');
+  } finally {
+    process.umask(umask);
+    await new Promise((resolve) => server.close(resolve));
     box.dispose();
   }
 });
