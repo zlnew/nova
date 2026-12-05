@@ -35,6 +35,10 @@ const HEADING = /^(#{1,6})[ \t]+(.*)$/;
 const PHASE_BODY = /^Phase[ \t]+([0-9]+)[ \t]*$/;
 /** The id a line means to declare, whether or not it uses the one form the grammar reads. */
 const DECLARED_TOKEN = /^([A-Z][A-Z0-9]*-[0-9]+)(?:\.([0-9]+))?(?=$|[^A-Za-z0-9-])/;
+/** Markup that can stand before an id and hide it: quotes, bullets, emphasis, code, boxes, cells. */
+const LEADING_MARKUP = /^(?:[ \t>*+_~`|#-]|\[[ xX]?\]|[0-9]+[.)])+/;
+/** An AC id at the very start of a line, once its markup is set aside. */
+const LEADING_AC_ID = /^([A-Z][A-Z0-9]*-[0-9]+\.[0-9]+)(?![A-Za-z0-9-])/;
 /** A list item, however it is marked and however deep it is indented. */
 const LIST_ITEM = /^([ \t]*)([-*+]|[0-9]+[.)])[ \t]+(.*)$/;
 /** The fence around a block of code, whose contents are an example rather than the grammar. */
@@ -236,6 +240,7 @@ export function parseSpec(text: string): ParsedSpec {
   };
 
   let fence: string | null = null;
+  let fenceLine = 0;
 
   for (let index = front.bodyStart; index < lines.length; index += 1) {
     const line = lines[index] as string;
@@ -249,6 +254,7 @@ export function parseSpec(text: string): ParsedSpec {
     }
     if (fenceMark !== null) {
       fence = fenceMark[1] as string;
+      fenceLine = number;
       continue;
     }
 
@@ -275,9 +281,10 @@ export function parseSpec(text: string): ParsedSpec {
         continue;
       }
 
-      // A heading that names an id means to declare something; only the one form is read.
+      // A heading that names an AC, or a third-level one that names a requirement, means to
+      // declare something; only the one form is read. Other headings are prose.
       const loose = looseDeclaration(body);
-      if (loose !== null) {
+      if (loose !== null && (loose.criterion || level === 3)) {
         problems.push({ line: number, message: declarationProblem(loose.id, loose.criterion) });
         if (level <= 3) {
           close();
@@ -332,9 +339,15 @@ export function parseSpec(text: string): ParsedSpec {
     }
 
     // A declaration written in another form is still a declaration, and it is never dropped.
+    // A bare requirement id in prose declares nothing; with a Verify pointer it was meant to.
     const loose = looseDeclaration(line);
-    if (loose !== null) {
+    if (loose !== null && (loose.criterion || VERIFY_MARK.test(line))) {
       problems.push({ line: number, message: declarationProblem(loose.id, loose.criterion) });
+      continue;
+    }
+    const hidden = LEADING_AC_ID.exec(line.replace(LEADING_MARKUP, ''));
+    if (hidden !== null) {
+      problems.push({ line: number, message: declarationProblem(hidden[1] as string, true) });
       continue;
     }
 
@@ -352,6 +365,9 @@ export function parseSpec(text: string): ParsedSpec {
     });
   }
   close();
+  if (fence !== null) {
+    problems.push({ line: fenceLine, message: 'this code fence is never closed, so nothing after it is read' });
+  }
 
   return { requirements, problems };
 }

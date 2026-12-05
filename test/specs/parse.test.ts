@@ -260,3 +260,42 @@ test('headings and AC lines inside a fenced block are not read', () => {
     [['FR-1', ['FR-1.1']]],
   );
 });
+
+test('an AC hidden behind markup is a problem, never a silent drop', () => {
+  for (const line of [
+    '- **FR-1.1** One. Verify: auto',
+    '- `FR-1.1` One. Verify: auto',
+    '- [ ] FR-1.1 One. Verify: auto',
+    '> - FR-1.1 One. Verify: auto',
+    '| FR-1.1 | One. | auto |',
+  ]) {
+    const parsed = parseSpec(`### FR-1 One\n${line}\n`);
+    assert.deepEqual(
+      formatProblems(parsed.problems),
+      ['line 2: AC FR-1.1 must be declared by a "- " bullet at the left margin, under its requirement heading'],
+      line,
+    );
+  }
+});
+
+test('a fence that is never closed is a problem, so what follows it is not lost silently', () => {
+  const parsed = parseSpec('### FR-1 One\n- FR-1.1 One. Verify: auto\n```\n- FR-1.2 Two. Verify: auto\n');
+  assert.deepEqual(formatProblems(parsed.problems), ['line 3: this code fence is never closed, so nothing after it is read']);
+});
+
+test('prose that merely looks like an id declares nothing', () => {
+  const parsed = parseSpec(`## SHA-256 and storage
+
+- UTF-8 text, no BOM.
+ISO-8601 times are used.
+
+### FR-1 One
+Hashes use SHA-256.
+- FR-1.1 One, as FR-2.1 does. Verify: auto
+`);
+  assert.deepEqual(parsed.problems, []);
+  assert.deepEqual(
+    parsed.requirements.map((requirement) => [requirement.id, requirement.acs.map((ac) => ac.id)]),
+    [['FR-1', ['FR-1.1']]],
+  );
+});
