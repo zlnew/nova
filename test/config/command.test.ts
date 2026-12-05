@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { sha256Hex } from '../../src/core/canonical.ts';
 import { childEnv, runNova, sandbox, startService } from '../process/helpers.ts';
 import { cloneWithRemote, fakeSsh, pathWith, sandboxEnv } from '../registry/helpers.ts';
 import { configText } from './helpers.ts';
@@ -116,10 +118,17 @@ test('the owner approves a nova.yaml through the service and the terminal; until
       assert.match(approved.output, /rules\[0\]\.merger: nova/);
       assert.match(approved.output, /recorded decision /);
 
+      // The bytes are in the state directory's content-addressed store, named by their sha256.
+      const digest = sha256Hex(text);
+      const stored = join(box.home, 'blobs', 'sha256', digest.slice(0, 2), digest);
+      assert.equal(existsSync(stored), true, `approved bytes are filed at ${stored}`);
+      assert.equal(readFileSync(stored, 'utf8'), text);
+
       const shown = dataOf<{ config: string; digest: string; name: string; account: string }>(
         await runNova(box.home, ['config', 'show', '--json'], { env, cwd: clone }),
       );
       assert.equal(shown.config, text);
+      assert.equal(shown.digest, digest);
       assert.equal(shown.name, 'acme/app');
       assert.equal(shown.account, 'octocat');
 

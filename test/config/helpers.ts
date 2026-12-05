@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { stringify } from 'yaml';
+import type { DecisionEnv } from '../../src/decisions/kinds.ts';
+import { createBlobStore } from '../../src/store/blobs.ts';
 import { openDatabase } from '../../src/store/db.ts';
 
 /** A `nova.yaml` in the shape `nova init` writes, with the given settings replaced. */
@@ -32,6 +34,9 @@ export interface ConfigSandbox {
   readonly root: string;
   readonly repoId: string;
   readonly clone: string;
+  /** Where approved bytes are kept, and what a decision kind is given. */
+  readonly blobsRoot: string;
+  readonly env: DecisionEnv;
   /** Writes the working copy, or removes it when `text` is null. */
   write(text: string | null): void;
   read(): string;
@@ -87,6 +92,8 @@ export function configSandbox(): ConfigSandbox {
     root,
     repoId: REPO_ID,
     clone,
+    blobsRoot: join(root, 'blobs'),
+    env: { blobs: createBlobStore(join(root, 'blobs')) },
     write: (text) => {
       if (text === null) {
         rmSync(join(clone, 'nova.yaml'), { force: true });

@@ -12,6 +12,6 @@ export { CONFIG_APPROVE_KIND } from './names.ts';
 
 export const configApproveKind: DecisionKind = {
   name: CONFIG_APPROVE_KIND,
-  facts: (db, subject, input) => approvalFacts(db, subject, input),
-  effect: (db, decision) => applyConfigApproval(db, decision),
+  facts: (db, subject, input, env) => approvalFacts(db, subject, input, env),
+  effect: (db, decision, env) => applyConfigApproval(db, decision, env),
 };

@@ -5,10 +5,13 @@
  * API so it can only be taken in the owner's terminal. These two ops answer what binds now
  * and how the working copy differs from it.
  */
+import { join } from 'node:path';
 import { usageError } from '../core/errors.ts';
 import { resolveRepo } from '../registry/store.ts';
 import type { ServiceContext } from '../service/context.ts';
 import type { ServiceHandler, ServiceRequest } from '../service/ops.ts';
+import { createBlobStore } from '../store/blobs.ts';
+import type { DecisionEnv } from '../decisions/kinds.ts';
 import { configDiff, showConfig } from './approved.ts';
 
 type Body = Record<string, unknown>;
@@ -27,6 +30,11 @@ function text(body: Body, name: string): string | undefined {
   return typeof value === 'string' && value !== '' ? value : undefined;
 }
 
+/** The state directory's blob store, where approved bytes live. */
+function envOf(context: ServiceContext): DecisionEnv {
+  return { blobs: createBlobStore(join(context.info.home, 'blobs')) };
+}
+
 /** The repo the command is about: named, or the one containing the folder it ran in. */
 function repoIdOf(request: ServiceRequest, context: ServiceContext): string {
   const body = bodyOf(request);
@@ -35,7 +43,7 @@ function repoIdOf(request: ServiceRequest, context: ServiceContext): string {
 }
 
 export const configOpHandlers: Record<string, ServiceHandler> = {
-  'config.show': (request, context) => showConfig(context.db, repoIdOf(request, context)),
+  'config.show': (request, context) => showConfig(context.db, envOf(context), repoIdOf(request, context)),
 
-  'config.diff': (request, context) => configDiff(context.db, repoIdOf(request, context)),
+  'config.diff': (request, context) => configDiff(context.db, envOf(context), repoIdOf(request, context)),
 };

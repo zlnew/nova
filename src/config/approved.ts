@@ -2,9 +2,11 @@
  * Approved config versions: reading them, showing the draft, and recording an approval.
  *
  * A repo's config binds only once a version of it has been approved, and the version that
- * binds is the bytes stored with that decision: the owner's working copy, the diff against
- * the previous version and the whole rule list are what the owner was shown, so a later edit
- * to the file cannot change what applies.
+ * binds is the bytes filed in the content-addressed store under that decision: the owner's
+ * working copy, the diff against the previous version and the whole rule list are what the
+ * owner was shown, so a later edit to the file cannot change what applies. The row keeps the
+ * sha256, which is also the name the bytes are filed under, so reading them proves they are
+ * the ones that were approved.
  *
  * The approval is an owner decision. This module builds the facts the owner is shown and
  * applies the decision; the decision machinery runs both in its transaction, and the file is
@@ -16,7 +18,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { sha256Hex } from '../core/canonical.ts';
 import { conflictError, internalError, notFoundError, refusedError } from '../core/errors.ts';
 import { appendEvent } from '../core/events.ts';
-import type { CommittedDecision, DecisionValues } from '../decisions/kinds.ts';
+import type { CommittedDecision, DecisionEnv, DecisionValues } from '../decisions/kinds.ts';
 import { ulid } from '../store/id.ts';
 import { unifiedDiff } from './diff.ts';
 import { CONFIG_FILE, type Config } from './model.ts';
@@ -30,6 +32,7 @@ export interface ConfigVersion {
   readonly id: string;
   readonly repo_id: string;
   readonly digest: string;
+  /** The sha256 the approved bytes are filed under in the blob store. */
   readonly blob: string;
   readonly source: string;
   readonly account: string;
@@ -50,6 +53,17 @@ interface ConfigRepo {
   readonly rights_json: string;
 }
 
+/** The blob store a decision was given, or a refusal naming what is missing. */
+function blobsOf(env: DecisionEnv): NonNullable<DecisionEnv['blobs']> {
+  if (env.blobs === undefined) {
+    throw internalError(
+      'this decision needs the state directory, and was called without one',
+      'The service passes its blob store to every decision; a caller outside it must pass one too.',
+    );
+  }
+  return env.blobs;
+}
+
 function repoOf(row: Record<string, unknown>): ConfigRepo {
   return {
     id: String(row['id']),
@@ -68,6 +82,11 @@ function loadRepo(db: DatabaseSync, repoId: string): ConfigRepo {
     throw notFoundError(`No repo has id ${repoId}.`, 'Run "nova repo list" to see the registered repos.');
   }
   return repoOf(row as Record<string, unknown>);
+}
+
+/** The bytes of an approved version, read from the store and checked against their name. */
+function approvedBytes(env: DecisionEnv, version: ConfigVersion): string {
+  return Buffer.from(blobsOf(env).get(version.blob)).toString('utf8');
 }
 
 function versionOf(row: Record<string, unknown>): ConfigVersion {
@@ -92,11 +111,18 @@ export function approvedVersion(db: DatabaseSync, repoId: string): ConfigVersion
 }
 
 /** The config that binds now, parsed; undefined while nothing is approved. */
-export function approvedConfig(db: DatabaseSync, repoId: string): { version: ConfigVersion; config: Config } | undefined {
+export function approvedConfig(
+  db: DatabaseSync,
+  env: DecisionEnv,
+  repoId: string,
+): { version: ConfigVersion; config: Config } | undefined {
   const version = approvedVersion(db, repoId);
   if (version === undefined) return undefined;
   const repo = loadRepo(db, repoId);
-  return { version, config: parseConfig(version.blob, { path: `${repo.gh_owner}/${repo.gh_name}: ${CONFIG_FILE}` }) };
+  return {
+    version,
+    config: parseConfig(approvedBytes(env, version), { path: `${repo.gh_owner}/${repo.gh_name}: ${CONFIG_FILE}` }),
+  };
 }
 
 /** The owner's working copy: the bytes on disk, and the digest they hash to. */
@@ -124,12 +150,16 @@ function rightsOf(rightsJson: string): Record<string, unknown> {
   return {};
 }
 
-function diffBetween(previous: ConfigVersion | undefined, working: { text: string; digest: string }): string {
+function diffBetween(
+  env: DecisionEnv,
+  previous: ConfigVersion | undefined,
+  working: { text: string; digest: string },
+): string {
   const from =
     previous === undefined
       ? `${CONFIG_FILE} (no approved version)`
       : `${CONFIG_FILE} (approved ${previous.digest.slice(0, 8)})`;
-  return unifiedDiff(previous?.blob ?? '', working.text, {
+  return unifiedDiff(previous === undefined ? '' : approvedBytes(env, previous), working.text, {
     from,
     to: `${CONFIG_FILE} (working copy ${working.digest.slice(0, 8)})`,
   });
@@ -152,7 +182,12 @@ function ruleFacts(config: Config): DecisionValues[] {
  * the file carries in order, whose account and identity the repo runs as, and that the
  * version binds at once.
  */
-export function approvalFacts(db: DatabaseSync, repoId: string, _input?: DecisionValues): DecisionValues {
+export function approvalFacts(
+  db: DatabaseSync,
+  repoId: string,
+  _input: DecisionValues | undefined,
+  env: DecisionEnv,
+): DecisionValues {
   const repo = loadRepo(db, repoId);
   const working = readWorkingCopy(repo);
   const name = `${repo.gh_owner}/${repo.gh_name}`;
@@ -165,7 +200,7 @@ export function approvalFacts(db: DatabaseSync, repoId: string, _input?: Decisio
     source: SOURCE_WORKING_COPY,
     new_digest: working.digest,
     previous_digest: previous?.digest ?? null,
-    diff: diffBetween(previous, working),
+    diff: diffBetween(env, previous, working),
     rules: ruleFacts(config),
     api_account: { login: repo.account, rights: rightsOf(repo.rights_json) },
     git_identity: repo.git_identity,
@@ -185,8 +220,9 @@ function textOf(facts: DecisionValues, key: string): string {
  * The file is read once more: it must still hash to the digest the owner was shown, or the
  * approval is refused and the version that binds stays the one it was.
  */
-export function applyConfigApproval(db: DatabaseSync, decision: CommittedDecision): void {
+export function applyConfigApproval(db: DatabaseSync, decision: CommittedDecision, env: DecisionEnv): void {
   const repo = loadRepo(db, decision.subject);
+  const blobs = blobsOf(env);
   const digest = textOf(decision.facts, 'new_digest');
   if (!/^[0-9a-f]{64}$/.test(digest)) {
     throw internalError('the approved config facts carry no digest');
@@ -199,6 +235,8 @@ export function applyConfigApproval(db: DatabaseSync, decision: CommittedDecisio
       'Approve the file again, so what binds is what you saw.',
     );
   }
+  // Bytes first, under their sha256, and only then the row that names them.
+  blobs.put(Buffer.from(working.text, 'utf8'));
 
   const previous = approvedVersion(db, repo.id);
   const at = decision.at.toISOString();
@@ -210,7 +248,7 @@ export function applyConfigApproval(db: DatabaseSync, decision: CommittedDecisio
     ulid(decision.at.getTime()),
     repo.id,
     digest,
-    working.text,
+    digest,
     textOf(decision.facts, 'source'),
     String((decision.facts['api_account'] as { login?: unknown } | undefined)?.login ?? ''),
     textOf(decision.facts, 'git_identity'),
@@ -252,7 +290,7 @@ export interface ConfigDifference {
 }
 
 /** The approved version as `nova config show` answers it. */
-export function showConfig(db: DatabaseSync, repoId: string): ConfigShow {
+export function showConfig(db: DatabaseSync, env: DecisionEnv, repoId: string): ConfigShow {
   const repo = loadRepo(db, repoId);
   const version = approvedVersion(db, repo.id);
   if (version === undefined) {
@@ -269,11 +307,11 @@ export function showConfig(db: DatabaseSync, repoId: string): ConfigShow {
     account: version.account,
     git_identity: version.git_identity,
     approved_at: version.created_at,
-    config: version.blob,
+    config: approvedBytes(env, version),
   };
 }
 
-export function configDiff(db: DatabaseSync, repoId: string): ConfigDifference {
+export function configDiff(db: DatabaseSync, env: DecisionEnv, repoId: string): ConfigDifference {
   const repo = loadRepo(db, repoId);
   const working = readWorkingCopy(repo);
   const version = approvedVersion(db, repo.id);
@@ -283,6 +321,6 @@ export function configDiff(db: DatabaseSync, repoId: string): ConfigDifference {
     approved_digest: version?.digest ?? null,
     working_digest: working.digest,
     changed: version?.digest !== working.digest,
-    diff: diffBetween(version, working),
+    diff: diffBetween(env, version, working),
   };
 }

@@ -7,13 +7,20 @@
  * refused and the attempt is written to the event chain, so an attempt to decide by another
  * route is visible afterwards.
  */
+import { join } from 'node:path';
 import { decisionRefusedError, usageError } from '../core/errors.ts';
 import { appendEvent } from '../core/events.ts';
 import { withTx } from '../store/db.ts';
 import type { ServiceContext } from '../service/context.ts';
 import type { ServiceHandler, ServiceRequest } from '../service/ops.ts';
 import { challengeTarget, commitDecision, prepareDecision, type CommitRequest, type PrepareRequest } from './challenge.ts';
-import type { DecisionKinds, DecisionRoute, DecisionValues } from './kinds.ts';
+import type { DecisionEnv, DecisionKinds, DecisionRoute, DecisionValues } from './kinds.ts';
+import { createBlobStore } from '../store/blobs.ts';
+
+/** What a kind may reach beside the database: the state directory's blob store. */
+function envOf(context: ServiceContext): DecisionEnv {
+  return { blobs: createBlobStore(join(context.info.home, 'blobs')) };
+}
 
 /** The one route this API serves; the UI posts on its own listener. */
 const API_ROUTE: DecisionRoute = 'terminal';
@@ -124,7 +131,7 @@ export function decisionHandlers(kinds: DecisionKinds): Record<string, ServiceHa
         subject: text(body, 'subject', request.op),
         input: optionalObject(body, 'input', request.op),
       };
-      return prepareDecision(kinds, context.db, prepare);
+      return prepareDecision(kinds, context.db, prepare, envOf(context));
     },
 
     'decision.commit': (request, context) => {
@@ -152,7 +159,7 @@ export function decisionHandlers(kinds: DecisionKinds): Record<string, ServiceHa
         typed: optionalText(body, 'typed', request.op),
         note: optionalText(body, 'note', request.op),
       };
-      return commitDecision(kinds, context.db, commit);
+      return commitDecision(kinds, context.db, commit, envOf(context));
     },
   };
 }
