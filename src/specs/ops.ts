@@ -5,14 +5,12 @@
  * API so it can only be taken in the owner's terminal. These ops answer what the spec folder
  * holds, how the working copies differ from what binds, and the approved bytes of any version.
  */
-import { join } from 'node:path';
 import { usageError } from '../core/errors.ts';
-import type { DecisionEnv } from '../decisions/kinds.ts';
 import { resolveRepo } from '../registry/store.ts';
 import type { ServiceContext } from '../service/context.ts';
 import type { ServiceHandler, ServiceRequest } from '../service/ops.ts';
-import { createBlobStore } from '../store/blobs.ts';
 import { showSpec, specDiff, specList } from './approved.ts';
+import { envOf } from '../decisions/ops.ts';
 
 type Body = Record<string, unknown>;
 
@@ -37,11 +35,6 @@ function requiredText(body: Body, name: string, op: string): string {
     throw usageError(`${op} needs "${name}".`, `Pass "${name}" as text.`);
   }
   return value;
-}
-
-/** The state directory's blob store, where approved bytes live. */
-function envOf(context: ServiceContext): DecisionEnv {
-  return { blobs: createBlobStore(join(context.info.home, 'blobs')) };
 }
 
 /** The repo the command is about: named, or the one containing the folder it ran in. */
