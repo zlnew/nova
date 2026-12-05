@@ -51,13 +51,49 @@ export interface FakeGitHubOptions {
   clock?: () => Date;
 }
 
+/** One request that reached the server: the method and the path with its query. */
+export interface FakeRequest {
+  readonly method: string;
+  readonly path: string;
+}
+
+/**
+ * A forced answer for the requests whose path contains `match`.
+ *
+ * A test uses one to show what a read that cannot be completed decides: a status GitHub also
+ * sends (403, 404, 5xx), a body that is not JSON, a list that points at a next page, or
+ * `status: 0` for a connection that drops, as an unreachable host does.
+ */
+export interface FakeFault {
+  /** Part of the request path and query, as `path.includes(match)` compares it. */
+  readonly match: string;
+  /** The status to answer with; `0` drops the connection instead of answering. */
+  readonly status: number;
+  /** The JSON payload to answer with. */
+  readonly body?: unknown;
+  /** A body sent as it is, for an answer that is not JSON. */
+  readonly raw?: string;
+  readonly headers?: Record<string, string>;
+  /** How many matching requests it answers; without it, every one of them. */
+  readonly times?: number;
+}
+
 export interface FakeGitHub {
   /** The base URL to hand to the service, as `http://127.0.0.1:<port>`. */
   readonly url: string;
   readonly state: FakeState;
+  /** Every request that reached the server, in order. */
+  readonly requests: FakeRequest[];
+  /** Answers later matching requests with this reply instead of the real route. */
+  fail(fault: FakeFault): void;
   /** Answers every later request only after this long, so a test can stop mid-call. */
   slow(milliseconds: number): void;
   close(): Promise<void>;
+}
+
+interface PendingFault {
+  readonly fault: FakeFault;
+  left: number;
 }
 
 /** How much of the request body is read; a GitHub payload is far smaller. */
@@ -78,10 +114,13 @@ class MalformedBody extends Error {
 export async function startFakeGitHub(options: FakeGitHubOptions = {}): Promise<FakeGitHub> {
   const state = createState(options);
   const usage: Usage = { used: 0 };
+  const requests: FakeRequest[] = [];
+  const faults: PendingFault[] = [];
   let delayMs = 0;
+  let closed = false;
   const server: Server = createServer((request, response) => {
     const started = delayMs > 0 ? new Promise((resolve) => setTimeout(resolve, delayMs)) : Promise.resolve();
-    void started.then(() => handle(state, usage, request, response));
+    void started.then(() => handle(state, usage, requests, faults, request, response));
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -98,10 +137,16 @@ export async function startFakeGitHub(options: FakeGitHubOptions = {}): Promise<
   return {
     url: `http://127.0.0.1:${address.port}`,
     state,
+    requests,
+    fail: (fault: FakeFault) => {
+      faults.push({ fault, left: fault.times ?? Number.POSITIVE_INFINITY });
+    },
     slow: (milliseconds: number) => {
       delayMs = milliseconds;
     },
     close: async () => {
+      if (closed) return;
+      closed = true;
       server.closeAllConnections();
       await new Promise<void>((resolve, reject) => {
         server.close((error) => {
@@ -116,6 +161,8 @@ export async function startFakeGitHub(options: FakeGitHubOptions = {}): Promise<
 async function handle(
   state: FakeState,
   usage: Usage,
+  requests: FakeRequest[],
+  faults: PendingFault[],
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
@@ -143,14 +190,23 @@ async function handle(
   };
 
   try {
+    const origin = `http://${request.headers.host ?? '127.0.0.1'}`;
+    const url = new URL(request.url ?? '/', origin);
+    const seen = `${url.pathname}${url.search}`;
+    requests.push({ method: request.method ?? 'GET', path: seen });
+
+    const fault = takeFault(faults, seen);
+    if (fault !== undefined) {
+      answerFault(response, fault, usage.used, state.now());
+      return;
+    }
+
     const login = accountOf(state, request);
     if (login === undefined) {
       fail(401, MESSAGES.badCredentials);
       return;
     }
 
-    const origin = `http://${request.headers.host ?? '127.0.0.1'}`;
-    const url = new URL(request.url ?? '/', origin);
     const parts = url.pathname
       .split('/')
       .filter((part) => part !== '')
@@ -255,6 +311,29 @@ async function handle(
 
 type Send = (status: number, payload?: unknown, extra?: Record<string, string>) => void;
 type Fail = (status: number, message: string, errors?: ValidationError[]) => void;
+
+/** The next forced answer for this path, if a test left one. */
+function takeFault(faults: PendingFault[], path: string): FakeFault | undefined {
+  const index = faults.findIndex((entry) => entry.left > 0 && path.includes(entry.fault.match));
+  const entry = index === -1 ? undefined : faults[index];
+  if (entry === undefined) return undefined;
+  entry.left -= 1;
+  return entry.fault;
+}
+
+/** A forced answer: a status GitHub also sends, a body that is not JSON, or a dropped call. */
+function answerFault(response: ServerResponse, fault: FakeFault, used: number, now: string): void {
+  if (fault.status === 0) {
+    response.destroy();
+    return;
+  }
+  response.writeHead(fault.status, {
+    ...rateHeaders(used, now),
+    'content-type': 'application/json; charset=utf-8',
+    ...fault.headers,
+  });
+  response.end(fault.raw ?? (fault.body === undefined ? '' : JSON.stringify(fault.body)));
+}
 
 async function postStatus(
   repo: FakeRepo,
