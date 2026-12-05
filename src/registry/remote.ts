@@ -48,6 +48,9 @@ function splitPath(path: string): { owner: string; name: string } | null {
   return { owner, name };
 }
 
+/** A host that starts with `-` would reach `ssh` as an option. */
+const isOption = (host: string): boolean => host.startsWith('-');
+
 /** Reads any supported remote URL; null when it names no `owner/name` on a host. */
 export function parseRemote(url: string): ParsedRemote | null {
   const text = url.trim();
@@ -58,7 +61,7 @@ export function parseRemote(url: string): ParsedRemote | null {
     const scheme = (likeUrl[1] ?? '').toLowerCase();
     const host = likeUrl[2] ?? '';
     const path = splitPath(likeUrl[3] ?? '');
-    if (path === null) return null;
+    if (path === null || isOption(host)) return null;
     if (scheme === 'ssh' || scheme === 'git+ssh') return { kind: 'ssh', host, ...path };
     if (scheme === 'https' || scheme === 'http') return { kind: 'https', host, ...path };
     return null;
@@ -68,7 +71,7 @@ export function parseRemote(url: string): ParsedRemote | null {
   if (scpLike !== null) {
     const host = scpLike[1] ?? '';
     const path = splitPath(scpLike[2] ?? '');
-    if (path === null) return null;
+    if (path === null || isOption(host)) return null;
     return { kind: 'ssh', host, ...path };
   }
 

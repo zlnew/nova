@@ -475,8 +475,8 @@ export function resolveRepo(db: DatabaseSync, input: ResolveRepoInput): RepoDeta
 }
 
 /** What a clone's `origin` points at, or a refusal when `git` cannot say. */
-function gitOrigin(path: string, env: NodeJS.ProcessEnv): string {
-  const result = spawnSync('git', ['-C', path, 'remote', 'get-url', 'origin'], {
+function gitOrigin(path: string, env: NodeJS.ProcessEnv, ...flags: string[]): string {
+  const result = spawnSync('git', ['-C', path, 'remote', 'get-url', ...flags, 'origin'], {
     encoding: 'utf8',
     env: { ...env, GIT_TERMINAL_PROMPT: '0' },
     timeout: 10_000,
@@ -509,6 +509,16 @@ export function addRepo(db: DatabaseSync, input: AddRepoInput): RepoDetail {
   const localPath = directoryOf(input.cwd, input.path);
   const remoteUrl = gitOrigin(localPath, input.env);
   const remote = resolveGitHubRemote(remoteUrl, systemSshQuery(input.env));
+  // A push URL can differ from the fetch URL; what is pushed to must be the same repository.
+  for (const pushUrl of gitOrigin(localPath, input.env, '--push', '--all').split('\n')) {
+    const target = resolveGitHubRemote(pushUrl, systemSshQuery(input.env));
+    if (`${target.owner}/${target.name}`.toLowerCase() !== `${remote.owner}/${remote.name}`.toLowerCase()) {
+      throw refusedError(
+        `origin pushes to ${target.owner}/${target.name} but fetches from ${remote.owner}/${remote.name}.`,
+        'Remove remote.origin.pushurl, or point it at the same repository.',
+      );
+    }
+  }
   const account = input.account ?? '';
   if (account !== '') assertLogin(account);
   const at = stamp(input);

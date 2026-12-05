@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -247,4 +248,37 @@ test('FR-702.1 the GitHub remote forms are accepted and an SSH alias is resolved
   assert.throws(() => resolveGitHubRemote('https://gitlab.example/acme/app.git', ssh), /GitHub/);
   assert.equal(sshHostname('user git\nhostname github.com\n'), 'github.com');
   assert.equal(sshHostname('user git\n'), null);
+});
+
+test('FR-702.1 a host that would reach ssh as an option is not a GitHub remote', () => {
+  for (const url of ['git@-oHostname=github.com:acme/app', 'ssh://-oProxyCommand=x/acme/app', 'ssh://git@-V/acme/app']) {
+    assert.equal(parseRemote(url), null, url);
+  }
+});
+
+test('FR-702.1 a clone that would push anywhere but its GitHub repository is refused', async () => {
+  const box = sandbox();
+  const env = sandboxEnv(box.root, { PATH: pathWith(fakeSsh(box.root, {})) });
+  const workspaceDir = mkdirOf(box, 'personal');
+  try {
+    const service = await startService(box.home, { env });
+    try {
+      assert.equal((await runNova(box.home, ['workspace', 'add', workspaceDir, '--name', 'personal'], { env })).code, 0);
+      assert.equal((await runNova(box.home, ['project', 'add', 'app', '--workspace', 'personal'], { env })).code, 0);
+
+      const clone = cloneWithRemote(box.root, 'app', 'git@github.com:acme/app.git');
+      for (const pushUrl of ['git@evil.example:acme/app.git', 'git@github.com:acme/other.git']) {
+        execFileSync('git', ['-C', clone, 'config', 'remote.origin.pushurl', pushUrl], { env });
+        const run = await runNova(box.home, ['repo', 'add', clone, '--project', 'app'], { env });
+        assert.equal(run.code, 4, `${pushUrl}: ${run.stderr}`);
+      }
+
+      execFileSync('git', ['-C', clone, 'config', 'remote.origin.pushurl', 'ssh://git@github.com/acme/app.git'], { env });
+      assert.equal((await runNova(box.home, ['repo', 'add', clone, '--project', 'app'], { env })).code, 0);
+    } finally {
+      await service.stop();
+    }
+  } finally {
+    box.dispose();
+  }
 });
