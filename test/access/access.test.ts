@@ -27,6 +27,18 @@ function dataOf<T>(run: { stdout: string }): T {
   return envelope.data;
 }
 
+/** Event types in the order they were appended. */
+function eventTypesOf(database: string): string[] {
+  const db = openDatabase(database);
+  try {
+    return (db.prepare('SELECT type FROM events ORDER BY seq').all() as Array<{ type: string }>).map((row) =>
+      String(row.type),
+    );
+  } finally {
+    db.close();
+  }
+}
+
 /** A workspace and a project inside it, so a repo has somewhere to hang. */
 async function projectOf(box: Sandbox, env: Record<string, string>): Promise<void> {
   const directory = box.path('personal');
@@ -440,6 +452,69 @@ test('NFR-02.1 a planted token is never written to the database, the log, an eve
     for (const file of files) {
       assert.ok(!readFileSync(file).includes(OWNER_TOKEN), `${file} holds no token`);
     }
+  } finally {
+    await fake.close();
+    box.dispose();
+  }
+});
+
+test('a service stopped while a re-check still waits on GitHub exits at once and writes nothing after close', async () => {
+  const box = sandbox();
+  const fake = await widgets();
+  const clone = cloneWithRemote(box.root, 'widgets', 'git@github.com:acme/widgets.git');
+  const record = join(box.root, 'calls.log');
+  const access = accessEnv(box.root, fake, {
+    accounts: { 'owner-one': OWNER_TOKEN },
+    greeting: 'owner-one',
+    record,
+  });
+
+  try {
+    const service = await startService(box.home, { env: access.env });
+    try {
+      await projectOf(box, access.env);
+      const added = await runNova(
+        box.home,
+        ['repo', 'add', clone, '--project', 'app', '--account', 'owner-one', '--json'],
+        { env: access.env },
+      );
+      assert.equal(added.code, 0, added.stderr);
+    } finally {
+      await service.stop();
+    }
+
+    const before = eventTypesOf(join(box.home, 'nova.db'));
+    const listed = callsOf(record).length;
+
+    // Every answer now takes five seconds, so a fresh start is inside its re-check when the
+    // service is told to stop.
+    fake.slow(5_000);
+    const restarted = await startService(box.home, { env: access.env });
+    await waitFor(() => callsOf(record).length > listed, 10_000, 'the re-check to reach a fake');
+
+    const started = Date.now();
+    const stopped = await restarted.stop();
+    const took = Date.now() - started;
+
+    assert.equal(stopped.code, 0, 'the service exits cleanly, not through an unhandled failure');
+    assert.ok(took < 3_000, `stopping took ${String(took)} ms while a call needed 5000 ms`);
+
+    // A cancelled check recorded nothing, and the database and the log closed in that order.
+    assert.deepEqual(eventTypesOf(join(box.home, 'nova.db')), before);
+    const db = openDatabase(join(box.home, 'nova.db'));
+    try {
+      const row = db.prepare("SELECT access, access_cause FROM repos").get() as
+        | { access: string; access_cause: string | null }
+        | undefined;
+      assert.equal(row?.access, 'ok');
+      assert.equal(row?.access_cause, null);
+      const integrity = db.prepare('PRAGMA integrity_check').get() as Record<string, unknown>;
+      assert.equal(Object.values(integrity)[0], 'ok');
+    } finally {
+      db.close();
+    }
+    const log = readFileSync(join(box.home, 'log', 'service.log'), 'utf8');
+    assert.doesNotMatch(log, /repo\.access_failed/, 'nothing was logged after the log closed');
   } finally {
     await fake.close();
     box.dispose();

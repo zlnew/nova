@@ -34,6 +34,8 @@ export interface AccessDeps {
   readonly accounts: GitHubAccounts;
   /** Milliseconds one command may take; defaults to ten seconds. */
   readonly timeoutMs?: number | undefined;
+  /** Cancels a check that is still running, as a service stopping needs. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 /** The result of one check: both halves, and the identities and rights they found. */
@@ -97,6 +99,7 @@ async function checkGit(target: AccessTarget, deps: AccessDeps): Promise<GitHalf
   const result = await runCommand('git', ['-C', target.localPath, 'ls-remote', 'origin'], {
     env: gitEnv(deps.env),
     timeoutMs: deps.timeoutMs ?? 10_000,
+    ...(deps.signal === undefined ? {} : { signal: deps.signal }),
     // A repository with many refs answers a long line per ref; only the exit code matters
     // here, so the ceiling is generous rather than tight.
     maxBytes: 8 * 1024 * 1024,
@@ -115,6 +118,7 @@ async function checkGit(target: AccessTarget, deps: AccessDeps): Promise<GitHalf
   const greeting = await runCommand('ssh', ['-T', '-o', 'BatchMode=yes', `git@${parsed.host}`], {
     env: deps.env,
     timeoutMs: deps.timeoutMs ?? 10_000,
+    ...(deps.signal === undefined ? {} : { signal: deps.signal }),
   });
   const text = `${greeting.stdout}\n${greeting.stderr}`;
   const match = GREETING.exec(text);
@@ -132,13 +136,13 @@ async function checkApi(target: AccessTarget, deps: AccessDeps): Promise<ApiHalf
   const token = await deps.accounts.token(target.account);
   if (!token.ok) return { rights: null, cause: token.cause };
 
-  let lookup = await readRepo(endpoint.base, token.token, target.owner, target.name);
+  let lookup = await readRepo(endpoint.base, token.token, target.owner, target.name, deps.signal);
   if (lookup.status === 401) {
     // A token can be rotated in `gh` at any time; ask once more before calling it refused.
     deps.accounts.forget(target.account);
     const again = await deps.accounts.token(target.account);
     if (!again.ok) return { rights: null, cause: again.cause };
-    lookup = await readRepo(endpoint.base, again.token, target.owner, target.name);
+    lookup = await readRepo(endpoint.base, again.token, target.owner, target.name, deps.signal);
   }
 
   if (lookup.status === 200 && lookup.rights !== null) return { rights: lookup.rights, cause: null };

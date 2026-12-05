@@ -32,6 +32,8 @@ export interface AccessContext {
 export interface AccessGate {
   readonly env: NodeJS.ProcessEnv;
   readonly accounts: GitHubAccounts;
+  /** Set when the caller stops: a cancelled check records nothing. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 /** The stored state a result maps to; the git half is reported first. */
@@ -58,7 +60,11 @@ function checkRepo(repo: RepoRow, gate: AccessGate): Promise<AccessResult> {
       name: repo.gh_name,
       account: repo.account,
     },
-    { env: gate.env, accounts: gate.accounts },
+    {
+      env: gate.env,
+      accounts: gate.accounts,
+      ...(gate.signal === undefined ? {} : { signal: gate.signal }),
+    },
   );
 }
 
@@ -177,9 +183,15 @@ export async function sweepAccess(
     .all()
     .map((row) => accessRowOf(row as Record<string, unknown>));
 
+  // A signal read through a call, so a cancellation that lands during a check is seen.
+  const cancelled = (): boolean => gate.signal?.aborted === true;
+
   const changed: RepoRow[] = [];
   for (const repo of repos) {
+    if (cancelled()) break;
     const result = await checkRepo(repo, gate);
+    // A cancelled check says nothing about the repo, and the store may already be closing.
+    if (cancelled()) break;
     const updated = recordAccess(db, repo, result, context);
     if (updated !== null) changed.push(updated);
   }

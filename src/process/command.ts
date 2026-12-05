@@ -25,6 +25,8 @@ export interface CommandOptions {
   readonly timeoutMs?: number | undefined;
   /** How much output is kept per stream; defaults to 1 MiB. */
   readonly maxBytes?: number | undefined;
+  /** Kills the command when the caller cancels; a cancelled call reports it as `failure`. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -43,6 +45,17 @@ export function runCommand(
 ): Promise<CommandResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+
+  if (options.signal?.aborted === true) {
+    return Promise.resolve({
+      command,
+      args,
+      code: null,
+      stdout: '',
+      stderr: '',
+      failure: 'cancelled before it started',
+    });
+  }
 
   return new Promise((resolve) => {
     const out: Stream = { chunks: [], size: 0 };
@@ -74,10 +87,17 @@ export function runCommand(
       child.kill('SIGKILL');
     }, timeoutMs);
 
+    const cancel = (): void => {
+      failure ??= 'cancelled';
+      child.kill('SIGKILL');
+    };
+    options.signal?.addEventListener('abort', cancel, { once: true });
+
     const finish = (code: number | null, spawnFailure: string | null): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      options.signal?.removeEventListener('abort', cancel);
       resolve({
         command,
         args,

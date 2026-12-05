@@ -57,6 +57,7 @@ export async function readRepo(
   token: string,
   owner: string,
   name: string,
+  signal?: AbortSignal | undefined,
 ): Promise<RepoLookup> {
   const url = `${base}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
   let response: Response;
@@ -69,7 +70,10 @@ export async function readRepo(
         'user-agent': 'nova',
         authorization: `Bearer ${token}`,
       },
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal:
+        signal === undefined
+          ? AbortSignal.timeout(TIMEOUT_MS)
+          : AbortSignal.any([AbortSignal.timeout(TIMEOUT_MS), signal]),
     });
   } catch (error) {
     const cause = error instanceof Error ? firstLine(error.message) : 'the request failed';

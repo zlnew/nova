@@ -140,10 +140,22 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     // Every registered repo is checked again, in the background: a token that stopped
     // working, or a check an earlier build never ran, is in `nova status` and in the
     // decision list shortly after the start, and its GitHub actions stay paused until then.
-    // Nothing waits on this, so an unreachable host cannot keep the service from answering.
-    void recheckRepos(db, log, options.env ?? process.env);
-
-    const running: ServiceParts = { layout, db, server, log, guard, pid: info.pid, ui };
+    // Nothing waits on this, so an unreachable host cannot keep the service from answering;
+    // a stop cancels it and waits for it before the database and the log close.
+    const recheck = new AbortController();
+    let sweep: Promise<void> = Promise.resolve();
+    const running: ServiceParts = {
+      layout,
+      db,
+      server,
+      log,
+      guard,
+      pid: info.pid,
+      ui,
+      recheck,
+      sweep: () => sweep,
+    };
+    sweep = recheckRepos(db, log, options.env ?? process.env, recheck.signal);
     let closing: Promise<void> | undefined;
 
     return {
@@ -179,12 +191,19 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
  * Failures are logged and never thrown: a start must not depend on a host being reachable,
  * and the repo row already carries whatever went wrong.
  */
-async function recheckRepos(db: DatabaseSync, log: ServiceLogger, env: NodeJS.ProcessEnv): Promise<void> {
+async function recheckRepos(
+  db: DatabaseSync,
+  log: ServiceLogger,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+): Promise<void> {
   try {
-    const changed = await sweepAccess(db, { env, accounts: new GitHubAccounts({ env }) }, {
-      actor: 'service',
-      route: 'service',
-    });
+    const changed = await sweepAccess(
+      db,
+      { env, accounts: new GitHubAccounts({ env, signal }), signal },
+      { actor: 'service', route: 'service' },
+    );
+    if (signal.aborted) return;
     for (const repo of changed) {
       log.write({
         level: repo.access === 'ok' ? 'info' : 'warn',
@@ -195,6 +214,7 @@ async function recheckRepos(db: DatabaseSync, log: ServiceLogger, env: NodeJS.Pr
       });
     }
   } catch (error) {
+    if (signal.aborted) return;
     log.write({
       level: 'error',
       event: 'repo.access_failed',
@@ -220,11 +240,20 @@ interface ServiceParts {
   readonly guard: InstanceGuard;
   readonly pid: number;
   readonly ui: UiListener | undefined;
+  /** Cancels the re-check that runs after a start. */
+  readonly recheck: AbortController;
+  /** Settles when that re-check has stopped, whatever it was doing. */
+  readonly sweep: () => Promise<void>;
 }
 
 async function stop(parts: ServiceParts): Promise<void> {
   if (parts.ui !== undefined) await parts.ui.close();
   if (parts.server.listening) await closeServer(parts.server);
+
+  // A re-check may still be running. Cancel it and wait for it before the database and the
+  // log close, so a stopped service writes nothing afterwards and no call it made outlives it.
+  parts.recheck.abort();
+  await parts.sweep();
 
   try {
     parts.db.close();

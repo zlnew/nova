@@ -32,6 +32,8 @@ export interface GitHubAccountsOptions {
   readonly timeoutMs?: number | undefined;
   /** Replaces the real `gh`; tests point it at a script. */
   readonly run?: GhRunner | undefined;
+  /** Cancels a call that is still running, as a service stopping needs. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 const HOST = 'github.com';
@@ -55,12 +57,17 @@ export class GitHubAccounts {
   readonly #env: NodeJS.ProcessEnv;
   readonly #timeoutMs: number;
   readonly #run: GhRunner;
+  readonly #signal: AbortSignal | undefined;
   readonly #tokens = new Map<string, string>();
 
   constructor(options: GitHubAccountsOptions) {
     this.#env = options.env;
     this.#timeoutMs = options.timeoutMs ?? 10_000;
-    this.#run = options.run ?? ((args, env) => runCommand('gh', args, { env, timeoutMs: this.#timeoutMs }));
+    this.#signal = options.signal;
+    this.#run =
+      options.run ??
+      ((args, env) =>
+        runCommand('gh', args, { env, timeoutMs: this.#timeoutMs, ...(this.#signal === undefined ? {} : { signal: this.#signal }) }));
   }
 
   /** The logins `gh` holds for github.com, sorted, without reading any token. */
