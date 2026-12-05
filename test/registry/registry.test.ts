@@ -7,8 +7,9 @@ import { verifyChain } from '../../src/core/events.ts';
 import { parseRemote, resolveGitHubRemote, sshHostname } from '../../src/registry/remote.ts';
 import type { ProjectRow, RepoDetail, RepoRow, WorkspaceRow } from '../../src/registry/types.ts';
 import { openDatabase } from '../../src/store/db.ts';
+import { appFake } from '../access/helpers.ts';
 import { runNova, sandbox, startService } from '../process/helpers.ts';
-import { cloneWithRemote, fakeSsh, pathWith, sandboxEnv } from './helpers.ts';
+import { cloneWithRemote } from './helpers.ts';
 
 interface Envelope<T> {
   ok: boolean;
@@ -41,7 +42,7 @@ function eventTypes(database: string): string[] {
 
 test('FR-702.1 a workspace records its folder, a project belongs to one workspace and links repos, and a repo without a GitHub remote is refused', async () => {
   const box = sandbox();
-  const env = sandboxEnv(box.root, { PATH: pathWith(fakeSsh(box.root, { 'github.office': 'github.com' })) });
+  const { fake, env } = await appFake(box.root, 'alice', { aliases: { 'github.office': 'github.com' } });
   const workspaceDir = box.path('personal');
   mkdirSync(workspaceDir);
 
@@ -140,13 +141,14 @@ test('FR-702.1 a workspace records its folder, a project belongs to one workspac
       db.close();
     }
   } finally {
+    await fake.close();
     box.dispose();
   }
 });
 
 test('FR-702.2 the CLI inside a registered repo resolves its workspace, project and repo from the current folder', async () => {
   const box = sandbox();
-  const env = sandboxEnv(box.root, { PATH: pathWith(fakeSsh(box.root, {})) });
+  const { fake, env } = await appFake(box.root, 'alice');
   const workspaceDir = box.path('personal');
   mkdirSync(workspaceDir);
   const clone = cloneWithRemote(box.root, 'app', 'https://github.com/acme/app.git');
@@ -180,6 +182,7 @@ test('FR-702.2 the CLI inside a registered repo resolves its workspace, project 
       await service.stop();
     }
   } finally {
+    await fake.close();
     box.dispose();
   }
 });
@@ -258,7 +261,7 @@ test('FR-702.1 a host that would reach ssh as an option is not a GitHub remote',
 
 test('FR-702.1 a clone that would push anywhere but its GitHub repository is refused', async () => {
   const box = sandbox();
-  const env = sandboxEnv(box.root, { PATH: pathWith(fakeSsh(box.root, {})) });
+  const { fake, env } = await appFake(box.root, 'alice');
   const workspaceDir = mkdirOf(box, 'personal');
   try {
     const service = await startService(box.home, { env });
@@ -279,6 +282,7 @@ test('FR-702.1 a clone that would push anywhere but its GitHub repository is ref
       await service.stop();
     }
   } finally {
+    await fake.close();
     box.dispose();
   }
 });

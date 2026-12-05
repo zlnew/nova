@@ -52,8 +52,15 @@ export function renderStatus(status: StatusPayload): string {
   } else {
     out += '\n';
     out += table(
-      ['id', 'path', 'account', 'access', 'status'],
-      status.repos.map((repo) => [repo.id, repo.path, repo.account, repo.access, repo.status]),
+      ['id', 'path', 'account', 'access', 'status', 'cause'],
+      status.repos.map((repo) => [
+        repo.id,
+        repo.path,
+        repo.account,
+        repo.access,
+        repo.status,
+        orDash(repo.access_cause),
+      ]),
     );
   }
 
