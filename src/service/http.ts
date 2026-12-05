@@ -8,10 +8,10 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { usageError } from '../core/errors.ts';
 import { toNovaError, type NovaError } from '../store/errors.ts';
-import type { OpRegistry, ServiceRequest } from './ops.ts';
+import type { OpRegistry, ServiceClientKind, ServiceRequest } from './ops.ts';
 import { isOpName } from './ops.ts';
 import type { ServiceContext } from './context.ts';
-import { API_PREFIX, CLIENT_HEADER, MAX_BODY_BYTES, VERSION_HEADER } from './protocol.ts';
+import { API_PREFIX, CLIENT_HEADER, DEADLINE_HEADER, MAX_BODY_BYTES, VERSION_HEADER } from './protocol.ts';
 
 export interface ApiServerOptions {
   readonly ops: OpRegistry;
@@ -45,7 +45,7 @@ async function handle(options: ApiServerOptions, request: IncomingMessage, respo
   try {
     parsed = await parseRequest(request);
     const handler = options.ops.get(parsed.op);
-    if (handler === undefined) throw malformed(unknownOp(parsed.op, options.ops));
+    if (handler === undefined) throw malformed(unknownOp(parsed.op, options.ops, parsed.client));
 
     const data = await handler(parsed, options.context);
     options.context.log.write({
@@ -81,10 +81,12 @@ function malformed(failure: NovaError): MalformedRequest {
   return new MalformedRequest(failure);
 }
 
-function unknownOp(op: string, ops: OpRegistry): NovaError {
+function unknownOp(op: string, ops: OpRegistry, client: ServiceClientKind): NovaError {
   return usageError(
     `Unknown operation "${op}".`,
-    `This service serves: ${ops.names().join(', ')}.`,
+    client === 'mcp'
+      ? 'This build does not serve that operation to an agent; check the tool name it was sent as.'
+      : `This service serves: ${ops.names().join(', ')}.`,
   );
 }
 
@@ -119,7 +121,29 @@ async function parseRequest(request: IncomingMessage): Promise<ServiceRequest> {
     throw malformed(usageError('The request must carry X-Nova-Version.', 'Send the version of the nova binary making the call.'));
   }
 
-  return { op, client, version, body: await readBody(request) };
+  const deadline = readDeadline(request);
+  return { op, client, version, body: await readBody(request), ...(deadline === undefined ? {} : { deadline }) };
+}
+
+/**
+ * The deadline a caller carries, or undefined when it named none.
+ *
+ * It is a hint the caller owns, so it is only parsed here: an op that writes reads it before
+ * it commits, and no op is forced to have one.
+ */
+function readDeadline(request: IncomingMessage): number | undefined {
+  const raw = readHeader(request, DEADLINE_HEADER);
+  if (raw === undefined || raw === '') return undefined;
+  if (!/^\d{1,16}$/.test(raw)) {
+    throw malformed(
+      usageError('X-Nova-Deadline must be epoch milliseconds.', 'Send the time the caller stops waiting at, as a number.'),
+    );
+  }
+  const deadline = Number(raw);
+  if (!Number.isSafeInteger(deadline)) {
+    throw malformed(usageError('X-Nova-Deadline is out of range.', 'Send the time the caller stops waiting at, as a number.'));
+  }
+  return deadline;
 }
 
 function readHeader(request: IncomingMessage, name: string): string | undefined {

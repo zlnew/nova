@@ -266,11 +266,18 @@ The server offers exactly eight tools, all of them an agent's work and none of t
 Each result is one text block holding the API envelope — `{ "ok": true, "data": … }` or
 `{ "ok": false, "error": { code, message, hint } }` — and a refusal sets `isError`, so an
 agent reads why and corrects itself instead of losing the session. An argument can fill the
-call's body but never choose a different operation, and no approval, cancellation, waiver or
-other owner decision is reachable here: the tool list is fixed and an unknown tool is refused.
-Every tool answers within ten seconds; a call that would reach a remote is bounded in the
-service too, so a client that gave up leaves no task half-created. With no service running
-every tool fails with `SERVICE` and writes nothing.
+call's body but never choose a different operation, and a member the tool's schema does not
+name is refused rather than ignored.
+
+No approval, cancellation, waiver or other owner decision is made here. A tool name that
+spells one — `task.approve`, `task_approve`, `nova_task_approve`, `decision_prepare` — is sent
+to the service, which refuses it and records the attempt against the agent route; a name that
+is no operation at all is refused before it leaves the server.
+
+Every tool answers within ten seconds. The service bounds a call that reaches a remote, and
+the request carries a deadline a second shorter than the client's own timeout: a write that
+would land after the caller gave up is refused instead, so a slow remote leaves no task
+half-created. With no service running every tool fails with `SERVICE` and writes nothing.
 
 ## State directory
 

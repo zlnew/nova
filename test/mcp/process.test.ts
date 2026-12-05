@@ -4,8 +4,11 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { createNovaMcpServer } from '../../src/mcp/index.ts';
 import { childEnv, runNova, sandbox } from '../process/helpers.ts';
-import { rawRequest } from '../service/helpers.ts';
 import {
   CLI_ENTRY,
   connectMcp,
@@ -17,12 +20,6 @@ import {
   sshOf,
   startFixtureService,
 } from './helpers.ts';
-
-const MCP_HEADERS: Record<string, string> = {
-  'x-nova-client': 'mcp',
-  'x-nova-version': '9.9.9',
-  'content-type': 'application/json',
-};
 
 interface CliEnvelope<T> {
   readonly ok: boolean;
@@ -134,6 +131,11 @@ test('FR-703.2 NFR-06.2 the eight agent tools answer over stdio, each within ten
     );
     assert.equal(submit.isError, true);
     assert.equal(errorCodeOf(submit), 'USAGE');
+    const submitError = payloadOf(submit)['error'] as Record<string, unknown>;
+    assert.equal(submitError['code'], 'USAGE');
+    const hint = String(submitError['hint'] ?? '');
+    assert.doesNotMatch(hint, /serves:/i, 'the hint names no operation of the service');
+    assert.ok(!hint.includes('task.claim'), 'the hint lists no operations');
     const still = dataOf(await mcp.call('nova_status', { task }));
     assert.equal(still['state'], 'IN_PROGRESS');
 
@@ -246,6 +248,9 @@ test('FR-701.2 without a service every tool and every write command fails and ch
       ['nova_propose', { repo: 'app', objective: 'x', req_ids: ['FR-101'], source: 'feature/x', target: 'main' }],
       ['nova_ready', {}],
       ['nova_status', { task: 'APP-1' }],
+      // An owner decision named as a tool still needs the service to refuse and record it.
+      ['task_approve', { subject: 'APP-1' }],
+      ['decision_prepare', { subject: 'APP-1' }],
     ];
     for (const [name, args] of writes) {
       const result = await mcp.call(name, args);
@@ -305,52 +310,115 @@ test('NFR-06.2 a propose whose remote hangs is refused under ten seconds and cre
   }
 });
 
-test('FR-104.1 no owner operation is reachable through MCP, and one asked for with its mark is refused and recorded', async () => {
+test('FR-104.1 an owner decision named through MCP is refused by the service and recorded once per attempt', async () => {
   const fixture = await mcpFixture();
   const service = await startFixtureService(fixture);
   const mcp = await connectMcp(fixture.home, fixture.env);
+  const attempts: Array<[string, string]> = [
+    ['task.approve', 'task.approve'],
+    ['task_approve', 'task.approve'],
+    ['nova_task_approve', 'task.approve'],
+    ['nova.spec.approve', 'spec.approve'],
+    ['decision_prepare', 'decision.prepare'],
+    ['nova_decision_commit', 'decision.commit'],
+    ['Task.Cancel', 'task.cancel'],
+    ['task_approve', 'task.approve'],
+  ];
 
   try {
-    for (const name of ['task.approve', 'task.cancel', 'config.approve', 'spec.approve', 'repo.add', 'decision.prepare']) {
-      await assert.rejects(mcp.call(name, { task: fixture.taskKey }), /not available/i, name);
+    try {
+      for (const [name] of attempts) {
+        const result = await mcp.call(name, { subject: fixture.taskKey });
+        assert.equal(result.isError, true, name);
+        assert.equal(errorCodeOf(result), 'DECISION_REFUSED', name);
+        assert.match(String((payloadOf(result)['error'] as Record<string, unknown>)['message']), /mcp/);
+      }
+
+      // A name that is not an owner operation is refused but records nothing.
+      const notOwner = await mcp.call('repo_add', {});
+      assert.equal(notOwner.isError, true);
+      assert.notEqual(errorCodeOf(notOwner), 'DECISION_REFUSED');
+
+      // A name that cannot be spelled as an operation never reaches the service.
+      await assert.rejects(mcp.call('nova_cancel', {}), /not available/i);
+      await assert.rejects(mcp.call('not an operation', {}), /not available/i);
+
+      const status = dataOf(await mcp.call('nova_status', { task: fixture.taskKey }));
+      assert.equal(status['state'], 'READY', 'no attempt changed the task');
+    } finally {
+      await mcp.close();
+      await service.stop();
     }
 
-    const before = dataOf(await mcp.call('nova_status', { task: fixture.taskKey }));
-    assert.equal(before['state'], 'READY');
-
-    const answer = await rawRequest(join(fixture.home, 'nova.sock'), '/v1/decision.prepare', {
-      headers: MCP_HEADERS,
-      body: JSON.stringify({ kind: 'spec.approve', subject: fixture.repoId }),
-    });
-    assert.equal(answer.status, 200, answer.raw);
-    const envelope = answer.json as { ok?: boolean; error?: { code?: string; message?: string } };
-    assert.equal(envelope.ok, false);
-    assert.equal(envelope.error?.code, 'DECISION_REFUSED');
-    assert.match(String(envelope.error?.message), /mcp/);
-
-    // Naming another op in an argument still only reaches the tool's own operation.
-    const status = dataOf(
-      await mcp.call('nova_status', { task: fixture.taskKey, op: 'decision.prepare', kind: 'spec.approve' }),
-    );
-    assert.equal(status['state'], 'READY');
-  } finally {
-    await mcp.close();
-    await service.stop();
-  }
-
-  try {
     const db = new DatabaseSync(join(fixture.home, 'nova.db'), { readOnly: true });
     try {
-      const rows = db.prepare("SELECT actor, route, subject, data_json FROM events WHERE type = 'decision.refused'").all();
-      assert.equal(rows.length, 1);
-      assert.equal(rows[0]?.['actor'], 'agent:mcp');
-      assert.equal(rows[0]?.['route'], 'mcp');
-      assert.match(String(rows[0]?.['data_json']), /"client":"mcp"/);
-      assert.match(String(rows[0]?.['data_json']), /"op":"decision\.prepare"/);
+      const rows = db
+        .prepare("SELECT actor, route, subject, data_json FROM events WHERE type = 'decision.refused' ORDER BY seq")
+        .all() as Array<Record<string, unknown>>;
+      assert.equal(rows.length, attempts.length, 'one row per attempt');
+      for (const [index, row] of rows.entries()) {
+        assert.equal(row['actor'], 'agent:mcp');
+        assert.equal(row['route'], 'mcp');
+        assert.equal(row['subject'], fixture.taskKey);
+        const data = JSON.parse(String(row['data_json'])) as Record<string, unknown>;
+        assert.equal(data['client'], 'mcp');
+        assert.equal(data['op'], 'decision.prepare');
+        assert.equal(data['kind'], attempts[index]?.[1], `attempt ${String(index)} records its kind`);
+      }
     } finally {
       db.close();
     }
   } finally {
+    await fixture.dispose();
+  }
+});
+
+test('NFR-06.2 a propose the caller gave up on is refused before it writes', async () => {
+  const fixture = await mcpFixture();
+  const hanging = hangingSsh(sshOf(fixture.env));
+  const env = { ...fixture.env, PATH: `${hanging.bin}:${fixture.env['PATH'] ?? ''}` };
+  const service = await startFixtureService(fixture, env);
+  const server = createNovaMcpServer({ env: { NOVA_HOME: fixture.home }, cwd: fixture.box.root, timeoutMs: 1_200 });
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverSide);
+  const client = new Client({ name: 'nova-test', version: '0.0.0' });
+  await client.connect(clientSide);
+
+  try {
+    const before = await runNova(fixture.home, ['task', 'list', '--json'], { env });
+    assert.equal(before.code, 0, before.stderr);
+    writeFileSync(hanging.marker, 'hang\n');
+
+    const started = Date.now();
+    const result = (await client.callTool({
+      name: 'nova_propose',
+      arguments: {
+        repo: fixture.repoId,
+        objective: 'the caller gave up',
+        req_ids: ['FR-101'],
+        source: 'feature/slow',
+        target: 'main',
+      },
+    })) as CallToolResult;
+    const elapsed = Date.now() - started;
+    assert.equal(result.isError, true);
+    assert.equal(errorCodeOf(result), 'SERVICE', 'the client gave up waiting');
+    assert.ok(elapsed < 6_000, `the client waited ${elapsed} ms`);
+
+    // The service still had its remote read to finish; it must not write after the deadline.
+    await new Promise((resolve) => setTimeout(resolve, 5_000));
+    const after = await runNova(fixture.home, ['task', 'list', '--json'], { env });
+    assert.equal(after.code, 0, after.stderr);
+    assert.equal(
+      cliDataOf<{ tasks: unknown[] }>(after).tasks.length,
+      cliDataOf<{ tasks: unknown[] }>(before).tasks.length,
+      'no task was committed after the caller was told the call failed',
+    );
+    assert.ok(!after.stdout.includes('the caller gave up'));
+  } finally {
+    await client.close();
+    await server.close();
+    await service.stop();
     await fixture.dispose();
   }
 });

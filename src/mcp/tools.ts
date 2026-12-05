@@ -4,7 +4,7 @@
  * A tool is one operation and nothing else: the operation is a constant of the definition, so
  * an argument can fill a body but can never name a different operation. No owner operation is
  * reachable from here: approving, cancelling, granting, merging and the decision machinery are
- * not tools, and the input schemas refuse extra members.
+ * not tools, and the reader refuses any member the input schema does not name.
  */
 import {
   MAX_AGENT_LABEL,

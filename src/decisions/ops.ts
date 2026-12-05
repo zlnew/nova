@@ -5,7 +5,8 @@
  * they answer one client: the command-line tool on an interactive terminal. A request marked
  * as coming from an agent, or a commit that claims a route other than the terminal, is
  * refused and the attempt is written to the event chain, so an attempt to decide by another
- * route is visible afterwards.
+ * route is visible afterwards. A name that is no decision this service answers is refused
+ * without a record, because nothing was attempted.
  */
 import { join } from 'node:path';
 import { decisionRefusedError, usageError } from '../core/errors.ts';
@@ -15,6 +16,7 @@ import type { ServiceContext } from '../service/context.ts';
 import type { ServiceHandler, ServiceRequest } from '../service/ops.ts';
 import { challengeTarget, commitDecision, prepareDecision, type CommitRequest, type PrepareRequest } from './challenge.ts';
 import type { DecisionEnv, DecisionKinds, DecisionRoute, DecisionValues } from './kinds.ts';
+import { DECISION_COMMIT, DECISION_OPS, DECISION_PREPARE, normalizeOperationName } from './names.ts';
 import { needsDecisions } from './needs.ts';
 import { createBlobStore } from '../store/blobs.ts';
 
@@ -31,7 +33,7 @@ function bodyOf(request: ServiceRequest): Record<string, unknown> {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
     throw usageError(
       `${request.op} expects one JSON object.`,
-      `Send ${request.op === 'decision.prepare' ? '{"kind": …, "subject": …, "input": {…}}' : '{"challenge_id": …, "route": "terminal", "typed": …}'}.`,
+      `Send ${request.op === DECISION_PREPARE ? '{"kind": …, "subject": …, "input": {…}}' : '{"challenge_id": …, "route": "terminal", "typed": …}'}.`,
     );
   }
   return body as Record<string, unknown>;
@@ -81,11 +83,18 @@ function attempted(request: ServiceRequest, context: ServiceContext): Attempt {
   const field = (name: string): string => (typeof body[name] === 'string' ? (body[name] as string) : '');
   const challengeId = field('challenge_id');
   const target = challengeId === '' ? undefined : challengeTarget(context.db, challengeId);
+  // A kind the request spelled as a tool name is recorded under its canonical spelling.
+  const rawKind = target?.kind ?? field('kind');
   return {
-    kind: target?.kind ?? field('kind'),
+    kind: rawKind === '' ? '' : (normalizeOperationName(rawKind) ?? rawKind),
     subject: target?.subject ?? field('subject'),
     route: request.client === 'mcp' ? 'mcp' : field('route') === 'ui' ? 'ui' : 'cli',
   };
+}
+
+/** True when a name is one of the decisions this service answers: a kind it serves, or an operation. */
+function isOwnerOperation(kinds: DecisionKinds, name: string): boolean {
+  return kinds.get(name) !== undefined || DECISION_OPS.includes(name);
 }
 
 /** Writes the refusal to the chain, then refuses. The record survives the error. */
@@ -117,8 +126,19 @@ function refuse(request: ServiceRequest, context: ServiceContext, message: strin
  */
 export function decisionHandlers(kinds: DecisionKinds): Record<string, ServiceHandler> {
   return {
-    'decision.prepare': (request, context) => {
+    [DECISION_PREPARE]: (request, context) => {
       if (request.client !== 'cli') {
+        // An agent may spell an owner decision as a tool. The attempt is recorded once the
+        // name is one this service decides; a name that is none is refused without a record,
+        // because no decision was asked for.
+        const requested = bodyOf(request)['kind'];
+        const kind = typeof requested === 'string' ? normalizeOperationName(requested) : undefined;
+        if (kind === undefined || !isOwnerOperation(kinds, kind)) {
+          throw usageError(
+            `${request.op} through ${request.client} names no owner decision of this service.`,
+            'An agent makes the agent operations; an owner decision is made in the owner\'s terminal.',
+          );
+        }
         refuse(
           request,
           context,
@@ -135,7 +155,7 @@ export function decisionHandlers(kinds: DecisionKinds): Record<string, ServiceHa
       return prepareDecision(kinds, context.db, prepare, envOf(context));
     },
 
-    'decision.commit': (request, context) => {
+    [DECISION_COMMIT]: (request, context) => {
       if (request.client !== 'cli') {
         refuse(
           request,

@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { decisionRefusedError } from '../../src/core/errors.ts';
 import { createNovaMcpServer } from '../../src/mcp/index.ts';
 import { TOOL_NAMES, TOOLS, findTool } from '../../src/mcp/tools.ts';
 
@@ -58,6 +59,23 @@ function payloadOf(result: CallToolResult): Record<string, unknown> {
   return JSON.parse((block as { text: string }).text) as Record<string, unknown>;
 }
 
+/** The error code of a failed result. */
+function errorCodeOf(result: CallToolResult): string {
+  return String((payloadOf(result)['error'] as { code?: unknown } | undefined)?.code);
+}
+
+/** One valid argument set per tool, the shape its schema names. */
+const VALID_ARGS: Record<string, Record<string, unknown>> = {
+  nova_ready: {},
+  nova_claim: { task: 'APP-1', agent: 'claude' },
+  nova_context: { task: 'APP-1', lease_id: 'a'.repeat(32) },
+  nova_note: { task: 'APP-1', lease_id: 'a'.repeat(32), text: 'x' },
+  nova_submit: { task: 'APP-1', lease_id: 'a'.repeat(32), commit: 'b'.repeat(40) },
+  nova_release: { task: 'APP-1', lease_id: 'a'.repeat(32) },
+  nova_status: { task: 'APP-1' },
+  nova_propose: { repo: 'app', objective: 'one', req_ids: ['FR-101'], source: 'feature/x', target: 'main' },
+};
+
 const AGENT_OPS = [
   'task.list',
   'task.claim',
@@ -110,46 +128,26 @@ test('FR-703.2 the server offers exactly the eight agent tools and no owner oper
   }
 });
 
-test('FR-703.2 no tool reaches an op by an argument: every tool sends its own single op', async () => {
-  const box = await connected((op) => (op === 'task.list' ? { tasks: [] } : { ok: true }));
-  const adversarial = {
-    op: 'decision.prepare',
-    kind: 'spec.approve',
-    command: 'repo.add',
-    tool: 'nova_claim',
-    subject: 'app',
-    client: 'cli',
-  };
+test('FR-703.2 NFR-05.2 every tool sends its own single op and refuses a member its schema does not name', async () => {
+  const box = await connected(() => ({ ok: true }));
   try {
-    await callTool(box.client, 'nova_ready', { ...adversarial });
-    await callTool(box.client, 'nova_claim', { task: 'APP-1', agent: 'claude', ...adversarial });
-    await callTool(box.client, 'nova_context', { task: 'APP-1', lease_id: 'a'.repeat(32), ...adversarial });
-    await callTool(box.client, 'nova_note', { task: 'APP-1', lease_id: 'a'.repeat(32), text: 'x', ...adversarial });
-    await callTool(box.client, 'nova_submit', { task: 'APP-1', lease_id: 'a'.repeat(32), commit: 'b'.repeat(40), ...adversarial });
-    await callTool(box.client, 'nova_release', { task: 'APP-1', lease_id: 'a'.repeat(32), ...adversarial });
-    await callTool(box.client, 'nova_status', { task: 'APP-1', ...adversarial });
-    await callTool(box.client, 'nova_propose', {
-      repo: 'app',
-      objective: 'one',
-      req_ids: ['FR-101'],
-      source: 'feature/x',
-      target: 'main',
-      ...adversarial,
-    });
-
-    assert.deepEqual(box.calls.map((entry) => entry.op), AGENT_OPS);
-  } finally {
-    await box.close();
-  }
-});
-
-test('FR-703.2 an unknown tool, such as an owner op, is not routed', async () => {
-  const box = await connected();
-  try {
-    for (const name of ['task.approve', 'decision.prepare', 'repo.add', 'nova_cancel', 'nova_registry']) {
-      await assert.rejects(callTool(box.client, name, {}), (error: Error) => /not available/i.test(error.message));
+    for (const name of TOOL_NAMES) {
+      await callTool(box.client, name, VALID_ARGS[name] as Record<string, unknown>);
     }
-    assert.deepEqual(box.calls, [], 'a tool the server does not offer reaches no op');
+    assert.deepEqual(
+      box.calls.map((entry) => entry.op),
+      AGENT_OPS,
+    );
+
+    const sent = box.calls.length;
+    for (const name of TOOL_NAMES) {
+      for (const extra of [{ op: 'decision.prepare' }, { kind: 'spec.approve' }, { client: 'cli' }]) {
+        const result = await callTool(box.client, name, { ...VALID_ARGS[name], ...extra });
+        assert.equal(result.isError, true, `${name} accepted ${Object.keys(extra)[0] as string}`);
+        assert.equal(errorCodeOf(result), 'USAGE', name);
+      }
+    }
+    assert.equal(box.calls.length, sent, 'a member the schema does not name sends nothing');
   } finally {
     await box.close();
   }
@@ -157,16 +155,67 @@ test('FR-703.2 an unknown tool, such as an owner op, is not routed', async () =>
 
 test('the eight schemas name their fields, and nova_note requires the lease it holds', () => {
   const byName = new Map(TOOLS.map((tool) => [tool.name, tool]));
-  assert.deepEqual([...byName.get('nova_note')?.inputSchema.required ?? []], ['task', 'lease_id', 'text']);
-  assert.deepEqual([...byName.get('nova_claim')?.inputSchema.required ?? []], ['task', 'agent']);
-  assert.deepEqual([...byName.get('nova_context')?.inputSchema.required ?? []], ['task', 'lease_id']);
-  assert.deepEqual([...byName.get('nova_submit')?.inputSchema.required ?? []], ['task', 'lease_id', 'commit']);
-  assert.deepEqual([...byName.get('nova_release')?.inputSchema.required ?? []], ['task', 'lease_id']);
-  assert.deepEqual([...byName.get('nova_status')?.inputSchema.required ?? []], ['task']);
-  assert.deepEqual([...byName.get('nova_ready')?.inputSchema.required ?? []], []);
-  assert.deepEqual([...byName.get('nova_propose')?.inputSchema.required ?? []], ['repo', 'objective', 'source', 'target']);
+  assert.deepEqual([...(byName.get('nova_note')?.inputSchema.required ?? [])], ['task', 'lease_id', 'text']);
+  assert.deepEqual([...(byName.get('nova_claim')?.inputSchema.required ?? [])], ['task', 'agent']);
+  assert.deepEqual([...(byName.get('nova_context')?.inputSchema.required ?? [])], ['task', 'lease_id']);
+  assert.deepEqual([...(byName.get('nova_submit')?.inputSchema.required ?? [])], ['task', 'lease_id', 'commit']);
+  assert.deepEqual([...(byName.get('nova_release')?.inputSchema.required ?? [])], ['task', 'lease_id']);
+  assert.deepEqual([...(byName.get('nova_status')?.inputSchema.required ?? [])], ['task']);
+  assert.deepEqual([...(byName.get('nova_ready')?.inputSchema.required ?? [])], []);
+  assert.deepEqual([...(byName.get('nova_propose')?.inputSchema.required ?? [])], [
+    'repo',
+    'objective',
+    'source',
+    'target',
+  ]);
   for (const tool of TOOLS) {
     assert.equal(tool.inputSchema.additionalProperties, false);
+  }
+});
+
+test('FR-104.1 an owner operation named as a tool is sent to the service as one prepare attempt', async () => {
+  const box = await connected(() => {
+    throw decisionRefusedError('An owner decision cannot be prepared through mcp.', 'Decide in your terminal.');
+  });
+  try {
+    const attempts: Array<[string, string]> = [
+      ['task.approve', 'task.approve'],
+      ['task_approve', 'task.approve'],
+      ['nova_task_approve', 'task.approve'],
+      ['nova.spec.approve', 'spec.approve'],
+      ['decision_prepare', 'decision.prepare'],
+      ['nova_decision_commit', 'decision.commit'],
+      ['Task.Cancel', 'task.cancel'],
+    ];
+    for (const [name] of attempts) {
+      const result = await callTool(box.client, name, { subject: 'APP-1' });
+      assert.equal(result.isError, true, name);
+      assert.equal(errorCodeOf(result), 'DECISION_REFUSED', name);
+    }
+    assert.deepEqual(
+      box.calls.map((entry) => entry.op),
+      attempts.map(() => 'decision.prepare'),
+    );
+    assert.deepEqual(
+      box.calls.map((entry) => entry.body['kind']),
+      attempts.map(([, kind]) => kind),
+    );
+    for (const entry of box.calls) assert.equal(entry.body['subject'], 'APP-1');
+
+    const notOperations = [
+      'nova_cancel',
+      'nova_registry',
+      'cancel',
+      'x'.repeat(200),
+      `task.${'a'.repeat(200)}`,
+      'task..approve',
+    ];
+    for (const name of notOperations) {
+      await assert.rejects(callTool(box.client, name, {}), /not available/i, name);
+    }
+    assert.equal(box.calls.length, attempts.length, 'a name that is not an operation reaches nothing');
+  } finally {
+    await box.close();
   }
 });
 

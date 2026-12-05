@@ -60,7 +60,7 @@ export class ToolArgs {
   private readonly raw: Record<string, unknown>;
   private readonly tool: string;
 
-  constructor(raw: unknown, tool: string) {
+  constructor(raw: unknown, tool: string, allowed: readonly string[]) {
     this.tool = tool;
     if (raw === undefined || raw === null) {
       this.raw = {};
@@ -72,7 +72,17 @@ export class ToolArgs {
         `Send {"…": …}; an array or a scalar is not a tool call.`,
       );
     }
-    this.raw = raw as Record<string, unknown>;
+    const record = raw as Record<string, unknown>;
+    // A member the schema does not name is refused rather than ignored: an argument that
+    // looks like it names another operation must never travel beside the call.
+    for (const name of Object.keys(record)) {
+      if (allowed.includes(name)) continue;
+      throw usageError(
+        `Invalid arguments for ${tool}: "${name}" is not a member of its schema.`,
+        `Send only: ${allowed.length === 0 ? '(no members)' : allowed.join(', ')}.`,
+      );
+    }
+    this.raw = record;
   }
 
   /** A required, non-blank string of at most `max` characters. */

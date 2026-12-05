@@ -97,6 +97,7 @@ export const taskOpHandlers: Record<string, ServiceHandler> = {
         env: process.env,
         timeoutMs: request.client === 'mcp' ? AGENT_REMOTE_TIMEOUT_MS : undefined,
       },
+      deadline: request.deadline,
     });
     return { key: created.key, state: created.state };
   },
