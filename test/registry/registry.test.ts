@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, realpathSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { verifyChain } from '../../src/core/events.ts';
@@ -178,6 +178,32 @@ test('FR-702.2 the CLI inside a registered repo resolves its workspace, project 
     } finally {
       await service.stop();
     }
+  } finally {
+    box.dispose();
+  }
+});
+
+test('FR-702.3 nova init writes a starter nova.yaml with a default profile and no rules', async () => {
+  const box = sandbox();
+  const repoDir = box.path('repo');
+  mkdirSync(repoDir);
+
+  try {
+    const first = await runNova(box.home, ['init', '--json'], { cwd: repoDir });
+    assert.equal(first.code, 0, first.stderr);
+    assert.equal(dataOf<{ path: string }>(first).path, join(repoDir, 'nova.yaml'));
+
+    const text = readFileSync(join(repoDir, 'nova.yaml'), 'utf8');
+    assert.match(text, /^version: 1$/m);
+    assert.match(text, /^default_profile: standard$/m);
+    assert.match(text, /^rules: \[\]$/m);
+    assert.match(text, /^ {2}standard:$/m);
+    assert.match(text, /^ {4}checks: \[\]$/m);
+    assert.doesNotMatch(text, /rules:\s*\n\s+- /);
+
+    const second = await runNova(box.home, ['init', '--json'], { cwd: repoDir });
+    assert.equal(second.code, 4);
+    assert.equal(readFileSync(join(repoDir, 'nova.yaml'), 'utf8'), text, 'an existing nova.yaml is left alone');
   } finally {
     box.dispose();
   }
