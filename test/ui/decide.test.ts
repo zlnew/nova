@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { commitDecision } from '../../src/decisions/challenge.ts';
+import type { DecisionEnv } from '../../src/decisions/kinds.ts';
+import { probeKind } from '../decisions/probe.ts';
 import { readSecret, setPassphrase } from '../../src/ui/passphrase.ts';
 import { countRows, PASSPHRASE, RESET_SUBJECT, uiSandbox } from './helpers.ts';
 
@@ -166,6 +169,29 @@ test('NFR-03.4 FR-801.2 the UI cannot make a passphrase reset, and only a new pa
       .map((row) => `${String(row['kind'])}:${String(row['route'])}`)
       .sort();
     assert.deepEqual(decided, ['passphrase.reset:terminal', 'test.probe:ui']);
+  } finally {
+    await ui.dispose();
+  }
+});
+
+test('FR-804.3 a decision taken in the UI reaches the blob store, as one taken in the terminal does', async () => {
+  let root: string | undefined;
+  const storing = {
+    ...probeKind(),
+    name: 'test.storing',
+    effect: (_db: unknown, _decision: unknown, env: DecisionEnv) => {
+      root = env.blobs?.root;
+    },
+  };
+  const ui = await uiSandbox({ kinds: [storing] });
+  try {
+    const challenge = ui.prepare('test.storing', 'probe-subject');
+    const answer = await ui.post(`/decide/${challenge.challenge_id}`, {
+      challenge_id: challenge.challenge_id,
+      passphrase: PASSPHRASE,
+    });
+    assert.equal(answer.status, 200, answer.text);
+    assert.equal(root, join(ui.context.info.home, 'blobs'));
   } finally {
     await ui.dispose();
   }

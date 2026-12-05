@@ -16,7 +16,7 @@ import { decisionRefusedError, refusedError } from '../core/errors.ts';
 import { appendEvent } from '../core/events.ts';
 import { withTx } from '../store/db.ts';
 import { challengeTarget, commitDecision, type CommittedPayload } from '../decisions/challenge.ts';
-import type { DecisionKinds } from '../decisions/kinds.ts';
+import type { DecisionEnv, DecisionKinds } from '../decisions/kinds.ts';
 import type { ServiceLogger } from '../service/log.ts';
 import { lockoutOf, readSecret, recordFailedAttempt, verifyPassphrase } from './passphrase.ts';
 
@@ -32,6 +32,8 @@ export interface UiDecisionDeps {
   readonly db: DatabaseSync;
   readonly kinds: DecisionKinds;
   readonly log: ServiceLogger;
+  /** What a decision kind may reach beside the database; the same for both routes. */
+  readonly env: DecisionEnv;
 }
 
 /** Why a UI decision attempt was refused, for the record it leaves. */
@@ -99,10 +101,10 @@ export function submitUiDecision(deps: UiDecisionDeps, request: UiDecisionReques
     );
   }
 
-  return commitDecision(deps.kinds, deps.db, {
-    challenge_id: request.token,
-    route: 'ui',
-    note: request.note,
-    now: request.now,
-  });
+  return commitDecision(
+    deps.kinds,
+    deps.db,
+    { challenge_id: request.token, route: 'ui', note: request.note, now: request.now },
+    deps.env,
+  );
 }

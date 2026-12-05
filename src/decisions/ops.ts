@@ -18,7 +18,7 @@ import type { DecisionEnv, DecisionKinds, DecisionRoute, DecisionValues } from '
 import { createBlobStore } from '../store/blobs.ts';
 
 /** What a kind may reach beside the database: the state directory's blob store. */
-function envOf(context: ServiceContext): DecisionEnv {
+export function envOf(context: ServiceContext): DecisionEnv {
   return { blobs: createBlobStore(join(context.info.home, 'blobs')) };
 }
 

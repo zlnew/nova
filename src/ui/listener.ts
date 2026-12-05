@@ -13,6 +13,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { decisionRefusedError, refusedError, toNovaError, usageError, type NovaError } from '../core/errors.ts';
 import { readChallenge } from '../decisions/challenge.ts';
 import type { DecisionKinds } from '../decisions/kinds.ts';
+import { envOf } from '../decisions/ops.ts';
 import type { ServiceContext } from '../service/context.ts';
 import { submitUiDecision } from './decide.ts';
 import { assertOwnHost, assertSameOriginDecision, UI_HOST, uiOrigin } from './origin.ts';
@@ -177,7 +178,7 @@ async function handle(
       const now = readClock();
       const note = (form.get('note') ?? '').trim();
       const committed = submitUiDecision(
-        { db: options.context.db, kinds: options.kinds, log: options.context.log },
+        { db: options.context.db, kinds: options.kinds, log: options.context.log, env: envOf(options.context) },
         { token, passphrase: form.get('passphrase') ?? '', note: note === '' ? undefined : note, now },
       );
       options.context.log.write({
