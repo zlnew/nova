@@ -77,9 +77,9 @@ test('FR-701.2 without a service every command exits 5 and changes nothing', asy
 test('a command this build does not serve is a usage error, not a stub', async () => {
   const box: Sandbox = sandbox();
   try {
-    const unknown = await runNova(box.home, ['waiver', 'list']);
+    const unknown = await runNova(box.home, ['tasks', 'list']);
     assert.equal(unknown.code, 2);
-    assert.match(unknown.stderr, /waiver/);
+    assert.match(unknown.stderr, /task/);
     assert.match(unknown.stderr, /nova --help/);
   } finally {
     box.dispose();
