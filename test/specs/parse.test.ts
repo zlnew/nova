@@ -299,3 +299,147 @@ Hashes use SHA-256.
     [['FR-1', ['FR-1.1']]],
   );
 });
+
+const asRequirement = (id: string): string =>
+  `requirement ${id} must be declared by a "### ${id} <title> · <domain>" heading`;
+const asCriterion = (id: string): string =>
+  `AC ${id} must be declared by a "- " bullet at the left margin, under its requirement heading`;
+const UNREAD_VERIFY = 'this line has a Verify pointer but is not an AC line';
+
+/** A valid requirement, so the file declares the prefix FR, followed by the line under test. */
+const afterOne = (line: string): string[] =>
+  formatProblems(parseSpec(`### FR-1 One\n- FR-1.1 One. Verify: auto\n\n## Notes\n${line}\n`).problems);
+
+test('FR-101.1 a requirement written at another heading level or as a plain line is a problem', () => {
+  for (const line of [
+    '## FR-2 Login works',
+    '#### FR-2 Login',
+    '# FR-2 Login',
+    'FR-2 Login works',
+    '- FR-2 Login works',
+    '**FR-2** Login works',
+    '###FR-2 Login',
+    '| FR-2 | Login |',
+    'FR-2 Login works\n---',
+  ]) {
+    assert.deepEqual(afterOne(line), [`line 5: ${asRequirement('FR-2')}`], line);
+  }
+});
+
+test('FR-101.1 an AC of a declared prefix is a problem however it is dressed up', () => {
+  for (const line of [
+    '- [FR-2.1](#login) text',
+    '- (FR-2.1) text',
+    '- FR-2.1 text',
+    '\\- FR-2.1 text',
+    '<li>FR-2.1 text</li>',
+    '<a name="x"></a>FR-2.1 text',
+    '&nbsp;FR-2.1 text',
+    '<!-- note --> FR-2.1 text',
+    '​FR-2.1 text',
+    '- FR‑2.1 text',
+    '- FR\\-2.1 text',
+    '- **FR**-2.1 text',
+    '• FR-2.1 text',
+    '— FR-2.1 text',
+    'a. FR-2.1 text',
+    '2) FR-2.1 text',
+    '- [x] FR-2.1 text',
+    '> FR-2.1 text',
+    '| FR-2.1 | text |',
+  ]) {
+    assert.deepEqual(afterOne(line), [`line 5: ${asCriterion('FR-2.1')}`], line);
+  }
+  assert.deepEqual(afterOne('- fr-2.1 text'), [`line 5: ${asCriterion('fr-2.1')}`]);
+});
+
+test('FR-101.1 an id of a prefix the file never declares is ordinary text', () => {
+  const parsed = parseSpec(`# Verification
+
+## UTF-8 and SHA-256
+
+| FR-1.1 | T-1 |
+> FR-1.1 was narrowed
+* FR-1.1 is covered by T-1
+#### FR-2 notes
+SHA-256 is used.
+UTF-8 text, with a \`Verify:\` pointer named in passing, as in \`- FR-9.1 x Verify: auto\`.
+`);
+  assert.deepEqual(parsed.problems, []);
+  assert.deepEqual(parsed.requirements, []);
+  assert.deepEqual(afterOne('SHA-256 of the bytes, BR-2 aside, and see FR-9.\n<!-- FR-9.1 dropped -->'), []);
+});
+
+test('FR-101.1 a third-level heading that leads with an id is caught in a file that declares nothing', () => {
+  for (const [line, id] of [
+    ['### FR-2: Login', 'FR-2'],
+    ['### **FR-2** Login', 'FR-2'],
+    ['###FR-2 Login', 'FR-2'],
+    ['### [FR-2] Login', 'FR-2'],
+  ] as const) {
+    assert.deepEqual(formatProblems(parseSpec(`${line}\n`).problems), [`line 1: ${asRequirement(id)}`], line);
+  }
+});
+
+test('FR-101.1 a line with a Verify pointer that is not read as an AC is always a problem', () => {
+  assert.deepEqual(formatProblems(parseSpec('* FR-2.1 text Verify: auto\n').problems), [
+    `line 1: ${asCriterion('FR-2.1')}`,
+  ]);
+  for (const line of [
+    '- Login works. Verify: auto',
+    'Verify: auto',
+    '  **Verify:** manual',
+    '## Login Verify: auto',
+    '| Login | Verify: auto |',
+  ]) {
+    assert.deepEqual(formatProblems(parseSpec(`${line}\n`).problems), [`line 1: ${UNREAD_VERIFY}`], line);
+  }
+});
+
+test('FR-101.1 the prefix a mis-declared line names counts for the rest of the file', () => {
+  assert.deepEqual(formatProblems(parseSpec('## FR-2 Login\n* FR-2.1 text\n### FR-3: Out\n').problems), [
+    `line 1: ${asRequirement('FR-2')}`,
+    `line 2: ${asCriterion('FR-2.1')}`,
+    `line 3: ${asRequirement('FR-3')}`,
+  ]);
+});
+
+test('FR-101.1 only a real code fence hides lines', () => {
+  const dropped = ['line 4: ' + asCriterion('FR-1.2')];
+  // Four spaces make an indented block, not a fence.
+  const indented = parseSpec('### FR-1 One\n- FR-1.1 One. Verify: auto\n    ```\n* FR-1.2 Two. Verify: auto\n    ```\n');
+  assert.deepEqual(formatProblems(indented.problems).filter((problem) => problem.startsWith('line 4')), dropped);
+  // Backticks later on the line make it inline code, not a fence.
+  const inline = parseSpec('### FR-1 One\n- FR-1.1 One. Verify: auto\n``` x ``` y\n* FR-1.2 Two. Verify: auto\n```\n```\n');
+  assert.deepEqual(formatProblems(inline.problems).filter((problem) => problem.startsWith('line 4')), dropped);
+});
+
+test('FR-101.1 a fence closes only with its own mark, at least as long, and nothing after it', () => {
+  const parsed = parseSpec(`### FR-1 One
+- FR-1.1 One. Verify: auto
+\`\`\`\`md
+\`\`\`
+- FR-9.1 Example. Verify: auto
+~~~~
+\`\`\`\` not a closer
+\`\`\`\`
+
+- FR-1.2 Two. Verify: auto
+`);
+  assert.deepEqual(parsed.problems, []);
+  assert.deepEqual(parsed.requirements[0]?.acs.map((ac) => ac.id), ['FR-1.1', 'FR-1.2']);
+});
+
+test('FR-101.1 lines ended by a carriage return alone are still read one by one', () => {
+  const parsed = parseSpec('### FR-1 One\r- FR-1.1 One. Verify: auto\r');
+  assert.deepEqual(parsed.problems, []);
+  assert.deepEqual(parsed.requirements[0]?.acs.map((ac) => ac.id), ['FR-1.1']);
+});
+
+test('FR-101.1 a very long line of markup is read without stalling', () => {
+  const started = Date.now();
+  for (const piece of ['-', '> ', '<!--', '<a ', '`', '&a', '1.', 'a. ', '[x]', '*']) {
+    parseSpec(`### FR-1 One\n${piece.repeat(Math.floor(900_000 / piece.length))}\n`);
+  }
+  assert.ok(Date.now() - started < 10_000);
+});

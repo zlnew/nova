@@ -10,6 +10,12 @@
  *   `business-rule`;
  * - `- <REQ>.<k> <text> Verify: <pointer>(; <pointer>)*` is one AC of the requirement above it.
  *
+ * Nothing meant as a declaration is dropped in silence. A file declares the prefixes of its ids
+ * (`FR` in `FR-101`); a line that leads with an id of a declared prefix and is not in the one
+ * form is a problem, whatever punctuation or markup stands before the id. So are a third-level
+ * heading that leads with any id and a line with a `Verify:` marker, which also covers a file
+ * with no valid declaration at all. An id of an undeclared prefix, such as `UTF-8`, is prose.
+ *
  * A false positive is worse than a missed line here: the patterns are anchored, they contain no
  * nested repetition, and nothing is matched against the whole file at once, so reading an
  * owner's file cannot backtrack without bound.
@@ -33,16 +39,26 @@ const ACCEPTANCE_LINE = new RegExp(`^-[ \\t]+(${REQUIREMENT_ID})\\.([0-9]+)[ \\t
 const HEADING = /^(#{1,6})[ \t]+(.*)$/;
 /** `## Phase <n>`, written as a level-2 heading's text. */
 const PHASE_BODY = /^Phase[ \t]+([0-9]+)[ \t]*$/;
-/** The id a line means to declare, whether or not it uses the one form the grammar reads. */
-const DECLARED_TOKEN = /^([A-Z][A-Z0-9]*-[0-9]+)(?:\.([0-9]+))?(?=$|[^A-Za-z0-9-])/;
-/** Markup that can stand before an id and hide it: quotes, bullets, emphasis, code, boxes, cells. */
-const LEADING_MARKUP = /^(?:[ \t>*+_~`|#-]|\[[ xX]?\]|[0-9]+[.)])+/;
-/** An AC id at the very start of a line, once its markup is set aside. */
-const LEADING_AC_ID = /^([A-Z][A-Z0-9]*-[0-9]+\.[0-9]+)(?![A-Za-z0-9-])/;
-/** A list item, however it is marked and however deep it is indented. */
-const LIST_ITEM = /^([ \t]*)([-*+]|[0-9]+[.)])[ \t]+(.*)$/;
-/** The fence around a block of code, whose contents are an example rather than the grammar. */
-const FENCE = /^[ \t]*(```|~~~)/;
+/**
+ * The id a line leads with. Only what cannot be a word may stand before it: punctuation,
+ * spaces, a list number or letter, a checkbox.
+ */
+const LEADING_ID =
+  /^(?:\[[ xX]?\]|[0-9]+[.)]|[A-Za-z][.)](?=[ \t])|[^\p{L}\p{N}])*([A-Za-z][A-Za-z0-9]*)-([0-9]+)(?:\.([0-9]+))?(?![A-Za-z0-9-])/u;
+/** A third-level heading, the level requirements are declared at, however it is spaced. */
+const THIRD_LEVEL = /^[ \t]{0,3}###(?!#)/;
+/** An HTML tag; `<FR-1.1>` is not one, so it stays readable. */
+const HTML_TAG = /<\/?[A-Za-z][A-Za-z0-9]*(?:[ \t][^<>]*)?\/?>/g;
+const HTML_ENTITY = /&(?:[A-Za-z]+|#[0-9]+|#x[0-9A-Fa-f]+);/g;
+/** Marks that change how text looks, or cannot be seen, without changing what it says. */
+const INVISIBLE_MARKS = /[\\*_`~]|\p{Cf}/gu;
+/** The dashes a hyphen is easily replaced by. */
+const OTHER_DASHES = /[\u2010-\u2015\u2212]/g;
+const CODE_SPAN = /`[^`]*`/g;
+/** The Verify marker anywhere on a line, emphasised or not. */
+const VERIFY_NAMED = /(?:^|[^A-Za-z0-9])Verify[*_]{0,2}:/;
+/** A code fence: up to three spaces, then the mark and what follows it. */
+const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 /** The Verify marker and the pointers after it, on the AC's own line. */
 const VERIFY_MARK = /[ \t]Verify:[ \t]*(.*)$/;
 const MIDDLE_DOT = '·';
@@ -188,14 +204,115 @@ function declarationProblem(id: string, criterion: boolean): string {
     : `requirement ${id} must be declared by a "### ${id} <title> · <domain>" heading`;
 }
 
-/** The id a line means to declare, with the text after it, when it is written in no valid form. */
-function looseDeclaration(text: string): { readonly id: string; readonly criterion: boolean; readonly rest: string } | null {
-  const item = LIST_ITEM.exec(text);
-  const body = (item === null ? text.trimStart() : (item[3] as string)).trimStart();
-  const declared = DECLARED_TOKEN.exec(body);
-  if (declared === null) return null;
-  const id = declared[2] === undefined ? (declared[1] as string) : `${declared[1]}.${declared[2]}`;
-  return { id, criterion: declared[2] !== undefined, rest: body.slice((declared[0] as string).length) };
+/** The line without its closed HTML comments: what a comment holds is deliberately hidden. */
+function withoutComments(line: string): string {
+  let kept = '';
+  let from = 0;
+  for (;;) {
+    const start = line.indexOf('<!--', from);
+    if (start === -1) break;
+    const end = line.indexOf('-->', start + 4);
+    if (end === -1) break;
+    kept += `${line.slice(from, start)} `;
+    from = end + 3;
+  }
+  return kept + line.slice(from);
+}
+
+/** The line as a reader sees it, so that dressing an id up does not hide it. */
+function asSeen(line: string): string {
+  return withoutComments(line)
+    .normalize('NFKC')
+    .replace(HTML_TAG, ' ')
+    .replace(HTML_ENTITY, ' ')
+    .replace(INVISIBLE_MARKS, '')
+    .replace(OTHER_DASHES, '-');
+}
+
+interface LeadingId {
+  readonly id: string;
+  readonly prefix: string;
+  readonly criterion: boolean;
+  readonly rest: string;
+}
+
+function leadingId(seen: string): LeadingId | null {
+  const found = LEADING_ID.exec(seen);
+  if (found === null) return null;
+  const [matched, prefix, number, criterion] = found as unknown as [string, string, string, string | undefined];
+  const id = criterion === undefined ? `${prefix}-${number}` : `${prefix}-${number}.${criterion}`;
+  return { id, prefix: prefix.toUpperCase(), criterion: criterion !== undefined, rest: seen.slice(matched.length) };
+}
+
+/** Whether the line carries a Verify marker outside inline code, where it is only named. */
+function namesVerify(line: string): boolean {
+  return VERIFY_NAMED.test(line.replace(CODE_SPAN, ' '));
+}
+
+/**
+ * What a line that is not in the one form still means to declare: an id, an AC with no id
+ * (`'verify'`), or nothing (null).
+ */
+function meantToDeclare(line: string, prefixes: ReadonlySet<string>): LeadingId | 'verify' | null {
+  const seen = asSeen(line);
+  const lead = leadingId(seen);
+  const verify = namesVerify(line);
+  if (lead !== null && (verify || prefixes.has(lead.prefix) || THIRD_LEVEL.test(seen))) return lead;
+  return verify ? 'verify' : null;
+}
+
+function unreadProblem(unread: LeadingId | 'verify'): string {
+  return unread === 'verify'
+    ? 'this line has a Verify pointer but is not an AC line'
+    : declarationProblem(unread.id, unread.criterion);
+}
+
+interface Line {
+  readonly line: string;
+  readonly number: number;
+}
+
+/**
+ * The lines the grammar reads. A fenced block is an example the owner wrote, so nothing inside
+ * it is read; a fence that is never closed is reported, because it hides the rest of the file.
+ */
+function outsideFences(lines: readonly string[], bodyStart: number): { read: Line[]; unclosed: number | null } {
+  const read: Line[] = [];
+  let fence: string | null = null;
+  let openedAt = 0;
+
+  for (let index = bodyStart; index < lines.length; index += 1) {
+    const line = lines[index] as string;
+    const found = FENCE.exec(line);
+    const mark = found === null ? '' : (found[1] as string);
+    const after = found === null ? '' : (found[2] as string);
+    if (fence !== null) {
+      // Only the same mark, at least as long and with nothing after it, closes the block.
+      if (mark.startsWith(fence) && after.trim() === '') fence = null;
+      continue;
+    }
+    // Backticks later on the line make it inline code rather than a fence.
+    if (found !== null && !(mark.startsWith('`') && after.includes('`'))) {
+      fence = mark;
+      openedAt = index + 1;
+      continue;
+    }
+    read.push({ line, number: index + 1 });
+  }
+  return { read, unclosed: fence === null ? null : openedAt };
+}
+
+/** The id prefixes a file declares requirements and ACs with, in the one form or not. */
+function declaredPrefixes(read: readonly Line[]): Set<string> {
+  const prefixes = new Set<string>();
+  for (const { line } of read) {
+    const canonical = (REQUIREMENT_HEADING.exec(line) ?? ACCEPTANCE_LINE.exec(line))?.[1];
+    if (canonical !== undefined) prefixes.add(canonical.slice(0, canonical.indexOf('-')));
+    const seen = asSeen(line);
+    const lead = leadingId(seen);
+    if (lead !== null && (namesVerify(line) || THIRD_LEVEL.test(seen))) prefixes.add(lead.prefix);
+  }
+  return prefixes;
 }
 
 function closeRequirement(open: OpenRequirement, requirements: SpecRequirement[]): void {
@@ -226,7 +343,7 @@ export function parseSpec(text: string): ParsedSpec {
     };
   }
 
-  const lines = text.split(/\r?\n/);
+  const lines = text.split(/\r\n|\r|\n/);
   const front = readFrontMatter(lines, problems);
   const requirements: SpecRequirement[] = [];
   const requirementIds = new Map<string, number>();
@@ -239,25 +356,10 @@ export function parseSpec(text: string): ParsedSpec {
     open = null;
   };
 
-  let fence: string | null = null;
-  let fenceLine = 0;
+  const { read, unclosed } = outsideFences(lines, front.bodyStart);
+  const prefixes = declaredPrefixes(read);
 
-  for (let index = front.bodyStart; index < lines.length; index += 1) {
-    const line = lines[index] as string;
-    const number = index + 1;
-
-    // A fenced block is an example the owner wrote, so nothing inside it is read at all.
-    const fenceMark = FENCE.exec(line);
-    if (fence !== null) {
-      if (fenceMark !== null && fenceMark[1] === fence) fence = null;
-      continue;
-    }
-    if (fenceMark !== null) {
-      fence = fenceMark[1] as string;
-      fenceLine = number;
-      continue;
-    }
-
+  for (const { line, number } of read) {
     const heading = HEADING.exec(line);
     if (heading !== null) {
       const level = (heading[1] as string).length;
@@ -281,19 +383,18 @@ export function parseSpec(text: string): ParsedSpec {
         continue;
       }
 
-      // A heading that names an AC, or a third-level one that names a requirement, means to
-      // declare something; only the one form is read. Other headings are prose.
-      const loose = looseDeclaration(body);
-      if (loose !== null && (loose.criterion || level === 3)) {
-        problems.push({ line: number, message: declarationProblem(loose.id, loose.criterion) });
+      // A heading that still means to declare something is a problem. Others are prose.
+      const unread = meantToDeclare(line, prefixes);
+      if (unread !== null) {
+        problems.push({ line: number, message: unreadProblem(unread) });
         if (level <= 3) {
           close();
           // The requirement is kept, so its ACs are still read and nothing is dropped.
-          if (!loose.criterion) {
-            const title = loose.rest.replace(/^[:.\u2013\u2014\-\s]+/, '').trim();
-            if (title === '') problems.push({ line: number, message: `requirement ${loose.id} has no title` });
-            remember(requirementIds, loose.id, number, 'requirement', problems);
-            open = { id: loose.id, title, domain: null, phase, line: number, textLines: [], acs: [] };
+          if (unread !== 'verify' && !unread.criterion) {
+            const title = unread.rest.replace(/^[\]):.\u2013\u2014\-\s]+/, '').trim();
+            if (title === '') problems.push({ line: number, message: `requirement ${unread.id} has no title` });
+            remember(requirementIds, unread.id, number, 'requirement', problems);
+            open = { id: unread.id, title, domain: null, phase, line: number, textLines: [], acs: [] };
           }
         }
         continue;
@@ -339,15 +440,9 @@ export function parseSpec(text: string): ParsedSpec {
     }
 
     // A declaration written in another form is still a declaration, and it is never dropped.
-    // A bare requirement id in prose declares nothing; with a Verify pointer it was meant to.
-    const loose = looseDeclaration(line);
-    if (loose !== null && (loose.criterion || VERIFY_MARK.test(line))) {
-      problems.push({ line: number, message: declarationProblem(loose.id, loose.criterion) });
-      continue;
-    }
-    const hidden = LEADING_AC_ID.exec(line.replace(LEADING_MARKUP, ''));
-    if (hidden !== null) {
-      problems.push({ line: number, message: declarationProblem(hidden[1] as string, true) });
+    const unread = meantToDeclare(line, prefixes);
+    if (unread !== null) {
+      problems.push({ line: number, message: unreadProblem(unread) });
       continue;
     }
 
@@ -365,8 +460,8 @@ export function parseSpec(text: string): ParsedSpec {
     });
   }
   close();
-  if (fence !== null) {
-    problems.push({ line: fenceLine, message: 'this code fence is never closed, so nothing after it is read' });
+  if (unclosed !== null) {
+    problems.push({ line: unclosed, message: 'this code fence is never closed, so nothing after it is read' });
   }
 
   return { requirements, problems };
