@@ -4,8 +4,9 @@
  * Setting and changing happen only here, in an interactive terminal, and never leave the
  * machine: the two ends of the pipe are the owner's terminal and the service socket. A change
  * asks for the passphrase in force (FR-801.1). A forgotten one is reset by an owner decision
- * made in the same terminal (FR-801.2): the typed digest commits it, the lockout is cleared,
- * and only then is a new passphrase asked for, without the old one.
+ * made in the same terminal (FR-801.2): the typed digest commits it, then a new passphrase is
+ * asked for without the old one. Setting it is what clears the lockout; the decision alone
+ * changes nothing and expires.
  *
  * The new passphrase is typed twice, compared here, and sent to the service as the body of one
  * call. It is stored nowhere: the service derives a salted hash and keeps only that.
