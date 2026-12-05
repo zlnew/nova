@@ -48,7 +48,7 @@ function encode(value: unknown): string {
     case 'boolean':
       return value ? 'true' : 'false';
     case 'number':
-      if (!Number.isInteger(value)) {
+      if (!Number.isSafeInteger(value)) {
         throw new NovaError('INTERNAL', `canonical JSON accepts integers only, got ${String(value)}`);
       }
       return JSON.stringify(value);

@@ -148,7 +148,7 @@ CREATE TABLE tasks (
   lease_holder         TEXT,
   lease_expires_at     TEXT,
   pr_id                TEXT REFERENCES managed_prs(id),
-  landing              TEXT,
+  landing              TEXT CHECK (landing IN ('verified', 'unverified')),
   created_at           TEXT NOT NULL
 );
 

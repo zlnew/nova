@@ -54,7 +54,9 @@ describe('store/db', () => {
       synchronous: 'NORMAL',
       foreign_keys: 'ON',
       busy_timeout: 5000,
+      recursive_triggers: 'ON',
     });
+    assert.equal(Number(pragmaValue(db, 'recursive_triggers')), 1);
   });
 
   it('creates the state directory when it is missing', () => {

@@ -84,6 +84,13 @@ describe('core/canonical', () => {
     assert.equal(canonicalJson({ nested: { keep: undefined, stay: 1 } }), '{"nested":{"stay":1}}');
   });
 
+  it('rejects integers that cannot be written exactly', () => {
+    for (const value of [2 ** 53, 1e21, -(2 ** 53)]) {
+      assert.throws(() => canonicalJson(value), /integer/i, `rejects ${String(value)}`);
+    }
+    assert.equal(canonicalJson(Number.MAX_SAFE_INTEGER), '9007199254740991');
+  });
+
   it('accepts integers only', () => {
     assert.equal(canonicalJson(0), '0');
     assert.equal(canonicalJson(-12), '-12');

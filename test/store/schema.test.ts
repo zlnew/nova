@@ -404,6 +404,25 @@ describe('store/schema', () => {
     assert.equal(Number(kept.count), 1);
   });
 
+  it('refuses INSERT OR REPLACE over an existing evidence or event row', () => {
+    const evidence = db.prepare(
+      `INSERT OR REPLACE INTO evidence (id, run_id, gate, result, started_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    const event = db.prepare(
+      `INSERT OR REPLACE INTO events (seq, at, actor, route, type, subject, data_json, prev_hash, hash, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const rowEvidence = (result: string) => evidence.run('01JEVIDENCE00000000000002', ids.runId, 'checks', result, AT, AT);
+    const rowEvent = (hash: string) =>
+      event.run(2, AT, 'service', 'service', 'service.started', '', '{}', '0'.repeat(64), hash, AT);
+    rowEvidence('PASS');
+    rowEvent('b'.repeat(64));
+
+    assert.throws(() => rowEvidence('FAIL'), /append-only/i);
+    assert.throws(() => rowEvent('c'.repeat(64)), /append-only/i);
+  });
+
   it('enforces the documented CHECK constraints', () => {
     const rejected: Array<[string, () => unknown]> = [
       [

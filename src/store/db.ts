@@ -17,6 +17,8 @@ export const PRAGMA_SETTINGS = {
   synchronous: 'NORMAL',
   foreign_keys: 'ON',
   busy_timeout: 5000,
+  // Without it, REPLACE deletes the old row without firing the append-only triggers.
+  recursive_triggers: 'ON',
 } as const;
 
 /** Transaction nesting depth per connection; only the outer level is a real transaction. */
@@ -70,6 +72,7 @@ function applyPragmas(db: DatabaseSync): void {
   db.exec(`PRAGMA journal_mode = ${PRAGMA_SETTINGS.journal_mode};`);
   db.exec(`PRAGMA synchronous = ${PRAGMA_SETTINGS.synchronous};`);
   db.exec(`PRAGMA foreign_keys = ${PRAGMA_SETTINGS.foreign_keys};`);
+  db.exec(`PRAGMA recursive_triggers = ${PRAGMA_SETTINGS.recursive_triggers};`);
 }
 
 function assertKnownVersion(version: number): void {
