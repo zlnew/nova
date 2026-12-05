@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ensureBareClone, refreshClone } from '../../src/runner/clone.ts';
+import { ensureBareClone, refreshClone, restoreClone } from '../../src/runner/clone.ts';
 import { runPaths } from '../../src/runner/paths.ts';
 import { fixture } from './helpers.ts';
 
@@ -111,6 +111,174 @@ test('a clone left half-made is cleared away and made again', async () => {
     assert.equal(f.git(clone, ['rev-parse', '--is-bare-repository']).trim(), 'true');
     assert.equal(f.git(clone, ['remote', 'get-url', 'local']).trim(), f.repo.clone_path);
     assert.equal(f.git(clone, ['rev-parse', 'refs/heads/main']).trim(), f.rev('main'));
+  } finally {
+    f.dispose();
+  }
+});
+
+test('a check cut short by a stop leaves the clone where it is', async () => {
+  const f = fixture();
+  try {
+    const clone = await ensureBareClone({
+      clonesDir: f.layout.clones,
+      repoId: f.repo.id,
+      remoteUrl: f.repo.remote_url,
+      localPath: f.repo.clone_path,
+      env: f.env,
+    });
+    const refs = f.git(clone, ['rev-parse', 'refs/heads/main']).trim();
+
+    await assert.rejects(
+      ensureBareClone({
+        clonesDir: f.layout.clones,
+        repoId: f.repo.id,
+        remoteUrl: f.repo.remote_url,
+        localPath: f.repo.clone_path,
+        env: f.env,
+        signal: AbortSignal.abort(),
+      }),
+      /could not (check the clone|put)/,
+    );
+
+    assert.equal(existsSync(clone), true, 'a stopped check deletes nothing');
+    assert.equal(f.git(clone, ['rev-parse', 'refs/heads/main']).trim(), refs);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('a probe that gave no answer leaves the clone where it is', async () => {
+  const f = fixture();
+  try {
+    const clone = await ensureBareClone({
+      clonesDir: f.layout.clones,
+      repoId: f.repo.id,
+      remoteUrl: f.repo.remote_url,
+      localPath: f.repo.clone_path,
+      env: f.env,
+    });
+
+    // A git that answers everything but the probe, which hangs past the call's timeout: git
+    // never finished, so nothing is known about the folder.
+    const bin = join(f.root, 'bin-slow-probe');
+    mkdirSync(bin, { recursive: true });
+    const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    writeFileSync(
+      join(bin, 'git'),
+      `#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = "--is-bare-repository" ]; then sleep 5; exit 0; fi\ndone\nexec '${real}' "$@"\n`,
+      { mode: 0o755 },
+    );
+
+    await assert.rejects(
+      ensureBareClone({
+        clonesDir: f.layout.clones,
+        repoId: f.repo.id,
+        remoteUrl: f.repo.remote_url,
+        localPath: f.repo.clone_path,
+        env: { ...f.env, PATH: `${bin}:${f.env['PATH'] ?? ''}` },
+        timeoutMs: 300,
+      }),
+      /could not check the clone/,
+    );
+
+    assert.equal(existsSync(clone), true, 'a probe that gave no answer deletes nothing');
+  } finally {
+    f.dispose();
+  }
+});
+
+test('a run aborted while it waits for the clone deletes nothing', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+    const first = await f.run({ head, targetTip: tip });
+    assert.equal(first.failure, null);
+    const refs = f.git(f.bare(), ['rev-parse', 'refs/heads/main']).trim();
+
+    // A clone lock another run holds: this run waits, and the stop arrives while it waits.
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const blocking = {
+      withClone: async <T>(_clone: string, work: () => Promise<T>): Promise<T> => {
+        await held;
+        return work();
+      },
+    };
+    const control = new AbortController();
+    const pending = f.run({ head, targetTip: tip, deps: { locks: blocking, signal: control.signal } });
+    control.abort();
+    release();
+    const result = await pending;
+
+    assert.match(result.failure ?? '', /cancelled/);
+    assert.equal(result.merge, null);
+    assert.equal(existsSync(f.bare()), true, 'the clone survives a stop that arrives while waiting');
+    assert.equal(f.git(f.bare(), ['rev-parse', 'refs/heads/main']).trim(), refs);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('a file where the clone belongs is cleared away and the clone made', async () => {
+  const f = fixture();
+  try {
+    const clone = join(f.layout.clones, `${f.repo.id}.git`);
+    mkdirSync(f.layout.clones, { recursive: true });
+    writeFileSync(clone, 'not a clone\n');
+
+    const made = await ensureBareClone({
+      clonesDir: f.layout.clones,
+      repoId: f.repo.id,
+      remoteUrl: f.repo.remote_url,
+      localPath: f.repo.clone_path,
+      env: f.env,
+    });
+
+    assert.equal(made, clone);
+    assert.equal(f.git(clone, ['rev-parse', '--is-bare-repository']).trim(), 'true');
+    assert.equal(f.git(clone, ['rev-parse', 'refs/heads/main']).trim(), f.rev('main'));
+  } finally {
+    f.dispose();
+  }
+});
+
+test('a reset that fails leaves the clone settings as they were', async () => {
+  const f = fixture();
+  try {
+    const clone = await ensureBareClone({
+      clonesDir: f.layout.clones,
+      repoId: f.repo.id,
+      remoteUrl: f.repo.remote_url,
+      localPath: f.repo.clone_path,
+      env: f.env,
+    });
+    f.git(clone, ['config', 'nova.sentinel', 'kept']);
+
+    // A git that answers everything but writing the clone's new config.
+    const bin = join(f.root, 'bin-no-config-write');
+    mkdirSync(bin, { recursive: true });
+    const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase "$*" in *".nova-tmp"*) exit 1 ;; esac\nexec '${real}' "$@"\n`, {
+      mode: 0o755,
+    });
+
+    await assert.rejects(
+      restoreClone({
+        clone,
+        remoteUrl: f.repo.remote_url,
+        localPath: f.repo.clone_path,
+        env: { ...f.env, PATH: `${bin}:${f.env['PATH'] ?? ''}` },
+      }),
+      /could not put the config/,
+    );
+
+    // The settings the clone had are still there, and nothing half-written is left beside them.
+    assert.equal(f.git(clone, ['config', '--get', 'nova.sentinel']).trim(), 'kept');
+    assert.equal(f.git(clone, ['remote', 'get-url', 'origin']).trim(), f.repo.remote_url);
+    assert.equal(existsSync(join(clone, 'config.nova-tmp')), false);
   } finally {
     f.dispose();
   }

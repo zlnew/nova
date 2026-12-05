@@ -6,8 +6,17 @@
  * their own environment, in which no system or user config is read at all — a global
  * `core.fsmonitor`, `core.hooksPath` or `commit.gpgsign` cannot run a program, prompt for a
  * passphrase or hang the call — and the arguments turn off the second route to the same
- * programs: hooks, signing, and the askpass and credential programs. The config of the clone
- * itself stays in force, because nova wrote it.
+ * programs: hooks, signing, the askpass and credential programs, submodule recursion, and the
+ * user's attributes and excludes files. The clone's own config is read, because nova writes it
+ * — and a check running in a linked worktree can write it too, so the clone layer resets it to
+ * what nova writes before every phase, while the keys pinned here also hold for a write that
+ * lands between that reset and the call.
+ *
+ * What that leaves is a limit no amount of pinning closes: a check of a verification running at
+ * the same moment can write the clone between the reset and the call, and a value that is not
+ * pinned then still applies. The pinned keys are the ones that make git run a program; a check
+ * runs as the owner's user and can do anything that user can, which is outside what this layer
+ * can prevent.
  *
  * Calls that reach a remote are different, and are not run from here: they need the owner's
  * credentials, so they use the owner's own config (see the access layer).
@@ -33,6 +42,17 @@ export const GIT_HARDENED_ARGS: readonly string[] = [
   'commit.gpgsign=false',
   '-c',
   'core.fsmonitor=false',
+  // No attributes or excludes file of the user's: a check could plant one, and a tracked
+  // `.gitattributes` is enough for an owner's own rules.
+  '-c',
+  'core.attributesFile=/dev/null',
+  '-c',
+  'core.excludesFile=/dev/null',
+  // A fetch or a checkout never reaches into submodules, whose URLs are code from the content.
+  '-c',
+  'fetch.recurseSubmodules=false',
+  '-c',
+  'submodule.recurse=false',
   '-c',
   'core.askPass=',
   '-c',

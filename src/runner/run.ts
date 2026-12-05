@@ -8,18 +8,25 @@
  * no record — the caller stores the evidence and turns it into a verdict, and the checks of the
  * caller's own gates are not run here.
  *
- * The checkout exists for exactly as long as it is needed. The caller stores the evidence while
- * it is still there, because storing may read the merge result (the config in it, the diff of
- * it), and the checkout is then removed whatever happened — a conflict, a timeout, a check that
- * failed, an error while storing. A run that cannot even reach a merge result still reports its
- * cause, so the caller can record an undecided run rather than a missing one.
+ * The checkout is gone when the run returns, and it is never the place to read the result from:
+ * a check may have changed the worktree and its HEAD while it ran. What was judged is the merge
+ * commit — `merge.commit`, with `merge.tree` — and it is read back from `clone` by its sha, for
+ * example `git -C <clone> show <merge.commit>:nova.yaml` for the config the run ran under. That
+ * is why `store` is called before the cleanup: it receives the clone, the commits and the check
+ * results, everything needed to read the merge result afterwards, not the checkout.
+ *
+ * The checkout is removed whatever happened — a conflict, a timeout, a check that failed, an
+ * error while storing — and when it cannot be removed the caller is told why, so a folder a
+ * process the run could not stop keeps busy is reported rather than dropped quietly. A run that
+ * cannot even reach a merge result still reports its cause, so the caller can record an
+ * undecided run rather than a missing one.
  */
 import { existsSync, mkdirSync } from 'node:fs';
 import type { ConfigCheck } from '../config/model.ts';
 import type { StateLayout } from '../service/home.ts';
 import type { BlobStore } from '../store/blobs.ts';
 import { DEFAULT_LIMITS, runCheck, type CheckLimits } from './check.ts';
-import { ensureBareClone, refreshClone } from './clone.ts';
+import { ensureBareClone, refreshClone, restoreClone, type CloneRestoreOptions } from './clone.ts';
 import { removeRun } from './cleanup.ts';
 import { checkEnvironment } from './env.ts';
 import { cloneLocks, type CloneLocks } from './lock.ts';
@@ -62,7 +69,10 @@ export interface RunDeps {
   readonly layout: StateLayout;
   readonly blobs: BlobStore;
   readonly env: NodeJS.ProcessEnv;
-  /** Called once, while the checkout exists, with everything the run observed. */
+  /**
+   * Called once with everything the run observed, before the checkout is removed. Read the
+   * merge result from `evidence.clone` by `evidence.merge`'s sha, never from the checkout.
+   */
   readonly store: (evidence: RunEvidence) => void | Promise<void>;
   readonly signal?: AbortSignal | undefined;
   readonly graceMs?: number | undefined;
@@ -104,7 +114,17 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
   let failure: string | null = null;
   const ran: CheckEvidence[] = [];
   let cleaned = false;
+  let cleanupCause: string | null = null;
   let evidence: RunEvidence | null = null;
+
+  const identity = (): CloneRestoreOptions => ({
+    clone: clonePath,
+    remoteUrl: request.repo.remote_url,
+    localPath: request.repo.clone_path,
+    env: deps.env,
+    ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+    ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
+  });
 
   mkdirSync(paths.out, { recursive: true, mode: 0o700 });
 
@@ -116,6 +136,11 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
         // The git steps of one clone take turns with every other run of the same repository;
         // the checks then run beside each other in their own worktrees.
         const checked = await locks.withClone(clonePath, async () => {
+          // The stop may have arrived while this run waited for the clone: nothing is touched.
+          if (cancelled()) {
+            return { outcome: null, failure: 'cancelled while waiting for the clone' } as const;
+          }
+
           const clone = await ensureBareClone({
             clonesDir: deps.layout.clones,
             repoId,
@@ -126,6 +151,9 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
             ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
           });
 
+          // A check of an earlier run can write the clone's config; fetch and merge must not
+          // read what it wrote.
+          await restoreClone(identity());
           await refreshClone({
             clone,
             localPath: request.repo.clone_path,
@@ -136,6 +164,7 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
             ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
           });
 
+          await restoreClone(identity());
           return checkoutAndMerge({
             clone,
             worktree: paths.worktree,
@@ -181,6 +210,7 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
     evidence = {
       run_id: request.run_id,
       repo_id: repoId,
+      clone: clonePath,
       head,
       target_tip: targetTip,
       merge,
@@ -189,16 +219,25 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
       failure,
       checks: ran,
     };
-    // The caller reads what only the checkout holds, so this happens before the cleanup below.
+    // The caller stores the evidence before the cleanup, so a failure to clean still leaves the
+    // run recorded; what it reads of the merge result comes from the clone, by sha.
     await deps.store(evidence);
   } finally {
     // Whatever happened above — including the store throwing — the checkout does not outlive it.
     if (existsSync(paths.dir)) {
-      cleaned = (
-        await locks.withClone(clonePath, () =>
-          removeRun({ runDir: paths.dir, worktree: paths.worktree, clone: clonePath, env: deps.env }),
-        )
-      ).removed;
+      const leftover = await locks.withClone(clonePath, async () => {
+        if (existsSync(clonePath)) {
+          // A clone that cannot be put back is still a clone the run's folder must leave.
+          try {
+            await restoreClone(identity());
+          } catch {
+            // Removal goes ahead; the config is not read to empty a folder.
+          }
+        }
+        return removeRun({ runDir: paths.dir, worktree: paths.worktree, clone: clonePath, env: deps.env });
+      });
+      cleaned = leftover.removed;
+      cleanupCause = leftover.cause;
     } else {
       cleaned = true;
     }
@@ -208,6 +247,7 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
     return {
       run_id: request.run_id,
       repo_id: repoId,
+      clone: clonePath,
       head,
       target_tip: targetTip,
       merge,
@@ -216,7 +256,8 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
       failure: failure ?? 'the run produced no evidence',
       checks: ran,
       cleaned,
+      cleanup_cause: cleanupCause,
     };
   }
-  return { ...evidence, cleaned };
+  return { ...evidence, cleaned, cleanup_cause: cleanupCause };
 }

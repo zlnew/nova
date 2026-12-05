@@ -298,20 +298,26 @@ its command in one timeout. A check gets its declared variables, `PATH`, `HOME`,
 value is replaced by `***` before a byte is stored, even when a value was written in two parts.
 Exit 0 is PASS and any other exit is FAIL; a timeout, a command that cannot start and a
 cancellation are INCONCLUSIVE, never a pass. Either way the stop reaches the check's whole
-process group, SIGTERM first and SIGKILL ten seconds later, and nothing a check started
-outlives it.
+process group, SIGTERM first and SIGKILL ten seconds later, and nothing a check started in
+that group outlives it. A process a check puts in a session of its own — `setsid` — is not
+reached by that signal: it can outlive the run, and the run then reports the folder it could
+not remove instead of leaving it silently; the next start's recovery removes it once the
+process is gone.
 
-Logs and reports are stored as blobs, the evidence is handed over while the checkout still
-exists — a gate may need to read `nova.yaml` or the diff from it — and the worktree and
-`runs/<run-id>` are removed afterwards, whatever happened. A folder a check made read-only is
-made writable to empty it, and a link it made is removed without being followed. A stopping
-service cancels the run it was on; a crash leaves one folder per run, which the next start
-removes after pruning the clone's worktrees.
+Logs and reports are stored as blobs, the evidence is handed over before the cleanup, and the
+worktree and `runs/<run-id>` are removed afterwards, whatever happened. What was verified is
+read back from the merge commit by its sha — `git -C <clone> show <merge>:nova.yaml` — never
+from the checkout, which a check may have changed. A folder a check made read-only is made
+writable to empty it, and a link it made is removed without being followed. A stopping service
+cancels the run it was on; a crash leaves one folder per run, which the next start removes
+after pruning the clone's worktrees.
 
 Git calls made over a checkout read no user or system config and run no hook, no signing key
 and no configured filter, because a repository's content must not decide what Nova's own
-checkout and merge do. The calls that reach `origin` are the owner's: they use your SSH or
-credential setup with every prompt turned off.
+checkout and merge do. A check can reach the clone from its worktree, so before every phase
+Nova puts the clone's config back to what it writes and removes hooks, repository-local
+attributes and an alternates file. The calls that reach `origin` are the owner's: they use your
+SSH or credential setup with every prompt turned off.
 
 ## State directory
 

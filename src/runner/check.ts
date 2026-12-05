@@ -12,9 +12,13 @@
  * Whatever it printed is kept, masked and bounded, and the report it wrote is read only when
  * it is a plain file of a sane size: a link is never followed and a pipe is never waited on.
  *
- * A check may start something in the background. Nothing it starts outlives it and nothing it
- * leaves holding a pipe delays it: the whole group is killed when the command ends, and the
- * output pipes are dropped, so a stray child cannot keep the run waiting.
+ * A check may start something in the background. Nothing it starts in its own process group
+ * outlives it, and nothing it leaves holding a pipe delays it: the group is killed when the
+ * command ends, and the output pipes are dropped, so a stray child cannot keep the run waiting.
+ * A process that leaves the group — `setsid`, or a daemon that makes its own session — is out
+ * of reach of that kill. It can outlive the run, and if it keeps writing into the run's folder,
+ * the folder cannot be emptied: the run then says the checkout is still there and why, instead
+ * of pretending it went.
  */
 import { spawn } from 'node:child_process';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
@@ -75,9 +79,10 @@ function describeCode(code: number | null): string {
 /**
  * Runs one command of a check until it exits, the deadline passes, or the run is cancelled.
  *
- * The command is in its own process group, so one signal reaches everything it started. A stop
- * is SIGTERM first, then SIGKILL after the grace; the call then ends even if a child is holding
- * the pipes, because the pipes are dropped rather than read to the end.
+ * The command is in its own process group, so one signal reaches everything it started there. A
+ * stop is SIGTERM first, then SIGKILL after the grace; the call then ends even if a child is
+ * holding the pipes, because the pipes are dropped rather than read to the end. A child that
+ * moved itself to another session is not signalled: see the note above.
  */
 function runStep(command: string, input: CheckInput, deadline: number, log: OutputBuffer): Promise<StepOutcome> {
   if (input.signal?.aborted === true) return Promise.resolve({ kind: 'cancelled' });
@@ -121,7 +126,8 @@ function runStep(command: string, input: CheckInput, deadline: number, log: Outp
       if (killTimer !== null) clearTimeout(killTimer);
       if (fallback !== null) clearTimeout(fallback);
       input.signal?.removeEventListener('abort', onAbort);
-      // Nothing a check started survives it, and nothing it left behind keeps a pipe open.
+      // Nothing the check started in its group survives it, and nothing it left behind keeps a
+      // pipe open. A process that left the group is not reached; the run's folder reports it.
       killGroup('SIGKILL');
       child.stdout?.destroy();
       child.stderr?.destroy();

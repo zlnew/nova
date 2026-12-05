@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { ConfigCheck } from '../../src/config/model.ts';
+import type { CloneLocks } from '../../src/runner/lock.ts';
 import type { RunDeps, RunEvidence, RunResult, RunnerRepo } from '../../src/runner/run.ts';
 import { runVerification } from '../../src/runner/run.ts';
 import { resolveStateLayout, type StateLayout } from '../../src/service/home.ts';
@@ -47,6 +48,7 @@ export interface DepsOverrides {
   readonly limits?: { readonly outputBytes: number; readonly reportBytes: number } | undefined;
   readonly timeoutMs?: number | undefined;
   readonly store?: ((evidence: RunEvidence) => void | Promise<void>) | undefined;
+  readonly locks?: CloneLocks | undefined;
 }
 
 export interface RunOptions {
@@ -130,6 +132,7 @@ export function fixture(): Fixture {
       ...(overrides.graceMs === undefined ? {} : { graceMs: overrides.graceMs }),
       ...(overrides.limits === undefined ? {} : { limits: overrides.limits }),
       ...(overrides.timeoutMs === undefined ? {} : { timeoutMs: overrides.timeoutMs }),
+      ...(overrides.locks === undefined ? {} : { locks: overrides.locks }),
     }),
     run: (options) =>
       runVerification(

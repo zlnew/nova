@@ -63,6 +63,8 @@ export type MergeOutcome =
 export interface RunEvidence {
   readonly run_id: string;
   readonly repo_id: string;
+  /** The bare clone that holds the merge result, for reading it back by sha. */
+  readonly clone: string;
   readonly head: string;
   readonly target_tip: string;
   /** Null when the run never got as far as a merge result. */
@@ -77,4 +79,10 @@ export interface RunEvidence {
 /** The run, plus whether its checkout was taken away afterwards. */
 export interface RunResult extends RunEvidence {
   readonly cleaned: boolean;
+  /**
+   * Why the checkout is still there, or null when it is gone. A process the run could not stop
+   * keeping the folder busy is the usual reason; the caller reports it, and the next start's
+   * recovery removes the folder once that process is gone.
+   */
+  readonly cleanup_cause: string | null;
 }

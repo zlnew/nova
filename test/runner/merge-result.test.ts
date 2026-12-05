@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fixture, type Fixture } from './helpers.ts';
@@ -89,6 +90,26 @@ test('FR-402.1 a head equal to the target tip is its own merge result', async ()
     const result = await f.run({ head: tip, targetTip: tip });
     assert.equal(result.merge?.kind, 'head');
     assert.equal(result.merge?.commit, tip);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('what was verified is read from the merge commit by its sha, after the checkout is gone', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'nova.yaml': 'version: 1\nchecks: {}\n' }, 'a config on the head');
+    const tip = f.commit('main', 'main', { 'src/target.txt': 'target\n' }, 'target work');
+
+    const result = await f.run({ head, targetTip: tip });
+    const merge = merged(result);
+
+    // The caller reads the merge result out of the clone the run names, by the commit's sha,
+    // because a check may have changed the worktree and its HEAD.
+    assert.equal(result.clone, f.bare());
+    assert.equal(f.git(result.clone, ['show', `${merge.commit}:nova.yaml`]).trim(), 'version: 1\nchecks: {}');
+    assert.equal(f.git(result.clone, ['rev-parse', `${merge.commit}^{tree}`]).trim(), merge.tree);
+    assert.equal(existsSync(join(f.layout.runs, result.run_id, 'wt')), false);
   } finally {
     f.dispose();
   }

@@ -231,6 +231,50 @@ test('NFR-07.2 a folder that cannot be removed is reported, and the others are s
   }
 });
 
+test('a check that leaves a process in its own session is reported, not silently left', async () => {
+  const f = fixture();
+  const pidFile = join(f.root, 'escaped.pid');
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+
+    // The check starts a process in a session of its own, which the group kill cannot reach,
+    // and that process keeps the run's folder from being removed.
+    const escape = [
+      'echo report > "$NOVA_REPORT"',
+      'r="$(dirname "$(dirname "$(dirname "$NOVA_REPORT")")")"',
+      `printf '#!/bin/sh\\nchmod 500 "%s"\\necho $$ > "%s"\\nwhile :; do sleep 1; done\\n' "$r" '${pidFile}' > escape.sh`,
+      'chmod +x escape.sh',
+      'setsid ./escape.sh &',
+      'while [ -w "$r" ]; do sleep 0.01; done',
+      'echo escaped',
+    ].join('\n');
+
+    const result = await f.run({ head, targetTip: tip, checks: [check('unit', escape)] });
+    assert.equal(result.checks[0]?.result, 'PASS');
+
+    const pid = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
+    let alive = false;
+    try {
+      process.kill(pid, 0);
+      alive = true;
+    } catch {
+      alive = false;
+    }
+    assert.equal(alive, true, 'the check left a process its group kill cannot reach');
+
+    // The folder it kept unwritable is reported to the caller instead of being dropped quietly.
+    assert.equal(result.cleaned, false);
+    assert.match(result.cleanup_cause ?? '', /could not be removed/);
+    assert.equal(existsSync(join(f.layout.runs, result.run_id)), true);
+
+    process.kill(pid, 'SIGKILL');
+  } finally {
+    chmodSync(f.layout.runs, 0o700);
+    f.dispose();
+  }
+});
+
 test('a store step that fails still takes the checkout away', async () => {
   const f = fixture();
   try {
