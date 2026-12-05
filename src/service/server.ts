@@ -9,6 +9,8 @@ import { existsSync, unlinkSync } from 'node:fs';
 import type { Server } from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
 import { refusedError, serviceError, toNovaError } from '../core/errors.ts';
+import { BUILT_IN_DECISION_KINDS, createDecisionKinds, type DecisionKind } from '../decisions/kinds.ts';
+import { decisionHandlers } from '../decisions/ops.ts';
 import { openDatabase } from '../store/db.ts';
 import type { ServiceContext, ServiceInfo } from './context.ts';
 import { DEFAULT_SETTINGS, type ServiceSettings } from './settings.ts';
@@ -27,6 +29,11 @@ export interface StartServiceOptions {
   readonly version: string;
   readonly env?: NodeJS.ProcessEnv | undefined;
   readonly settings?: Partial<ServiceSettings>;
+  /**
+   * Decision kinds this service serves. Defaults to the ones this build ships; a test passes
+   * its own so a kind that only tests need is never reachable from a normal start.
+   */
+  readonly decisionKinds?: readonly DecisionKind[] | undefined;
   /**
    * Extra operations. A later feature registers its handlers here instead of touching the
    * transport; `service.status` is always present.
@@ -81,6 +88,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     const context: ServiceContext = { db, log, info };
     const ops = createOpRegistry({
       'service.status': (_request, ctx) => buildStatus(ctx.db, ctx.info),
+      ...decisionHandlers(createDecisionKinds(options.decisionKinds ?? BUILT_IN_DECISION_KINDS)),
     });
     for (const [op, handler] of Object.entries(options.handlers ?? {})) ops.register(op, handler);
 
