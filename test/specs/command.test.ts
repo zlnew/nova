@@ -6,7 +6,8 @@ import { test } from 'node:test';
 import { main } from '../../src/cli/run.ts';
 import { sha256Hex } from '../../src/core/canonical.ts';
 import { childEnv, runNova, sandbox, startService } from '../process/helpers.ts';
-import { cloneWithRemote, fakeSsh, pathWith, sandboxEnv } from '../registry/helpers.ts';
+import { appFake } from '../access/helpers.ts';
+import { cloneWithRemote } from '../registry/helpers.ts';
 import { SPEC_PATH, configText } from './helpers.ts';
 
 /** The program under test, run by Node with its types stripped. */
@@ -105,7 +106,7 @@ test('nova spec approve is an owner decision and refuses --json', async () => {
 
 test('the owner approves a spec file through the service and the terminal; until then nothing binds', async () => {
   const box = sandbox();
-  const env = sandboxEnv(box.root, { PATH: pathWith(fakeSsh(box.root)) });
+  const { fake, env } = await appFake(box.root, 'octocat');
   const workspaceDir = box.path('personal');
   mkdirSync(workspaceDir);
 
@@ -190,6 +191,7 @@ test('the owner approves a spec file through the service and the terminal; until
       await service.stop();
     }
   } finally {
+    await fake.close();
     box.dispose();
   }
 });

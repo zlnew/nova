@@ -41,10 +41,12 @@ const HEADING = /^(#{1,6})[ \t]+(.*)$/;
 const PHASE_BODY = /^Phase[ \t]+([0-9]+)[ \t]*$/;
 /**
  * The id a line leads with. Only what cannot be a word may stand before it: punctuation,
- * spaces, a list number or letter, a checkbox.
+ * spaces, a list number or letter, a ticked checkbox. No two branches may match the same
+ * text, or a line without an id costs twice as much for every further piece; an empty box is
+ * therefore left to the punctuation branch.
  */
 const LEADING_ID =
-  /^(?:\[[ xX]?\]|[0-9]+[.)]|[A-Za-z][.)](?=[ \t])|[^\p{L}\p{N}])*([A-Za-z][A-Za-z0-9]*)-([0-9]+)(?:\.([0-9]+))?(?![A-Za-z0-9-])/u;
+  /^(?:\[[xX]\]|[0-9]+[.)]|[A-Za-z][.)](?=[ \t])|[^\p{L}\p{N}])*([A-Za-z][A-Za-z0-9]*)-([0-9]+)(?:\.([0-9]+))?(?![A-Za-z0-9-])/u;
 /** A third-level heading, the level requirements are declared at, however it is spaced. */
 const THIRD_LEVEL = /^[ \t]{0,3}###(?!#)/;
 /** An HTML tag; `<FR-1.1>` is not one, so it stays readable. */
@@ -343,7 +345,9 @@ export function parseSpec(text: string): ParsedSpec {
     };
   }
 
-  const lines = text.split(/\r\n|\r|\n/);
+  // Every character the patterns' `.` cannot cross ends a line, so none of them can meet one
+  // and go back over a long line looking for another way through.
+  const lines = text.split(/\r\n|[\r\n\u2028\u2029]/);
   const front = readFrontMatter(lines, problems);
   const requirements: SpecRequirement[] = [];
   const requirementIds = new Map<string, number>();

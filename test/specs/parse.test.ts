@@ -443,3 +443,38 @@ test('FR-101.1 a very long line of markup is read without stalling', () => {
   }
   assert.ok(Date.now() - started < 10_000);
 });
+
+test('FR-101.1 a line of markup with no id costs no more than its length to read', () => {
+  // Each piece can be read as more than one run of punctuation if the patterns overlap, and
+  // then every further one doubles the work; thirty of them are enough to show it.
+  const pieces = ['[ ] ', '[]', '[x] ', '| [ ] ', '- [ ] ', '()', '> [ ]', '1. [ ] ', 'a. ', '`', '*_', '<a ', '<!--'];
+  const started = Date.now();
+  for (const piece of pieces) {
+    for (const lead of ['- ', '| ', '### ', '']) {
+      parseSpec(`### FR-1 One\n${lead}${piece.repeat(22)}todo\n`);
+    }
+  }
+  assert.ok(Date.now() - started < 5_000);
+});
+
+test('FR-101.1 a Unicode line separator ends a line, so nothing after it is swallowed', () => {
+  const parsed = parseSpec('### FR-1 One\n- FR-1.1 One. Verify: auto\u2028- FR-1.2 Two. Verify: auto\u2029');
+  assert.deepEqual(parsed.problems, []);
+  assert.deepEqual(parsed.requirements[0]?.acs.map((ac) => ac.id), ['FR-1.1', 'FR-1.2']);
+});
+
+test('FR-101.1 a long line holding a separator the patterns cannot cross is read without stalling', () => {
+  const started = Date.now();
+  for (const [lead, piece] of [
+    ['```', '`'],
+    ['~~~', '~'],
+    ['## ', ' '],
+    ['### FR-2 ', ' '],
+    ['- FR-1.1 ', ' '],
+    ['- FR-1.1 x Verify: ', ' '],
+    ['- FR-1.1 ', ' Verify:'],
+  ] as const) {
+    parseSpec(`### FR-1 One\n${lead}${piece.repeat(200_000 / piece.length)}\u2028x\n`);
+  }
+  assert.ok(Date.now() - started < 5_000);
+});
