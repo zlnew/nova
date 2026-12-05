@@ -21,6 +21,7 @@ import { createServiceLogger, type ServiceLogger } from './log.ts';
 import { createOpRegistry, type ServiceHandler } from './ops.ts';
 import { ensureStateDirectory, formatMode, secureSocket, SOCKET_MODE } from './permissions.ts';
 import { buildStatus } from './status.ts';
+import { registryOpHandlers } from '../registry/ops.ts';
 
 export interface StartServiceOptions {
   /** Defaults to the layout resolved from `env`. */
@@ -89,6 +90,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     const ops = createOpRegistry({
       'service.status': (_request, ctx) => buildStatus(ctx.db, ctx.info),
       ...decisionHandlers(createDecisionKinds(options.decisionKinds ?? BUILT_IN_DECISION_KINDS)),
+      ...registryOpHandlers,
     });
     for (const [op, handler] of Object.entries(options.handlers ?? {})) ops.register(op, handler);
 

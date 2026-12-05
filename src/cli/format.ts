@@ -25,6 +25,11 @@ export function detail(pairs: readonly (readonly [string, string | number | null
   return `${lines.join('\n')}\n`;
 }
 
+/** Ids are ULIDs; people read and type the first 8 characters. */
+export function shortId(id: string): string {
+  return id.slice(0, 8);
+}
+
 /** Human label for a nullable scalar. */
 export function orDash(value: string | number | null | undefined): string {
   if (value === null || value === undefined || value === '') return '-';

@@ -3,9 +3,9 @@
 A local control plane and system of record for coding agents: specifications, tasks,
 verification, evidence and merges are kept by Nova, not by an agent's chat.
 
-Status: in progress. The storage core and the service skeleton run: `nova serve` holds the
-state directory and answers `nova status` over its Unix socket. The commands that register
-repos, tasks, specs and verification arrive next.
+Status: in progress. The storage core, the service skeleton and the repo registry run:
+`nova serve` holds the state directory, `nova status` answers over its Unix socket, and
+workspaces, projects and repos can be registered. Tasks, specs and verification arrive next.
 
 ## Develop
 
@@ -37,6 +37,24 @@ every command exits 5 and writes nothing.
 
 Exit codes: `0` ok, `1` internal error, `2` usage, `3` not found, `4` refused, `5` service
 not running or already running, `6` owner decision refused.
+
+## Register a workspace
+
+A workspace is one folder you keep projects in. A project belongs to one workspace and
+gathers repos; a repo is your local clone with a GitHub `origin`. An SSH alias for
+github.com works, because `ssh -G` decides where a host really goes. Registration writes
+through the running service, and every change is recorded with its event.
+
+```sh
+node bin/nova.js workspace add ~/src/personal --name personal
+node bin/nova.js project add app --workspace personal
+node bin/nova.js repo add ~/src/personal/app --project app --account octocat
+node bin/nova.js repo show        # inside the clone: its repo, project and workspace
+node bin/nova.js init             # a starter nova.yaml in the current repo; exit 4 if one exists
+```
+
+A repo without a GitHub `origin` is refused, and a workspace holding projects cannot be
+removed.
 
 ## State directory
 
