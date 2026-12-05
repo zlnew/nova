@@ -17,7 +17,7 @@ import { decisionRefusedError, internalError, notFoundError, refusedError, usage
 import { appendEvent } from '../core/events.ts';
 import { withTx } from '../store/db.ts';
 import { ulid } from '../store/id.ts';
-import type { DecisionKinds, DecisionRoute, DecisionValues, ShownDecision } from './kinds.ts';
+import type { DecisionEnv, DecisionKinds, DecisionRoute, DecisionValues, ShownDecision } from './kinds.ts';
 
 /** How long a prepared challenge stays usable. */
 export const CHALLENGE_TTL_MS = 10 * 60 * 1000;
@@ -102,7 +102,12 @@ function subjectOf(subject: string): string {
  * Issues a challenge: what the owner will see, its digest, and when it stops being usable.
  * Nothing about the decision is written yet; only the challenge row is.
  */
-export function prepareDecision(kinds: DecisionKinds, db: DatabaseSync, request: PrepareRequest): PreparedChallenge {
+export function prepareDecision(
+  kinds: DecisionKinds,
+  db: DatabaseSync,
+  request: PrepareRequest,
+  env: DecisionEnv = {},
+): PreparedChallenge {
   const now = request.now ?? new Date();
   const kind = kinds.get(request.kind);
   if (kind === undefined) {
@@ -115,7 +120,7 @@ export function prepareDecision(kinds: DecisionKinds, db: DatabaseSync, request:
 
   const subject = subjectOf(request.subject);
   const input = objectOf(request.input ?? {}, 'input');
-  const shown = buildShown(kind.name, subject, kind.facts(db, subject, input));
+  const shown = buildShown(kind.name, subject, kind.facts(db, subject, input, env));
   const digest = shownDigest(shown);
   const expiresAt = new Date(now.getTime() + CHALLENGE_TTL_MS).toISOString();
   const id = ulid(now.getTime());
@@ -213,7 +218,12 @@ function assertTypedDigest(challenge: Challenge, request: CommitRequest): void {
  * Refusals all leave the challenge as it was, except a successful commit, which consumes it.
  * A refusal therefore costs the owner nothing but the attempt.
  */
-export function commitDecision(kinds: DecisionKinds, db: DatabaseSync, request: CommitRequest): CommittedPayload {
+export function commitDecision(
+  kinds: DecisionKinds,
+  db: DatabaseSync,
+  request: CommitRequest,
+  env: DecisionEnv = {},
+): CommittedPayload {
   const now = request.now ?? new Date();
   const route = routeOf(request.route);
 
@@ -250,7 +260,7 @@ export function commitDecision(kinds: DecisionKinds, db: DatabaseSync, request: 
     }
     if (route === 'terminal') assertTypedDigest(challenge, request);
 
-    const rebuilt = buildShown(kind.name, challenge.subject, kind.facts(tx, challenge.subject, challenge.input));
+    const rebuilt = buildShown(kind.name, challenge.subject, kind.facts(tx, challenge.subject, challenge.input, env));
     if (canonicalJson(rebuilt) !== canonicalJson(challenge.shown)) {
       throw decisionRefusedError(
         'What this decision showed has changed since the challenge was issued.',
@@ -278,16 +288,20 @@ export function commitDecision(kinds: DecisionKinds, db: DatabaseSync, request: 
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
     ).run(decisionId, kind.name, challenge.subject, route, challenge.digest, request.note ?? null, at);
 
-    kind.effect(tx, {
-      id: decisionId,
-      kind: kind.name,
-      subject: challenge.subject,
-      route,
-      digest: challenge.digest,
-      note: request.note,
-      facts: rebuilt.facts,
-      at: now,
-    });
+    kind.effect(
+      tx,
+      {
+        id: decisionId,
+        kind: kind.name,
+        subject: challenge.subject,
+        route,
+        digest: challenge.digest,
+        note: request.note,
+        facts: rebuilt.facts,
+        at: now,
+      },
+      env,
+    );
 
     appendEvent(tx, {
       actor: 'owner',

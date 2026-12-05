@@ -5,6 +5,7 @@
  * dispatcher, help and envelopes need no change. Nothing is registered before it works: a
  * command that is not in this list is a usage error, never a stub.
  */
+import { configModule } from './config.ts';
 import { initModule } from './init.ts';
 import { projectModule } from './project.ts';
 import { repoModule } from './repo.ts';
@@ -20,6 +21,7 @@ export const COMMAND_MODULES: readonly CommandModule[] = [
   projectModule,
   repoModule,
   initModule,
+  configModule,
 ];
 
 export function findModule(name: string): CommandModule | undefined {

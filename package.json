@@ -20,5 +20,8 @@
   },
   "bin": {
     "nova": "./bin/nova.js"
+  },
+  "dependencies": {
+    "yaml": "^2.9.1"
   }
 }

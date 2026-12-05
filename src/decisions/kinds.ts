@@ -16,10 +16,23 @@
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { internalError } from '../core/errors.ts';
+import type { BlobStore } from '../store/blobs.ts';
 import { isOpName } from '../service/ops.ts';
+import { configApproveKind } from '../config/kind.ts';
 
 /** An object of JSON values: what a shown document and an input are made of. */
 export type DecisionValues = Record<string, unknown>;
+
+/**
+ * What the machinery hands a kind beside the database: the durable store the service owns.
+ *
+ * A kind that only reads rows ignores it. A kind whose facts or effect need the approved
+ * bytes of a file takes `blobs`, and says so by refusing when it was called without one; the
+ * machinery never reaches for a directory itself.
+ */
+export interface DecisionEnv {
+  readonly blobs?: BlobStore | undefined;
+}
 
 /** How a decision was made. These are the only two routes. */
 export type DecisionRoute = 'ui' | 'terminal';
@@ -63,14 +76,14 @@ export interface DecisionKind {
    * Everything the owner is shown, rebuilt from the live database. Called at prepare and
    * again at commit; a difference between the two refuses the decision.
    */
-  facts(db: DatabaseSync, subject: string, input: DecisionValues): DecisionValues;
+  facts(db: DatabaseSync, subject: string, input: DecisionValues, env: DecisionEnv): DecisionValues;
   /**
    * Applies the decision. It is given the facts and never the prepare input, so it can act
    * only on what the owner was shown: put every value the effect needs into `facts`.
    * Runs in the commit transaction, after the decision row and before
    * its event; a throw leaves none of the three behind.
    */
-  effect(db: DatabaseSync, decision: CommittedDecision): void;
+  effect(db: DatabaseSync, decision: CommittedDecision, env: DecisionEnv): void;
 }
 
 export interface DecisionKinds {
@@ -115,4 +128,4 @@ export function createDecisionKinds(initial: readonly DecisionKind[] = []): Deci
  * The kinds a normal start serves. A kind is added here once the command that prepares it
  * exists; a kind that only tests need is passed to the service instead, never listed here.
  */
-export const BUILT_IN_DECISION_KINDS: readonly DecisionKind[] = [];
+export const BUILT_IN_DECISION_KINDS: readonly DecisionKind[] = [configApproveKind];
