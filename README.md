@@ -9,8 +9,8 @@ directory, `nova status` answers over its Unix socket, workspaces, projects and 
 registered, each checked for GitHub access, a repo's `nova.yaml` binds once the owner approves
 it, a spec file binds once they approve that too, each merge target's protection is read from
 GitHub and shown with its trust level, and a task is created, checked and moved through its
-states, claimed under a lease with a context package, noted and given back. Verification
-arrives next.
+states, claimed under a lease with a context package, noted and given back, and the same work is
+offered to an agent harness over MCP. Verification arrives next.
 
 ## Develop
 
@@ -237,6 +237,40 @@ refusal names the limit. Your own notes are not limited by that count.
 
 Every move out of IN_PROGRESS is still one transition of the state table: a release and an
 expiry each record one event, saying where the task went back to and why.
+
+## MCP
+
+`nova mcp` speaks MCP over stdin and stdout, and a harness such as Claude Code or pi starts it
+as a server. It holds no state of its own: every tool makes one call to the running service
+with `X-Nova-Client: mcp`, so it needs no database handle and every answer is the service's.
+Nothing but the protocol is written to stdout, and the process lives until the harness closes
+its input.
+
+```json
+{ "mcpServers": { "nova": { "command": "nova", "args": ["mcp"] } } }
+```
+
+The server offers exactly eight tools, all of them an agent's work and none of them an owner's:
+
+| Tool | Does |
+|---|---|
+| `nova_ready` | the tasks an agent may start: key, objective, requirement ids, target |
+| `nova_claim` | take a task; answers the lease id and the context package |
+| `nova_context` | the package again with the lease, which renews it |
+| `nova_note` | add a note with the lease you hold, for the next holder |
+| `nova_submit` | submit a commit for verification |
+| `nova_release` | give the task back |
+| `nova_status` | state, pull request, failures used and the last failed gates |
+| `nova_propose` | propose a task through the same validation `task create` uses |
+
+Each result is one text block holding the API envelope — `{ "ok": true, "data": … }` or
+`{ "ok": false, "error": { code, message, hint } }` — and a refusal sets `isError`, so an
+agent reads why and corrects itself instead of losing the session. An argument can fill the
+call's body but never choose a different operation, and no approval, cancellation, waiver or
+other owner decision is reachable here: the tool list is fixed and an unknown tool is refused.
+Every tool answers within ten seconds; a call that would reach a remote is bounded in the
+service too, so a client that gave up leaves no task half-created. With no service running
+every tool fails with `SERVICE` and writes nothing.
 
 ## State directory
 
