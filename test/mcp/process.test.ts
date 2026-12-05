@@ -125,20 +125,19 @@ test('FR-703.2 NFR-06.2 the eight agent tools answer over stdio, each within ten
     assert.equal(status['failures'], 0);
     assert.equal(status['last_failure'], null);
 
-    // The submission op does not exist yet: the tool is registered, its call is a clean
-    // refusal, and the task keeps the state it had.
+    // The tool is registered and answers: a commit nobody has is refused, with the task and
+    // the lease exactly as they were, so the rest of this flow still holds the task.
     const submit = await timed('nova_submit', () =>
       mcp.call('nova_submit', { task, lease_id: leaseId, commit: 'a'.repeat(40), summary: 'done' }),
     );
     assert.equal(submit.isError, true);
-    assert.equal(errorCodeOf(submit), 'USAGE');
+    assert.equal(errorCodeOf(submit), 'REFUSED');
     const submitError = payloadOf(submit)['error'] as Record<string, unknown>;
-    assert.equal(submitError['code'], 'USAGE');
-    const hint = String(submitError['hint'] ?? '');
-    assert.doesNotMatch(hint, /serves:/i, 'the hint names no operation of the service');
-    assert.ok(!hint.includes('task.claim'), 'the hint lists no operations');
+    assert.equal(submitError['code'], 'REFUSED');
+    assert.match(String(submitError['message']), /cannot be reached/i);
     const still = dataOf(await mcp.call('nova_status', { task }));
     assert.equal(still['state'], 'IN_PROGRESS');
+    assert.equal(still['pr'], null);
 
     const released = dataOf(await timed('nova_release', () => mcp.call('nova_release', { task, lease_id: leaseId })));
     assert.equal(released['state'], 'READY');

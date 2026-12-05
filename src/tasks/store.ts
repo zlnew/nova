@@ -96,6 +96,12 @@ export function findTask(db: DatabaseSync, key: string): TaskRow | undefined {
   return row === undefined ? undefined : taskOf(row as Record<string, unknown>);
 }
 
+/** One task by its row id, or undefined when no task has it. */
+export function findTaskById(db: DatabaseSync, id: string): TaskRow | undefined {
+  const row = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id);
+  return row === undefined ? undefined : taskOf(row as Record<string, unknown>);
+}
+
 /** One task by key, or a refusal naming it. */
 export function loadTask(db: DatabaseSync, key: string): TaskRow {
   const task = findTask(db, key);

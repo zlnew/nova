@@ -1,0 +1,602 @@
+/**
+ * The run queue: what is waiting to be verified, who is verifying it, and what a restart does
+ * with the rows an interrupted service left behind.
+ *
+ * A run is one row in `runs`, tied to the pull request whose head and target it is about. A
+ * submission queues one, in the same transaction that records the submission, and the service
+ * then returns: nothing waits for the checks here. The workers of this module take the queue in
+ * turn — as many as the service was started with — and take one run at a time per pull request,
+ * so two runs never judge the same head side by side. A newer head cancels a run that has not
+ * started yet; a run already going is left to finish and drops its own outcome when the head it
+ * judged is no longer the one on the pull request.
+ *
+ * Taking a run is one transaction with the task's move to VERIFYING and the approved config the
+ * run will use, so a claim either happens whole or not at all. The checks are read from the
+ * approved bytes, never from the working copy, and their digest is recorded before anything
+ * runs.
+ *
+ * A restart finds what a stop or a crash left: a run still marked running was cut short, so it
+ * becomes interrupted and its task returns to SUBMITTED; a task sitting in SUBMITTED with no
+ * run waiting for it gets one. Neither is done twice, and neither is done for a task that moved
+ * on by itself.
+ */
+import type { DatabaseSync } from 'node:sqlite';
+import { approvedConfig, approvedVersion } from '../config/approved.ts';
+import type { Config, ConfigCheck, ConfigProfile } from '../config/model.ts';
+import { matchRule, type RuleSelection } from '../config/rules.ts';
+import { internalError } from '../core/errors.ts';
+import type { DecisionEnv } from '../decisions/kinds.ts';
+import type { BlobStore } from '../store/blobs.ts';
+import { withTx } from '../store/db.ts';
+import { ulid } from '../store/id.ts';
+import type { StateLayout } from '../service/home.ts';
+import type { ServiceLogger } from '../service/log.ts';
+import { transition } from '../tasks/states.ts';
+import { findTaskById, type TaskRow } from '../tasks/store.ts';
+import { runVerification, type RunResult, type RunnerRepo } from './run.ts';
+import { finishRun, type FinishResult } from './evidence.ts';
+import type { CheckLimits } from './check.ts';
+
+/** Every state a run row can hold. */
+export type RunState = 'queued' | 'running' | 'done' | 'interrupted' | 'cancelled';
+
+/** One `runs` row, with the JSON column parsed. */
+export interface RunRow {
+  readonly id: string;
+  readonly pr_id: string;
+  readonly head: string;
+  readonly published: string | null;
+  /** The target tip the run judged; null until the run read it. */
+  readonly target_tip: string | null;
+  readonly merge_result: string | null;
+  readonly merge_tree: string | null;
+  readonly spec_digests: Readonly<Record<string, string>>;
+  readonly config_digest: string;
+  readonly state: RunState;
+  readonly outcome: string | null;
+  readonly created_at: string;
+}
+
+/** One `managed_prs` row. `number` is null until GitHub has given the pull request one. */
+export interface ManagedPrRow {
+  readonly id: string;
+  readonly repo_id: string;
+  readonly number: number | null;
+  readonly source: string;
+  readonly target: string;
+  readonly task_id: string | null;
+  readonly rule_index: number;
+  readonly merger: string;
+  readonly profile: string;
+  readonly method: string;
+  readonly state: string;
+  readonly head_sha: string | null;
+  readonly content_head: string | null;
+  readonly review_head: string | null;
+  readonly adopted: boolean;
+  readonly decision_id: string | null;
+  readonly created_at: string;
+}
+
+function text(value: unknown): string {
+  return value === null || value === undefined ? '' : String(value);
+}
+
+function optionalText(value: unknown): string | null {
+  return value === null || value === undefined ? null : String(value);
+}
+
+function digestsOf(value: unknown): Record<string, string> {
+  if (typeof value !== 'string' || value === '') return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw internalError('a run row holds spec digests that are not JSON', 'The store is damaged; restore it from a backup.');
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw internalError('a run row holds spec digests that are not an object', 'The store is damaged; restore it from a backup.');
+  }
+  const digests: Record<string, string> = {};
+  for (const [path, digest] of Object.entries(parsed as Record<string, unknown>)) digests[path] = String(digest);
+  return digests;
+}
+
+/** One stored run row as the shape every reader uses. */
+export function runOf(row: Record<string, unknown>): RunRow {
+  return {
+    id: text(row['id']),
+    pr_id: text(row['pr_id']),
+    head: text(row['head']),
+    published: optionalText(row['published']),
+    target_tip: optionalText(row['target_tip']),
+    merge_result: optionalText(row['merge_result']),
+    merge_tree: optionalText(row['merge_tree']),
+    spec_digests: digestsOf(row['spec_digests_json']),
+    config_digest: text(row['config_digest']),
+    state: text(row['state']) as RunState,
+    outcome: optionalText(row['outcome']),
+    created_at: text(row['created_at']),
+  };
+}
+
+/** One stored pull request row. */
+export function prOf(row: Record<string, unknown>): ManagedPrRow {
+  return {
+    id: text(row['id']),
+    repo_id: text(row['repo_id']),
+    number: row['number'] === null || row['number'] === undefined ? null : Number(row['number']),
+    source: text(row['source']),
+    target: text(row['target']),
+    task_id: optionalText(row['task_id']),
+    rule_index: Number(row['rule_index']),
+    merger: text(row['merger']),
+    profile: text(row['profile']),
+    method: text(row['method']),
+    state: text(row['state']),
+    head_sha: optionalText(row['head_sha']),
+    content_head: optionalText(row['content_head']),
+    review_head: optionalText(row['review_head']),
+    adopted: Number(row['adopted']) === 1,
+    decision_id: optionalText(row['decision_id']),
+    created_at: text(row['created_at']),
+  };
+}
+
+/** One run by id, or undefined. */
+export function findRun(db: DatabaseSync, id: string): RunRow | undefined {
+  const row = db.prepare('SELECT * FROM runs WHERE id = ?').get(id);
+  return row === undefined ? undefined : runOf(row as Record<string, unknown>);
+}
+
+/** One pull request by id, or undefined. */
+export function findManagedPr(db: DatabaseSync, id: string): ManagedPrRow | undefined {
+  const row = db.prepare('SELECT * FROM managed_prs WHERE id = ?').get(id);
+  return row === undefined ? undefined : prOf(row as Record<string, unknown>);
+}
+
+/** One repository as a run needs it, or a refusal when the row is gone. */
+function runnerRepo(db: DatabaseSync, repoId: string): RunnerRepo {
+  const row = db.prepare('SELECT id, local_path, remote_url FROM repos WHERE id = ?').get(repoId);
+  if (row === undefined) {
+    throw internalError(`a pull request points at repo ${repoId}, which does not exist`, 'The store is damaged.');
+  }
+  const record = row as Record<string, unknown>;
+  return { id: String(record['id']), clone_path: String(record['local_path']), remote_url: String(record['remote_url']) };
+}
+
+/** The digests of the spec versions approved for one repo, as a run records them. */
+export function specDigests(db: DatabaseSync, repoId: string): Record<string, string> {
+  const rows = db
+    .prepare("SELECT path, digest FROM spec_versions WHERE repo_id = ? AND status = 'approved' ORDER BY path")
+    .all(repoId) as Array<Record<string, unknown>>;
+  const digests: Record<string, string> = {};
+  for (const row of rows) digests[String(row['path'])] = String(row['digest']);
+  return digests;
+}
+
+export interface EnqueueInput {
+  readonly pr_id: string;
+  readonly head: string;
+  readonly config_digest: string;
+  readonly now: Date;
+}
+
+/**
+ * Queues one run for one pull request, and cancels the one that had not started yet.
+ *
+ * A pull request holds at most one waiting run: the newest head is the one worth verifying, so
+ * an older queued run is cancelled rather than left to run against a head nobody submitted any
+ * more. A run already running is not cancelled here; it drops its own outcome when it finds the
+ * head it judged is no longer the one on the pull request.
+ */
+export function enqueueRun(db: DatabaseSync, input: EnqueueInput): RunRow {
+  return withTx(db, (tx) => {
+    tx.prepare("UPDATE runs SET state = 'cancelled' WHERE pr_id = ? AND state = 'queued'").run(input.pr_id);
+    const id = ulid(input.now.getTime());
+    tx.prepare(
+      `INSERT INTO runs (id, pr_id, head, target_tip, spec_digests_json, config_digest, state, created_at)
+       VALUES (?, ?, ?, NULL, '{}', ?, 'queued', ?)`,
+    ).run(id, input.pr_id, input.head, input.config_digest, input.now.toISOString());
+    return findRun(tx, id) as RunRow;
+  });
+}
+
+/** Everything one claimed run needs, read inside the transaction that took it. */
+export interface ClaimedRun {
+  readonly run: RunRow;
+  readonly pr: ManagedPrRow;
+  readonly task: TaskRow;
+  readonly repo: RunnerRepo;
+  readonly config: Config;
+  /** The approved config version whose digest the run records. */
+  readonly config_digest: string;
+  readonly rule: RuleSelection;
+  readonly profile: ConfigProfile;
+  readonly checks: readonly ConfigCheck[];
+  readonly spec_digests: Readonly<Record<string, string>>;
+}
+
+export interface ClaimOptions {
+  readonly now: Date;
+  readonly env: DecisionEnv;
+}
+
+function cancelQueued(db: DatabaseSync, runId: string): void {
+  db.prepare("UPDATE runs SET state = 'cancelled' WHERE id = ? AND state = 'queued'").run(runId);
+}
+
+/**
+ * Takes the next run that may start, or answers null when nothing may.
+ *
+ * A run is taken only when no other run of the same pull request is running, its task is
+ * SUBMITTED, and the pull request still holds the head it was queued for. A queued run that no
+ * longer describes its pull request is cancelled and the next one is looked at, rather than
+ * judged against something it was not queued for. The task moves to VERIFYING, the approved
+ * config that binds now is recorded, and the run becomes running, all in one transaction.
+ */
+export function claimRun(db: DatabaseSync, options: ClaimOptions): ClaimedRun | null {
+  return withTx(db, (tx) => {
+    for (;;) {
+      const row = tx
+        .prepare(
+          `SELECT * FROM runs r
+            WHERE r.state = 'queued'
+              AND NOT EXISTS (SELECT 1 FROM runs o WHERE o.pr_id = r.pr_id AND o.state = 'running')
+            ORDER BY r.created_at, r.rowid LIMIT 1`,
+        )
+        .get();
+      if (row === undefined) return null;
+
+      const run = runOf(row as Record<string, unknown>);
+      const pr = findManagedPr(tx, run.pr_id);
+      if (pr === undefined) {
+        cancelQueued(tx, run.id);
+        continue;
+      }
+      const task = pr.task_id === null ? undefined : findTaskById(tx, pr.task_id);
+      if (task === undefined || task.state !== 'SUBMITTED' || pr.head_sha !== run.head) {
+        cancelQueued(tx, run.id);
+        continue;
+      }
+      const approved = approvedConfig(tx, options.env, pr.repo_id);
+      if (approved === undefined) {
+        cancelQueued(tx, run.id);
+        continue;
+      }
+      const rule = matchRule(approved.config, pr.source, pr.target);
+      const profile = approved.config.profiles[rule.profile];
+      if (profile === undefined) {
+        cancelQueued(tx, run.id);
+        continue;
+      }
+      const checks: ConfigCheck[] = [];
+      for (const name of profile.checks) {
+        const check = approved.config.checks[name];
+        if (check !== undefined) checks.push(check);
+      }
+      const digests = specDigests(tx, pr.repo_id);
+      const repo = runnerRepo(tx, pr.repo_id);
+
+      const written = tx
+        .prepare("UPDATE runs SET state = 'running', config_digest = ?, spec_digests_json = ? WHERE id = ? AND state = 'queued'")
+        .run(approved.version.digest, JSON.stringify(digests), run.id);
+      if (Number(written.changes) !== 1) continue;
+
+      tx.prepare("UPDATE managed_prs SET state = 'verifying', profile = ? WHERE id = ?").run(rule.profile, pr.id);
+      transition(tx, {
+        key: task.key,
+        to: 'VERIFYING',
+        by: 'service',
+        actor: 'service',
+        route: 'service',
+        now: options.now,
+        data: { run: run.id },
+      });
+
+      return {
+        run: { ...(findRun(tx, run.id) as RunRow) },
+        pr,
+        task,
+        repo,
+        config: approved.config,
+        config_digest: approved.version.digest,
+        rule,
+        profile,
+        checks,
+        spec_digests: digests,
+      };
+    }
+  });
+}
+
+export interface RunRecoveryOptions {
+  readonly env: DecisionEnv;
+  readonly now: Date;
+  /** Called for a run or task recovery could not settle; the rest is still recovered. */
+  readonly onProblem?: ((message: string) => void) | undefined;
+}
+
+export interface RunRecovery {
+  /** Runs that were running and are now interrupted. */
+  readonly interrupted: readonly string[];
+  /** Tasks that were SUBMITTED with nothing queued, and now have a run. */
+  readonly queued: readonly string[];
+}
+
+/**
+ * Settles what a stop or a crash left in the run rows.
+ *
+ * A run still marked running is one no process is working on any more: it becomes interrupted
+ * and its task goes back to SUBMITTED, because the outcome it would have had was never written.
+ * A task in SUBMITTED with no run waiting for it then gets one, which is also how an
+ * interrupted run is tried again — at the next start, or at the next poll cycle, never in a
+ * tight loop.
+ */
+export function recoverRuns(db: DatabaseSync, options: RunRecoveryOptions): RunRecovery {
+  const interrupted: string[] = [];
+  for (const row of db.prepare("SELECT * FROM runs WHERE state = 'running' ORDER BY created_at, rowid").all()) {
+    const run = runOf(row as Record<string, unknown>);
+    try {
+      withTx(db, (tx) => {
+        const written = tx.prepare("UPDATE runs SET state = 'interrupted' WHERE id = ? AND state = 'running'").run(run.id);
+        if (Number(written.changes) !== 1) return;
+        const pr = findManagedPr(tx, run.pr_id);
+        const task = pr?.task_id === null || pr?.task_id === undefined ? undefined : findTaskById(tx, pr.task_id);
+        if (task !== undefined && task.state === 'VERIFYING') {
+          transition(tx, {
+            key: task.key,
+            to: 'SUBMITTED',
+            by: 'service',
+            actor: 'service',
+            route: 'service',
+            now: options.now,
+            data: { reason: 'the run was cut short', run: run.id },
+          });
+        }
+        interrupted.push(run.id);
+      });
+    } catch (error) {
+      options.onProblem?.(`run ${run.id} could not be interrupted: ${causeOf(error)}`);
+    }
+  }
+
+  return { interrupted, queued: queueSubmittedTasks(db, options) };
+}
+
+/**
+ * Queues a run for every task that waits in SUBMITTED with nothing waiting for it.
+ *
+ * A task whose pull request has no head, or whose repo has no approved config, is left where
+ * it is: there is nothing to judge and nothing to judge it with, and a run that would fail the
+ * same way every cycle is worse than none.
+ */
+export function queueSubmittedTasks(db: DatabaseSync, options: RunRecoveryOptions): string[] {
+  const rows = db
+    .prepare(
+      `SELECT t.id AS id, t.key AS key, t.pr_id AS pr_id
+         FROM tasks t
+        WHERE t.state = 'SUBMITTED' AND t.pr_id IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM runs r JOIN managed_prs p ON p.id = r.pr_id
+             WHERE p.task_id = t.id AND r.state IN ('queued', 'running'))
+        ORDER BY t.key`,
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const queued: string[] = [];
+  for (const row of rows) {
+    const key = String(row['key']);
+    try {
+      const pr = findManagedPr(db, String(row['pr_id']));
+      if (pr === undefined || pr.head_sha === null) continue;
+      const approved = approvedVersion(db, pr.repo_id);
+      if (approved === undefined) continue;
+      withTx(db, (tx) => {
+        enqueueRun(tx, { pr_id: pr.id, head: pr.head_sha as string, config_digest: approved.digest, now: options.now });
+      });
+      queued.push(key);
+    } catch (error) {
+      options.onProblem?.(`task ${key} could not be queued: ${causeOf(error)}`);
+    }
+  }
+  return queued;
+}
+
+function causeOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** A promise the workers of the pool wait on, released when work arrives or the pool stops. */
+export interface RunSignal {
+  /** Releases every worker that is waiting now. */
+  wake(): void;
+  /** Waits until `timeoutMs` passes or someone wakes the signal. */
+  wait(timeoutMs: number): Promise<void>;
+}
+
+function createRunSignal(): RunSignal {
+  const waiting = new Set<() => void>();
+  return {
+    wake: () => {
+      for (const release of [...waiting]) release();
+      waiting.clear();
+    },
+    wait: (timeoutMs: number) =>
+      new Promise<void>((resolve) => {
+        let timer: NodeJS.Timeout | null = null;
+        const release = (): void => {
+          if (timer !== null) clearTimeout(timer);
+          waiting.delete(release);
+          resolve();
+        };
+        waiting.add(release);
+        timer = setTimeout(release, Math.max(1, timeoutMs));
+      }),
+  };
+}
+
+/** What a run pool reads and where its runs are kept. */
+export interface RunPoolOptions {
+  readonly db: DatabaseSync;
+  readonly log: ServiceLogger;
+  readonly layout: StateLayout;
+  readonly blobs: BlobStore;
+  readonly env: NodeJS.ProcessEnv;
+  /** How many runs may go at once. */
+  readonly parallel: number;
+  /** The approved bytes a run reads its config from. */
+  readonly decisions: DecisionEnv;
+  readonly now?: (() => Date) | undefined;
+  readonly graceMs?: number | undefined;
+  readonly limits?: CheckLimits | undefined;
+  readonly timeoutMs?: number | undefined;
+}
+
+export interface RunPool {
+  /** Wakes a worker: a run was queued. */
+  wake(): void;
+  start(): void;
+  /** Stops taking work, cancels what is running, and waits for it to settle. */
+  stop(): Promise<void>;
+}
+
+/** How long a worker waits for work before looking at the queue once more. */
+const IDLE_WAIT_MS = 1_000;
+
+/**
+ * The workers that judge the queue.
+ *
+ * One worker per `--parallel`, each taking one run at a time and none of them blocking the
+ * service: the database work happens in short transactions and the long work — git, checks —
+ * runs outside them, so an API call is answered while a run is going. Nothing a run does
+ * throws out of a worker; a queue that cannot be read is logged and tried again, and the
+ * service keeps serving.
+ */
+export function createRunPool(options: RunPoolOptions): RunPool {
+  const signal = createRunSignal();
+  const controller = new AbortController();
+  const workers: Promise<void>[] = [];
+  let started = false;
+
+  const readNow = (): Date => options.now?.() ?? new Date();
+
+  async function worker(): Promise<void> {
+    while (!controller.signal.aborted) {
+      let claimed: ClaimedRun | null = null;
+      try {
+        claimed = claimRun(options.db, { now: readNow(), env: options.decisions });
+      } catch (error) {
+        options.log.write({ level: 'error', event: 'run.claim_failed', cause: causeOf(error) });
+        await signal.wait(IDLE_WAIT_MS);
+        continue;
+      }
+      if (claimed === null) {
+        await signal.wait(IDLE_WAIT_MS);
+        continue;
+      }
+      await executeRun(options, signal, controller.signal, claimed);
+    }
+  }
+
+  return {
+    wake: () => signal.wake(),
+    start: () => {
+      if (started) return;
+      started = true;
+      for (let index = 0; index < Math.max(1, options.parallel); index += 1) workers.push(worker());
+    },
+    stop: async () => {
+      controller.abort();
+      // A worker waiting for work has to see the stop; a busy one ends its run first.
+      signal.wake();
+      await Promise.all(workers);
+      workers.length = 0;
+      started = false;
+    },
+  };
+}
+
+/**
+ * Runs one claimed run and settles it.
+ *
+ * The verdict is written by `finishRun` in one transaction; nothing before it writes evidence,
+ * so a run that a stop cancels, or that cannot reach a merge result, leaves no evidence behind.
+ */
+async function executeRun(
+  options: RunPoolOptions,
+  signal: RunSignal,
+  abort: AbortSignal,
+  claimed: ClaimedRun,
+): Promise<void> {
+  let result: RunResult | null = null;
+  try {
+    result = await runVerification(
+      {
+        run_id: claimed.run.id,
+        repo: claimed.repo,
+        head: claimed.run.head,
+        target: claimed.pr.target,
+        checks: claimed.checks,
+      },
+      {
+        layout: options.layout,
+        blobs: options.blobs,
+        env: options.env,
+        signal: abort,
+        // The evidence is settled below, in one transaction with the outcome, so the run has
+        // nothing to store itself.
+        store: () => undefined,
+        ...(options.graceMs === undefined ? {} : { graceMs: options.graceMs }),
+        ...(options.limits === undefined ? {} : { limits: options.limits }),
+        ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+      },
+    );
+  } catch (error) {
+    options.log.write({ level: 'error', event: 'run.failed', run: claimed.run.id, cause: causeOf(error) });
+    return;
+  }
+
+  let finished: FinishResult;
+  try {
+    finished = finishRun(options.db, {
+      run_id: claimed.run.id,
+      result,
+      config_digest: claimed.config_digest,
+      spec_digests: claimed.spec_digests,
+      owner_review: claimed.profile.owner_review,
+      now: options.now?.() ?? new Date(),
+      aborted: abort.aborted,
+    });
+  } catch (error) {
+    options.log.write({ level: 'error', event: 'run.settle_failed', run: claimed.run.id, cause: causeOf(error) });
+    signal.wake();
+    return;
+  }
+
+  if (result.cleaned === false) {
+    options.log.write({
+      level: 'warn',
+      event: 'run.checkout_left',
+      run: claimed.run.id,
+      cause: result.cleanup_cause ?? 'the checkout is still there',
+    });
+  }
+
+  switch (finished.kind) {
+    case 'done':
+      options.log.write({ level: 'info', event: 'run.finished', run: claimed.run.id, task: finished.task, outcome: finished.outcome });
+      break;
+    case 'requeued':
+      options.log.write({ level: 'info', event: 'run.requeued', run: claimed.run.id, task: finished.task });
+      break;
+    case 'interrupted':
+      options.log.write({ level: 'warn', event: 'run.interrupted', run: claimed.run.id, task: finished.task, cause: finished.cause });
+      break;
+    case 'dropped':
+      options.log.write({ level: 'info', event: 'run.dropped', run: claimed.run.id, reason: finished.reason });
+      break;
+  }
+  // A run that settles may have freed its pull request for the next one queued for it.
+  signal.wake();
+}

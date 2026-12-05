@@ -14,6 +14,7 @@ import { decisionHandlers, decisionListHandlers } from '../decisions/ops.ts';
 import { GitHubAccounts } from '../github/accounts.ts';
 import { sweepAccess } from '../registry/access.ts';
 import { passphraseHandlers } from '../ui/ops.ts';
+import { createBlobStore } from '../store/blobs.ts';
 import { openDatabase } from '../store/db.ts';
 import type { ServiceContext, ServiceInfo } from './context.ts';
 import { DEFAULT_SETTINGS, type ServiceSettings } from './settings.ts';
@@ -32,6 +33,8 @@ import { taskOpHandlers } from '../tasks/ops.ts';
 import { sweepExpiredLeases } from '../tasks/leases.ts';
 import { bareClones } from '../runner/clone.ts';
 import { recoverRuns } from '../runner/cleanup.ts';
+import { createRunPool, queueSubmittedTasks, recoverRuns as recoverRunRows, type RunPool } from '../runner/queue.ts';
+import type { DecisionEnv } from '../decisions/kinds.ts';
 
 export interface StartServiceOptions {
   /** Defaults to the layout resolved from `env`. */
@@ -98,6 +101,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
   let db: DatabaseSync | undefined;
   let server: Server | undefined;
   let ui: UiListener | undefined;
+  let runs: RunPool | undefined;
   let bound = false;
 
   try {
@@ -114,6 +118,21 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     // are told to forget the worktrees whose folders are gone.
     await recoverRunsAfterCrash(layout, log, options.env ?? process.env);
 
+    // The rows a crash left are settled before anything is bound: a run still marked running
+    // was cut short, and the task it was judging must be free for the next one.
+    const env = options.env ?? process.env;
+    const decisions: DecisionEnv = { blobs: createBlobStore(layout.blobs) };
+    const readNow = options.now ?? ((): Date => new Date());
+    const recovered = recoverRunRows(db, {
+      env: decisions,
+      now: readNow(),
+      onProblem: (cause) => log.write({ level: 'error', event: 'run.recovery_failed', cause }),
+    });
+    for (const run of recovered.interrupted) {
+      log.write({ level: 'warn', event: 'run.interrupted', run, cause: 'the service stopped during the run' });
+    }
+    for (const task of recovered.queued) log.write({ level: 'info', event: 'run.queued', task });
+
     const info: ServiceInfo = {
       version: options.version,
       pid: process.pid,
@@ -125,7 +144,18 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       settings,
     };
 
-    const context: ServiceContext = { db, log, info };
+    const pool = createRunPool({
+      db,
+      log,
+      layout,
+      blobs: createBlobStore(layout.blobs),
+      env,
+      parallel: settings.parallel,
+      decisions,
+      ...(options.now === undefined ? {} : { now: options.now }),
+    });
+    runs = pool;
+    const context: ServiceContext = { db, log, info, runs: pool };
     const kinds = createDecisionKinds(options.decisionKinds ?? BUILT_IN_DECISION_KINDS);
     const ops = createOpRegistry({
       'service.status': (_request, ctx) => buildStatus(ctx.db, ctx.info),
@@ -167,10 +197,10 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     // cancels the one running and waits for it before the database and the log close.
     //
     // A lease that ran out is put back on the same cycle, before the calls out: it is local
-    // work, it needs no timer of its own, and it cannot outlive the cycle that runs it.
-    const env = options.env ?? process.env;
+    // work, it needs no timer of its own, and it cannot outlive the cycle that runs it. A task
+    // left in SUBMITTED with nothing to judge is given a run on the same cycle, which is how an
+    // interrupted run is tried again.
     const store = db;
-    const readNow = options.now ?? ((): Date => new Date());
     const recheck = new AbortController();
     let sweep: Promise<void> = Promise.resolve();
     let inFlight = false;
@@ -179,7 +209,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       // rather than queued, so a slow host cannot pile checks up.
       if (inFlight || recheck.signal.aborted) return sweep;
       inFlight = true;
-      sweep = cycleRepos(store, log, env, recheck.signal, readNow).finally(() => {
+      sweep = cycleRepos(store, log, env, recheck.signal, readNow, decisions, pool).finally(() => {
         inFlight = false;
       });
       return sweep;
@@ -188,6 +218,9 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       void checkNow();
     }, pollIntervalOf(options));
     sweep = checkNow();
+    // The queue is worked after the socket answers, so a run never keeps a client from reaching
+    // the service, and a restart finds the queue before the first worker takes anything.
+    pool.start();
 
     const running: ServiceParts = {
       layout,
@@ -197,6 +230,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       guard,
       pid: info.pid,
       ui,
+      runs: pool,
       recheck,
       sweep: () => sweep,
       halt: () => clearInterval(timer),
@@ -213,6 +247,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       close: () => (closing ??= stop(running)),
     };
   } catch (error) {
+    if (runs !== undefined) await runs.stop().catch(() => undefined);
     if (ui !== undefined) await ui.close();
     if (server !== undefined) await closeServer(server);
     if (db !== undefined) {
@@ -285,10 +320,37 @@ async function cycleRepos(
   env: NodeJS.ProcessEnv,
   signal: AbortSignal,
   now: () => Date,
+  decisions: DecisionEnv,
+  runs: RunPool,
 ): Promise<void> {
   if (signal.aborted) return;
   sweepLeases(db, log, now());
+  queueMissingRuns(db, log, now(), decisions, runs);
   await recheckRepos(db, log, env, signal);
+}
+
+/**
+ * Gives every task waiting in SUBMITTED a run, once per cycle.
+ *
+ * A run that could not reach its merge result returns its task to SUBMITTED and writes nothing,
+ * so this is what tries it again — at the pace of the poll cycle, never in a tight loop.
+ */
+function queueMissingRuns(db: DatabaseSync, log: ServiceLogger, at: Date, decisions: DecisionEnv, runs: RunPool): void {
+  try {
+    const queued = queueSubmittedTasks(db, {
+      env: decisions,
+      now: at,
+      onProblem: (cause) => log.write({ level: 'error', event: 'run.queue_failed', cause }),
+    });
+    for (const task of queued) log.write({ level: 'info', event: 'run.queued', task });
+    if (queued.length > 0) runs.wake();
+  } catch (error) {
+    log.write({
+      level: 'error',
+      event: 'run.queue_failed',
+      cause: error instanceof Error ? error.message : String(error),
+    });
+  }
 }
 
 /**
@@ -371,6 +433,8 @@ interface ServiceParts {
   readonly guard: InstanceGuard;
   readonly pid: number;
   readonly ui: UiListener | undefined;
+  /** The workers judging queued runs; stopping them settles what they were doing. */
+  readonly runs: RunPool;
   /** Cancels the re-check that runs after a start. */
   readonly recheck: AbortController;
   /** Settles when that re-check has stopped, whatever it was doing. */
@@ -388,6 +452,10 @@ async function stop(parts: ServiceParts): Promise<void> {
   // calls outlives it. A check that a request started still ends at its own timeout.
   parts.halt();
   parts.recheck.abort();
+  // A run in progress is cancelled here rather than left to the next start: its check groups
+  // are killed, its task returns to SUBMITTED and its run goes back to the queue, with no
+  // evidence written for a judgement that never finished.
+  await parts.runs.stop();
   await parts.sweep();
 
   try {

@@ -173,7 +173,7 @@ function expiresAt(now: Date, hours: number): string {
  * The id must be the one on the task, the task must still be claimed, and the lease must still
  * be running: a lease that has run out is not a lease, whether or not the sweep has caught up.
  */
-function heldLease(db: DatabaseSync, key: string, leaseId: string, now: Date): TaskRow {
+export function requireHeldLease(db: DatabaseSync, key: string, leaseId: string, now: Date): TaskRow {
   const task = loadTask(db, key);
   if (task.state !== 'IN_PROGRESS' || task.lease_id === null || task.lease_expires_at === null) {
     throw refusedError(
@@ -268,7 +268,7 @@ export function claimTask(db: DatabaseSync, input: ClaimInput): Claimed {
 export function taskContext(db: DatabaseSync, input: LeaseInput): ContextPackage {
   const now = input.now ?? new Date();
   return withTx(db, (tx) => {
-    const task = heldLease(tx, input.key, input.lease_id, now);
+    const task = requireHeldLease(tx, input.key, input.lease_id, now);
     const expires = renew(tx, input.env, task, input.lease_id, now);
     const lease = { lease_id: input.lease_id, expires_at: expires };
     return contextPackage(tx, input.env, task, lease, now);
@@ -289,7 +289,7 @@ export function addNote(db: DatabaseSync, input: NoteInput): { note_id: string }
       task = loadTask(tx, input.key);
       author = 'owner';
     } else {
-      task = heldLease(tx, input.key, input.lease_id, now);
+      task = requireHeldLease(tx, input.key, input.lease_id, now);
       // The package carries every note of the task, so a holder may add only so many.
       const held = holderNotesOfTask(tx, task.id);
       if (held >= MAX_NOTES_PER_TASK) {
@@ -318,6 +318,23 @@ const CLEAR_LEASE = `UPDATE tasks SET prior_state = NULL, lease_id = NULL, lease
 
 /** The same clear, but only while the lease it read is still the one that has run out. */
 const CLEAR_LEASE_IF_DUE = `${CLEAR_LEASE} AND lease_expires_at <= ?`;
+
+/**
+ * Ends one lease on the task it was read from, inside the caller's transaction.
+ *
+ * A write that meets another lease is a refusal rather than a silent change: the caller read a
+ * lease that is no longer the one on the task, so whatever it was about to record is about a
+ * holder that is not there any more.
+ */
+export function clearLease(db: DatabaseSync, task: TaskRow, leaseId: string): void {
+  const written = db.prepare(CLEAR_LEASE).run(task.id, task.state, leaseId);
+  if (Number(written.changes) !== 1) {
+    throw conflictError(
+      `The lease on ${task.key} ended while it was being used.`,
+      'Read the task again with "nova task show", then claim it if it is free.',
+    );
+  }
+}
 
 /**
  * The state a release or an expiry returns the task to, and the transition that takes it.
@@ -376,7 +393,7 @@ function restore(
 export function releaseTask(db: DatabaseSync, input: ReleaseInput): { state: TaskState } {
   const now = input.now ?? new Date();
   return withTx(db, (tx) => {
-    const task = heldLease(tx, input.key, input.lease_id, now);
+    const task = requireHeldLease(tx, input.key, input.lease_id, now);
     const outcome = restore(tx, task, {
       by: 'agent',
       actor: `agent:${task.lease_holder ?? 'agent'}`,

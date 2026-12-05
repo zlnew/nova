@@ -12,12 +12,14 @@
  */
 import { refusedError, usageError } from '../core/errors.ts';
 import { envOf } from '../decisions/ops.ts';
+import { lastFailureOf } from '../runner/evidence.ts';
+import { layoutOf } from '../service/home.ts';
 import type { ServiceHandler, ServiceRequest } from '../service/ops.ts';
 import { createTask } from './create.ts';
 import { addNote, claimTask, releaseTask, taskContext } from './leases.ts';
-import { latestPackage } from './package.ts';
 import { listTasks, showTask } from './read.ts';
 import { loadTask } from './store.ts';
+import { submitTask } from './submit.ts';
 
 /**
  * How long a create an agent asked for may wait on the remote.
@@ -119,13 +121,14 @@ export const taskOpHandlers: Record<string, ServiceHandler> = {
     const body = bodyOf(request);
     const task = loadTask(context.db, requiredText(body, 'key', request.op));
     const shown = showTask(context.db, task.key);
-    const stored = latestPackage(context.db, envOf(context), task.id);
     return {
       key: task.key,
       state: shown.state,
       pr: shown.pr,
       failures: shown.failures,
-      last_failure: stored?.core.last_failure ?? null,
+      // Read from the stored evidence of the last failed run, never from a package: the
+      // summary is the one the service recorded when it judged the commit.
+      last_failure: lastFailureOf(context.db, task.id),
     };
   },
 
@@ -171,6 +174,28 @@ export const taskOpHandlers: Record<string, ServiceHandler> = {
       text: requiredText(body, 'text', request.op),
       env: envOf(context),
     });
+  },
+
+  'task.submit': async (request, context) => {
+    const body = bodyOf(request);
+    const submitted = await submitTask(context.db, {
+      key: requiredText(body, 'key', request.op),
+      lease_id: requiredText(body, 'lease_id', request.op),
+      commit: requiredText(body, 'commit', request.op),
+      summary: text(body, 'summary'),
+      route: routeOf(request),
+      env: envOf(context),
+      layout: layoutOf(context.info.home),
+      git: {
+        env: process.env,
+        ...(request.client === 'mcp' ? { timeoutMs: AGENT_REMOTE_TIMEOUT_MS } : {}),
+      },
+      ...(request.deadline === undefined ? {} : { deadline: request.deadline }),
+    });
+    // The run is queued and the caller is answered; the worker starts it now rather than at
+    // the next idle look at the queue.
+    context.runs?.wake();
+    return submitted;
   },
 
   'task.release': (request, context) => {

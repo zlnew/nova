@@ -216,6 +216,34 @@ export const taskModule: CommandModule = {
       },
     },
     {
+      verb: 'submit',
+      command: 'task.submit',
+      summary: 'Submit a commit for verification; the run happens after this returns',
+      usage: 'nova task submit <key> --lease <id> --commit <sha> [--summary <text>]',
+      positionals: ['key'],
+      flags: [
+        { name: 'lease', kind: 'string', placeholder: '<id>', description: 'The lease the claim gave you' },
+        { name: 'commit', kind: 'string', placeholder: '<sha>', description: 'The full commit id to verify' },
+        { name: 'summary', kind: 'string', placeholder: '<text>', description: 'What the work does, in one line' },
+      ],
+      examples: [
+        'nova task submit APP-12 --lease 3f2a91c0d4e5b60718293a4b5c6d7e8f --commit 4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+      ],
+      run: async (context) => {
+        const submitted = await callService<{ state: string }>(
+          'task.submit',
+          {
+            key: keyOf(context),
+            lease_id: requireFlag(context.args, 'lease', context.command),
+            commit: requireFlag(context.args, 'commit', context.command),
+            summary: context.args.get('summary'),
+          },
+          { env: context.env, cwd: context.cwd },
+        );
+        return { data: submitted, human: `submitted ${keyOf(context)}; verification is queued\n` };
+      },
+    },
+    {
       verb: 'note',
       command: 'task.note',
       summary: 'Add a note the next holder will read in the context package',
