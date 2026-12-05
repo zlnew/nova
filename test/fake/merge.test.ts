@@ -267,3 +267,19 @@ test('a push that does not carry the head leaves the pull open', async (t) => {
   assert.equal(pull.merged, false);
   assert.equal(repo.branches.get('develop'), 'base-two');
 });
+
+test('merging a head that is behind an unprotected target lands a tree of both sides', async (t) => {
+  const { fake, owner, repo } = await sandbox(t);
+  const pull = repo.pull({ head: 'feature/one' });
+  repo.branch('develop', 'base-two');
+  repo.commit({ sha: 'base-two', parents: ['base-one'], tree: 'tree-base-two' });
+
+  const reply = await call(fake, `${PULLS}/${pull.number}/merge`, {
+    token: owner,
+    method: 'PUT',
+    body: { sha: 'head-one', merge_method: 'merge' },
+  });
+  assert.equal(reply.status, 200);
+  const landed = repo.commits.get(repo.branches.get('develop') ?? '');
+  assert.match(landed?.tree ?? '', /^merge-of-/);
+});

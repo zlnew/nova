@@ -25,10 +25,13 @@ test('a pull request is created with its head, base and title', async (t) => {
   assert.equal(typeof pull.number, 'number');
 });
 
-test('a head may name its owner and the base defaults to the default branch', async (t) => {
+test('a head may name its owner, and a pull request without a base is refused', async (t) => {
   const { fake, owner } = await sandbox(t);
 
-  const reply = await call(fake, PULLS, { token: owner, body: { title: 'adopt', head: 'acme:feature/one' } });
+  const without = await call(fake, PULLS, { token: owner, body: { title: 'adopt', head: 'acme:feature/one' } });
+  assert.equal(without.status, 422);
+
+  const reply = await call(fake, PULLS, { token: owner, body: { title: 'adopt', head: 'acme:feature/one', base: 'develop' } });
   assert.equal(reply.status, 201);
   const pull = reply.json as PullBody;
   assert.equal(pull.head.ref, 'feature/one');
@@ -62,9 +65,9 @@ test('a head with nothing ahead of its base is refused', async (t) => {
 
 test('a second open pull request for the same head and base is refused', async (t) => {
   const { fake, owner } = await sandbox(t);
-  assert.equal((await call(fake, PULLS, { token: owner, body: { title: 'one', head: 'feature/one' } })).status, 201);
+  assert.equal((await call(fake, PULLS, { token: owner, body: { title: 'one', head: 'feature/one', base: 'develop' } })).status, 201);
 
-  const again = await call(fake, PULLS, { token: owner, body: { title: 'two', head: 'acme:feature/one' } });
+  const again = await call(fake, PULLS, { token: owner, body: { title: 'two', head: 'acme:feature/one', base: 'develop' } });
   assert.equal(again.status, 422);
   assert.equal((again.json as ErrorBody).message, 'Validation Failed');
 });

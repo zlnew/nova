@@ -170,3 +170,14 @@ test('posting a status without push access is refused', async (t) => {
   });
   assert.equal(reply.status, 403);
 });
+
+test('a status is accepted on a branch tip that was never recorded as a commit', async (t) => {
+  const { fake, owner, repo } = await sandbox(t);
+  repo.branch('topic', 'tip-only');
+
+  const reply = await call(fake, '/repos/acme/widgets/statuses/tip-only', {
+    token: owner,
+    body: { state: 'success', context: 'nova/verify' },
+  });
+  assert.equal(reply.status, 201);
+});

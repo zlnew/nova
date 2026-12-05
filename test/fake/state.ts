@@ -243,6 +243,8 @@ function createRepo(state: FakeState, options: RepoOptions): FakeRepo {
     rulesets: [],
 
     branch(ref, sha) {
+      // A branch tip is always a commit of the repository, so statuses are accepted on it.
+      if (!repo.commits.has(sha)) repo.commits.set(sha, { sha, parents: [], tree: treeOf(repo, sha) });
       repo.branches.set(ref, sha);
     },
 
@@ -345,7 +347,9 @@ function createRepo(state: FakeState, options: RepoOptions): FakeRepo {
       const tip = branchTip(repo, pull.base_ref);
       const head = headSha(repo, pull);
       const parents = method === 'merge' ? [tip, head] : [tip];
-      const commit = record(parents, treeOf(repo, head), `${method} ${pull.head_ref} into ${pull.base_ref}`);
+      // Only a head that contains the target lands its own tree.
+      const tree = isAncestor(repo, tip, head) ? treeOf(repo, head) : mergedTree(treeOf(repo, head), treeOf(repo, tip));
+      const commit = record(parents, tree, `${method} ${pull.head_ref} into ${pull.base_ref}`);
 
       repo.branches.set(pull.base_ref, commit.sha);
       pull.head_sha = head;

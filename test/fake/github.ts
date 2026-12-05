@@ -372,7 +372,11 @@ async function routePulls(
         ]);
         return;
       }
-      const given = typeof body['base'] === 'string' ? body['base'] : repo.default_branch;
+      const given = typeof body['base'] === 'string' ? body['base'] : '';
+      if (given === '') {
+        fail(422, MESSAGES.validationFailed, [{ resource: 'PullRequest', code: 'missing_field', field: 'base', message: 'base is required' }]);
+        return;
+      }
       const baseTip = repo.branches.get(given);
       if (baseTip === undefined) {
         fail(422, MESSAGES.validationFailed, [
