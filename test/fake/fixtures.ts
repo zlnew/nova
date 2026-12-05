@@ -339,7 +339,7 @@ export function branchBody(repo: FakeRepo, ref: string, root: string): BranchBod
 export function protectionBody(ref: string, classic: Protection, root: string): ProtectionBody {
   const protection = `${root}/branches/${ref}/protection`;
   const checks = `${protection}/required_status_checks`;
-  return {
+  const body: ProtectionBody = {
     url: protection,
     enabled: true,
     required_status_checks: {
@@ -356,6 +356,11 @@ export function protectionBody(ref: string, classic: Protection, root: string): 
     allow_force_pushes: { enabled: false },
     allow_deletions: { enabled: false },
   };
+  if (classic.omit_status_checks === true) {
+    // GitHub sends no `required_status_checks` key at all when the branch has none.
+    delete (body as Partial<ProtectionBody>).required_status_checks;
+  }
+  return body;
 }
 
 function ruleParameters(rule: RulesetRule): RuleParameters {

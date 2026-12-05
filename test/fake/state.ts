@@ -44,6 +44,11 @@ export interface Protection {
   required_contexts: string[];
   strict: boolean;
   enforce_admins: boolean;
+  /**
+   * Leaves `required_status_checks` out of the answer, as GitHub does for a branch that has
+   * no required status checks at all.
+   */
+  omit_status_checks?: boolean;
 }
 
 export interface StatusCheckRule {
@@ -257,6 +262,7 @@ function createRepo(state: FakeState, options: RepoOptions): FakeRepo {
         required_contexts: [...protection.required_contexts],
         strict: protection.strict,
         enforce_admins: protection.enforce_admins,
+        ...(protection.omit_status_checks === undefined ? {} : { omit_status_checks: protection.omit_status_checks }),
       });
     },
 

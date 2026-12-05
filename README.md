@@ -6,8 +6,9 @@ verification, evidence and merges are kept by Nova, not by an agent's chat.
 Status: in progress. The storage core, the service skeleton, the repo registry, config and
 spec approval and the web UI's decision page run: `nova serve` holds the state directory,
 `nova status` answers over its Unix socket, workspaces, projects and repos can be registered,
-each checked for GitHub access, a repo's `nova.yaml` binds once the owner approves it, and a
-spec file binds once they approve that too. Tasks and verification arrive next.
+each checked for GitHub access, a repo's `nova.yaml` binds once the owner approves it, a
+spec file binds once they approve that too, and each merge target's protection is read from
+GitHub and shown with its trust level. Tasks and verification arrive next.
 
 ## Develop
 
@@ -101,6 +102,29 @@ The account is the one `--account` names, or the only github.com account `gh` ho
 `gh` holds several, Nova refuses rather than guesses, and lists them. The token is kept in
 the service's memory, fetched again after a 401, and never written: not to the database, a
 log, an event or an error message.
+
+## Merge targets and trust
+
+Every branch an approved rule merges into is a target. Nova reads its protection from
+GitHub — classic branch protection and rulesets both — and stores the level with the reason
+that decided it:
+
+- **L1** — one source requires `nova/verify`, makes the branch be up to date, and cannot be
+  bypassed by the account: classic protection with `strict` and `enforce_admins`, or one
+  active ruleset with `strict_required_status_checks_policy` and
+  `current_user_can_bypass: "never"`.
+- **L0** — anything less, with its reason: `not protected`, `nova/verify not required`,
+  `not strict`, `admins bypass`, or `unreadable` and the cause. A protection that cannot be
+  read is L0 and never L1, and an account without `admin` cannot read classic protection at
+  all, so a target it reads is never L1.
+
+```sh
+node bin/nova.js target list    # level and reason per target; reads GitHub first
+```
+
+Reading is the only thing Nova does here: there is no call that changes a protection
+setting. A repo whose GitHub access failed is not asked at all, and the levels it last read
+stand; `nova status` shows those without asking again.
 
 Every repo is checked again at service start, and after `nova repo account` names a new one.
 

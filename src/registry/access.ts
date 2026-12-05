@@ -4,7 +4,9 @@
  * A repo whose git or API half cannot authenticate keeps its local work — claims, notes,
  * runs — and pauses every GitHub action: no push, status, pull request or merge. The row
  * says which half failed and why, `nova status` and the decision list show it, and the check
- * runs again at every service start, so a fixed token lifts the pause on its own.
+ * runs again at every service start, so a fixed token lifts the pause on its own. A pause also
+ * marks the repo's stored targets unreadable: a protection GitHub will not answer for is not
+ * a level the last good read may keep claiming.
  *
  * Every write here lands in one transaction with the event that records it.
  */
@@ -17,6 +19,7 @@ import {
   checkAccess,
   type AccessResult,
 } from '../github/access.ts';
+import { markTargetsUnreadable, pausedCause } from './targets.ts';
 import type { RepoRow } from './types.ts';
 
 /** Who caused a recorded change, how, and when. */
@@ -164,13 +167,24 @@ export function recordAccess(
     repo.rights_json === record.rights_json;
   if (same) return null;
   if (!writeAccess(db, repo, result, context)) return null;
-  return {
+  const updated: RepoRow = {
     ...repo,
     access: record.access,
     access_cause: record.access_cause,
     git_identity: record.git_identity,
     rights_json: record.rights_json,
   };
+  // A repo that just stopped answering has targets nothing can be read about any more. The
+  // pause is when their rows stop claiming a level, so `nova status` never repeats one a
+  // failed check made obsolete, and no target read has to run for it.
+  if (record.access !== 'ok') {
+    markTargetsUnreadable(db, repo.id, pausedCause(record.access_cause), {
+      actor: context.actor,
+      route: context.route,
+      ...(context.now === undefined ? {} : { now: context.now }),
+    });
+  }
+  return updated;
 }
 
 /** A stored repo row, as the access code reads it. */

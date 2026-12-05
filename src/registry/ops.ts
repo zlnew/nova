@@ -4,9 +4,12 @@
  * The CLI holds no database code, so every registration is one of these ops. A handler
  * validates the body, then calls the store, which writes the row and its event together.
  */
+import { join } from 'node:path';
 import { usageError } from '../core/errors.ts';
 import { GitHubAccounts } from '../github/accounts.ts';
+import { createBlobStore } from '../store/blobs.ts';
 import type { ServiceHandler, ServiceRequest } from '../service/ops.ts';
+import { refreshTargets } from './targets.ts';
 import {
   addProject,
   addRepo,
@@ -130,5 +133,20 @@ export const registryOpHandlers: Record<string, ServiceHandler> = {
   'repo.show': (request, context) => {
     const body = bodyOf(request);
     return resolveRepo(context.db, { ref: text(body, 'ref', request.op, false), cwd: cwdOf(body, request) });
+  },
+
+  // Reading the list reads each target's protection first, so what is shown is what GitHub
+  // enforces now: a rule the owner approved into a branch is the moment a target appears.
+  'target.list': (_request, context) => {
+    const env = process.env;
+    return refreshTargets(
+      context.db,
+      { env, accounts: new GitHubAccounts({ env }), blobs: createBlobStore(join(context.info.home, 'blobs')) },
+      {
+        actor: 'service',
+        route: 'service',
+        report: (note) => context.log.write({ level: 'warn', event: note.event, repo: note.repo, cause: note.cause }),
+      },
+    );
   },
 };
