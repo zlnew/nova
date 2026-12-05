@@ -10,9 +10,10 @@ registered, each checked for GitHub access, a repo's `nova.yaml` binds once the 
 it, a spec file binds once they approve that too, each merge target's protection is read from
 GitHub and shown with its trust level, and a task is created, checked and moved through its
 states, claimed under a lease with a context package, noted and given back, and the same work is
-offered to an agent harness over MCP. The verification runner makes a fresh checkout of a
-submitted head, builds the merge result, runs the profile's checks and hands the evidence on.
-Verification's runs, gates, statuses and merges arrive next.
+offered to an agent harness over MCP. A submitted commit is fetched into the service's clone,
+queued, judged by a verification worker — a fresh checkout of the head, the merge result, the
+profile's checks — and recorded as evidence that cannot change afterwards. The remaining gates,
+statuses, pushes and merges arrive next.
 
 ## Develop
 
@@ -210,6 +211,7 @@ node bin/nova.js task claim APP-12 --agent claude           # lease id and packa
 node bin/nova.js task context APP-12 --lease <id>           # the package again; renews the lease
 node bin/nova.js task note APP-12 --lease <id> "half done"  # the holder's note; renews too
 node bin/nova.js task note APP-12 "a remark from you"       # no lease: the owner's note
+node bin/nova.js task submit APP-12 --lease <id> --commit <sha> [--summary <text>]
 node bin/nova.js task release APP-12 --lease <id>           # give it back
 ```
 
@@ -318,6 +320,47 @@ checkout and merge do. A check can reach the clone from its worktree, so before 
 Nova puts the clone's config back to what it writes and removes hooks, repository-local
 attributes and an alternates file. The calls that reach `origin` are the owner's: they use your
 SSH or credential setup with every prompt turned off.
+
+## Submission and evidence
+
+`task submit` names the lease, one commit id and optionally a summary. The commit id must be a full
+object id — 40 or 64 hexadecimal characters — because a short id is ambiguous, a ref name is
+something else the caller meant to say, and a value starting with `-` would be an option to
+git. Nova fetches that commit into the repo's bare clone from your working copy, so a commit on
+no branch at all is reachable and nothing has to be pushed; a commit your copy does not hold is
+refused with the task and the lease exactly as they were.
+
+The lease is proven once before the fetch and again inside the transaction that records the
+submission, because a release or a fresh claim can happen while the fetch runs. A submission
+that names a lease its caller no longer holds writes nothing: no submission, no run, no state
+change. The write itself is one transaction — the pull request row, the submission, the end of
+the lease, the task's move to SUBMITTED and the run queued for it — and the call returns as
+soon as it commits. A caller that gave up before then, measured by the deadline it sent, leaves
+nothing half-made behind.
+
+Verification happens afterwards in the service's workers: as many as `--parallel`, one run per
+pull request at a time, with a newer head cancelling a run that has not started yet. Taking a
+run moves the task to VERIFYING and records the approved config it will use; the checks and
+their commands come from the approved `nova.yaml` only, never from the working copy. A check
+that fails, times out or cannot start fails the checks gate, and a merge that conflicts fails
+with its paths. Either sends the task back to CHANGES_REQUESTED; a run where every gate passed
+is VERIFIED, or REVIEW when the profile asks for the owner's review. A profile with no checks
+records NOT_RUN and cannot verify anything.
+
+The evidence of a run is written once, by the service: one row per gate and per check, holding
+the command, its exit code, the artifacts it left with their sha256, and the head, target tip,
+merge result, spec and config digests it was about. The schema refuses an update or a delete,
+and the columns of the run that say what was judged are frozen as soon as its evidence exists.
+The rows and the outcome commit together, or not at all: a run whose head, task or approved
+config moved while it ran drops its outcome instead of moving a task it no longer describes,
+and a run that could not reach a merge result returns its task to SUBMITTED with nothing
+recorded, so the next cycle or the next start tries again. A stopping service cancels the run
+it is on and puts it back in the queue with no evidence; a run still marked running at the next
+start is settled the same way.
+
+`nova_status` reports the state, the failure count and, when the last run failed, one summary
+per failing gate read from that run's evidence. The next claim's package carries the same
+`last_failure`, so a new holder starts from what was actually judged.
 
 ## State directory
 
