@@ -21,15 +21,14 @@ test('NFR-01.2 the state directory is created 0700 and the API socket is 0600', 
   }
 });
 
-test('NFR-01.2 a stale socket path looser than 0600 is replaced by a 0600 socket', async () => {
+test('NFR-01.2 a stale socket path carrying the socket mode is replaced by a 0600 socket', async () => {
   const box = sandbox();
   mkdirSync(box.home, { recursive: true, mode: 0o700 });
   chmodSync(box.home, 0o700);
   const socket = join(box.home, 'nova.sock');
   // A killed process leaves its socket path behind; a plain file stands in for one here.
-  writeFileSync(socket, 'stale', { mode: 0o666 });
-  chmodSync(socket, 0o666);
-  assert.equal(modeOf(socket), 0o666, 'the crashed listener left a loose path behind');
+  writeFileSync(socket, 'stale', { mode: 0o600 });
+  chmodSync(socket, 0o600);
 
   const service = await startService(box.home);
   try {
@@ -67,6 +66,44 @@ test('NFR-01.3 a state directory open to the group refuses the start', async () 
     const run = await runNova(box.home, ['serve']);
     assert.equal(run.code, 4, run.stderr);
     assert.match(run.stderr, /0770/);
+  } finally {
+    box.dispose();
+  }
+});
+
+test('NFR-01.3 a stale socket path looser than 0600 refuses the start and changes nothing', async () => {
+  const box = sandbox();
+  mkdirSync(box.home, { recursive: true, mode: 0o700 });
+  chmodSync(box.home, 0o700);
+  const socket = join(box.home, 'nova.sock');
+  writeFileSync(socket, 'stale', { mode: 0o666 });
+  chmodSync(socket, 0o666);
+  try {
+    const run = await runNova(box.home, ['serve']);
+    assert.equal(run.code, 4, run.stderr);
+    assert.match(run.stderr, /nova\.sock/);
+    assert.match(run.stderr, /0666/);
+    assert.match(run.stderr, /0600/);
+    assert.match(run.stderr, /chmod 600/);
+    assert.equal(modeOf(socket), 0o666, 'the loose path is left exactly as it was');
+    assert.ok(!existsSync(join(box.home, 'nova.db')), 'no database is opened');
+    assert.ok(!existsSync(join(box.home, 'log')), 'no log file is written');
+  } finally {
+    box.dispose();
+  }
+});
+
+test('NFR-01.3 a directory on the socket path refuses the start and names it', async () => {
+  const box = sandbox();
+  mkdirSync(box.home, { recursive: true, mode: 0o700 });
+  chmodSync(box.home, 0o700);
+  mkdirSync(join(box.home, 'nova.sock'));
+  try {
+    const run = await runNova(box.home, ['serve']);
+    assert.equal(run.code, 4, run.stderr);
+    assert.match(run.stderr, /nova\.sock/);
+    assert.match(run.stderr, /directory/);
+    assert.ok(!existsSync(join(box.home, 'nova.db')), 'no database is opened');
   } finally {
     box.dispose();
   }

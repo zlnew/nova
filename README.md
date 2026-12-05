@@ -46,9 +46,12 @@ not running or already running, `6` owner decision refused.
 |---|---|
 | `nova.db` | the database; only the service opens it |
 | `nova.sock` | the API socket, mode 0600 |
-| `nova.lock` | pid of the running service, so a second start exits 5 |
+| `nova.lock` | a small database the running service holds an OS lock on, so a second start exits 5 |
 | `log/service.log` | JSON lines, rotated at 10 MB keeping 3 files |
 | `blobs/`, `clones/`, `runs/` | reserved for content, clones and verification checkouts |
 
-The directory is created 0700. A service refuses to start when the directory is looser,
-because a state directory that was open may already have leaked.
+The directory is created 0700 and the socket is set 0600. A service refuses to start when
+the directory or a socket path left by an earlier run is looser than that, because a state
+directory that was open may already have leaked; a socket path with the right mode that
+nobody answers on is removed and replaced. The lock is released by the kernel when the
+process ends, however it ends, so a crash never leaves anything that blocks the next start.

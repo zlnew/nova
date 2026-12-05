@@ -5,7 +5,7 @@
  * Nothing is bound before the state directory is proven safe and this process is proven
  * alone, so a refused start leaves the state directory exactly as it found it.
  */
-import { existsSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, unlinkSync } from 'node:fs';
 import type { Server } from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
 import { refusedError, serviceError, toNovaError } from '../core/errors.ts';
@@ -14,7 +14,7 @@ import type { ServiceContext, ServiceInfo } from './context.ts';
 import { DEFAULT_SETTINGS, type ServiceSettings } from './settings.ts';
 import { resolveStateLayout, type StateLayout } from './home.ts';
 import { createApiServer } from './http.ts';
-import { claimInstance, type InstanceGuard } from './instance.ts';
+import { alreadyRunningError, claimInstance, inspectSocket, type InstanceGuard } from './instance.ts';
 import { createServiceLogger, type ServiceLogger } from './log.ts';
 import { createOpRegistry, type ServiceHandler } from './ops.ts';
 import { ensureStateDirectory, formatMode, secureSocket, SOCKET_MODE } from './permissions.ts';
@@ -49,21 +49,23 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
   const settings: ServiceSettings = { ...DEFAULT_SETTINGS, ...options.settings };
 
   ensureStateDirectory(layout.home);
+  // Nothing else is written until the socket path is proven replaceable, so a refused start
+  // leaves the state directory exactly as it found it.
+  await assertSocketReplaceable(layout);
+
   const log = createServiceLogger(layout.logFile);
-
-  let guard: InstanceGuard;
-  try {
-    guard = await claimInstance(layout);
-  } catch (error) {
-    log.close();
-    throw error;
-  }
-
+  let guard: InstanceGuard | undefined;
   let db: DatabaseSync | undefined;
   let server: Server | undefined;
   let bound = false;
 
   try {
+    guard = claimInstance(layout);
+    // Now that this process holds the lock, look at the path once more: another start may
+    // have bound a socket in the window between the check above and the lock.
+    await assertSocketReplaceable(layout);
+    removeStaleSocket(layout.socket);
+
     db = openDatabase(layout.database);
     const info: ServiceInfo = {
       version: options.version,
@@ -83,7 +85,6 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     for (const [op, handler] of Object.entries(options.handlers ?? {})) ops.register(op, handler);
 
     server = createApiServer({ ops, context });
-    removeSocketFile(layout.socket, log);
     await listen(server, layout.socket);
     bound = true;
     secureSocket(layout.socket);
@@ -118,9 +119,9 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       }
     }
     // Only a socket this process bound may be removed: another service may own the path.
-    if (bound) removeSocketFile(layout.socket);
+    if (bound) removeStaleSocket(layout.socket);
     log.close();
-    guard.release();
+    guard?.release();
     throw toNovaError(error);
   }
 }
@@ -154,7 +155,7 @@ async function stop(parts: ServiceParts): Promise<void> {
 
   parts.log.write({ level: 'info', event: 'service.stopped', pid: parts.pid });
   parts.log.close();
-  removeSocketFile(parts.layout.socket);
+  removeStaleSocket(parts.layout.socket);
   parts.guard.release();
 }
 
@@ -196,26 +197,39 @@ function closeServer(server: Server): Promise<void> {
 }
 
 /**
- * Clears a socket path nobody listens on.
+ * Refuses a start the socket path itself prohibits.
  *
- * A path looser than the socket mode is reported before it goes: the next listener sets its
- * own mode, but a loose path means another user could have talked to the service that left
- * it behind.
+ * A live listener means another service (exit 5). A path nobody listens on is debris: it is
+ * replaceable only when it carries the socket mode, because a looser path may have let
+ * another user talk to the service that left it behind.
  */
-function removeSocketFile(socketPath: string, log?: ServiceLogger): void {
+async function assertSocketReplaceable(layout: StateLayout): Promise<void> {
+  const inspection = await inspectSocket(layout.socket);
+
+  switch (inspection.state) {
+    case 'absent':
+      return;
+    case 'live':
+      throw alreadyRunningError(layout);
+    case 'blocked':
+      throw refusedError(
+        `The API socket path ${layout.socket} cannot be bound: ${inspection.cause}.`,
+        `Remove it and start the service again: rm -rf ${layout.socket}`,
+      );
+    case 'stale':
+      if (inspection.mode !== SOCKET_MODE) {
+        throw refusedError(
+          `The API socket ${layout.socket} has mode ${formatMode(inspection.mode)} and nobody answers on it; nova needs ${formatMode(SOCKET_MODE)}.`,
+          `Run "chmod 600 ${layout.socket}" and start again, or remove it if no service is running: rm -f ${layout.socket}`,
+        );
+      }
+  }
+}
+
+/** Clears a socket path nobody listens on; the caller already proved it replaceable. */
+function removeStaleSocket(socketPath: string): void {
   try {
-    if (!existsSync(socketPath)) return;
-    const mode = statSync(socketPath).mode & 0o7777;
-    if (log !== undefined && mode !== SOCKET_MODE) {
-      log.write({
-        level: 'warn',
-        event: 'socket.replaced',
-        path: socketPath,
-        mode: formatMode(mode),
-        expected: formatMode(SOCKET_MODE),
-      });
-    }
-    unlinkSync(socketPath);
+    if (existsSync(socketPath)) unlinkSync(socketPath);
   } catch {
     // Already gone, or owned by someone else.
   }

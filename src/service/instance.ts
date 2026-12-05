@@ -1,33 +1,47 @@
 /**
  * One service per machine.
  *
- * Before anything else is opened, a starting service asks the socket whether someone is
- * already serving this state directory. A live answer is a refusal; a socket file nobody
- * listens on is debris from a crash and is removed by the start. The lock file closes the
- * short window in which two starts could both see an absent socket, and a lock left by a
- * dead process is taken over.
+ * The lock is the operating system's, not a pid written to a file: `$NOVA_HOME/nova.lock` is a
+ * small SQLite database a write transaction is held on for the life of the service. The
+ * kernel releases it when the process ends, however it ends, so a crash never leaves a lock
+ * that blocks the next start and a stale file cannot be mistaken for a running service. The
+ * file itself stays on disk forever; only the lock lives and dies with the process.
+ *
+ * Before the lock, a starting service asks the socket whether someone already serves this
+ * state directory, so a running service is reported as running rather than as a locked file.
  */
-import { closeSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs';
+import { statSync, unlinkSync } from 'node:fs';
 import { connect } from 'node:net';
-import { serviceError, toNovaError } from '../core/errors.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { refusedError, serviceError } from '../core/errors.ts';
 import type { StateLayout } from './home.ts';
-import { STATE_FILE_MODE } from './permissions.ts';
 
+/** What the API socket path holds right now. */
+export type SocketInspection =
+  | { readonly state: 'absent' }
+  /** A process accepts connections on it. */
+  | { readonly state: 'live' }
+  /** A path nobody listens on, with the mode it carries. */
+  | { readonly state: 'stale'; readonly mode: number }
+  /** Something that cannot be a socket sits on the path. */
+  | { readonly state: 'blocked'; readonly cause: string };
+
+/** What an inspection without a live service looks like. */
 export type SocketProbe =
   | { readonly state: 'live' }
   | { readonly state: 'absent' }
   | { readonly state: 'unreachable'; readonly cause: string };
 
 export interface InstanceGuard {
-  readonly pid: number;
+  /** Releases the OS lock; the process must not serve anything after this. */
   release(): void;
 }
 
 /** How long a connect may take before the socket counts as live. */
 const PROBE_TIMEOUT_MS = 1_000;
-/** Attempts to win the lock while another start is in flight. */
-const LOCK_ATTEMPTS = 20;
-const LOCK_RETRY_MS = 50;
+
+const SQLITE_BUSY = 5;
+const SQLITE_NOT_A_DATABASE = 26;
 
 /**
  * Asks the socket whether a service listens on it.
@@ -63,75 +77,90 @@ export function probeSocket(socketPath: string, timeoutMs = PROBE_TIMEOUT_MS): P
   });
 }
 
-/** Claims the state directory for this process, or refuses with exit code 5. */
-export async function claimInstance(layout: StateLayout): Promise<InstanceGuard> {
-  let holder: number | undefined;
+/** Probes the socket and, when nobody answers, reads what the path is and its mode. */
+export async function inspectSocket(socketPath: string): Promise<SocketInspection> {
+  const probe = await probeSocket(socketPath);
+  if (probe.state === 'live') return { state: 'live' };
+  if (probe.state === 'unreachable') return { state: 'blocked', cause: probe.cause };
 
-  for (let attempt = 0; attempt < LOCK_ATTEMPTS; attempt += 1) {
-    const probe = await probeSocket(layout.socket);
-    if (probe.state === 'live') throw alreadyRunning(layout, holder);
-    if (probe.state === 'unreachable') {
-      throw serviceError(
-        `The API socket ${layout.socket} exists but cannot be reached (${probe.cause}).`,
-        `Remove it if no service is running: rm -f ${layout.socket}`,
-      );
-    }
-
-    try {
-      writeLock(layout.lock);
-      return guardOf(layout);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw toNovaError(error);
-    }
-
-    holder = readLockPid(layout.lock);
-    if (holder === undefined || !isAlive(holder)) {
-      removeFile(layout.lock);
-      continue;
-    }
-    if (holder === process.pid) throw alreadyRunning(layout, holder);
-    await delay(LOCK_RETRY_MS);
+  let stat;
+  try {
+    stat = statSync(socketPath);
+  } catch {
+    return { state: 'absent' };
   }
 
-  throw alreadyRunning(layout, holder);
+  if (stat.isDirectory()) return { state: 'blocked', cause: 'it is a directory' };
+  return { state: 'stale', mode: stat.mode & 0o7777 };
 }
 
-/** Message a second start sees; it names the running process when the lock does. */
-function alreadyRunning(layout: StateLayout, holder: number | undefined): Error {
-  const who = holder === undefined ? '' : ` (process ${holder})`;
+/**
+ * Takes the state directory for this process, or refuses with exit code 5.
+ *
+ * A second start fails immediately: the write lock cannot be taken while another connection
+ * holds it, whether that service is serving or still starting.
+ */
+export function claimInstance(layout: StateLayout): InstanceGuard {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(layout.lock);
+      db.exec('PRAGMA busy_timeout = 0;');
+      // IMMEDIATE, not EXCLUSIVE: EXCLUSIVE needs no other reader, so two starts that take it
+      // at the same moment both fail. The write lock is exclusive among writers and taken at
+      // once, and it is held until the connection closes.
+      db.exec('BEGIN IMMEDIATE;');
+      return guardOf(db);
+    } catch (error) {
+      try {
+        db?.close();
+      } catch {
+        // Never opened.
+      }
+
+      const sqlite = error as { errcode?: number; message?: string };
+      if (sqlite.errcode === SQLITE_BUSY) throw alreadyRunningError(layout);
+      if (sqlite.errcode === SQLITE_NOT_A_DATABASE && attempt === 0) {
+        // Debris, not a lock: nothing can be holding what is not a database.
+        removeFile(layout.lock);
+        continue;
+      }
+      throw refusedError(
+        `Cannot lock the state directory with ${layout.lock}: ${sqlite.message ?? String(error)}`,
+        `Check that ${layout.home} is writable, or remove ${layout.lock} and start again.`,
+      );
+    }
+  }
+
+  throw serviceError(`Cannot lock ${layout.lock}.`, `Check ${layout.home} and start again.`);
+}
+
+/** The message a second start sees. */
+export function alreadyRunningError(layout: StateLayout): Error {
   return serviceError(
-    `The nova service is already running for ${layout.home}${who}.`,
-    `It answers on ${layout.socket}. Stop it before starting another: one service per machine.`,
+    `The nova service is already running for ${layout.home}.`,
+    `Stop it before starting another: one service per machine. Its socket is ${layout.socket}.`,
   );
 }
 
-function writeLock(lockPath: string): void {
-  const fd = openSync(lockPath, 'wx', STATE_FILE_MODE);
-  try {
-    writeSync(fd, `${process.pid}\n`);
-  } finally {
-    closeSync(fd);
-  }
-}
-
-function readLockPid(lockPath: string): number | undefined {
-  try {
-    const text = readFileSync(lockPath, 'utf8').trim();
-    if (!/^\d+$/.test(text)) return undefined;
-    const pid = Number(text);
-    return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function isAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
-  }
+function guardOf(db: DatabaseSync): InstanceGuard {
+  let released = false;
+  return {
+    release: () => {
+      if (released) return;
+      released = true;
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // The transaction is already gone with the connection.
+      }
+      try {
+        db.close();
+      } catch {
+        // Already closed.
+      }
+    },
+  };
 }
 
 function removeFile(path: string): void {
@@ -140,20 +169,4 @@ function removeFile(path: string): void {
   } catch {
     // Already gone.
   }
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function guardOf(layout: StateLayout): InstanceGuard {
-  let released = false;
-  return {
-    pid: process.pid,
-    release: () => {
-      if (released) return;
-      released = true;
-      if (readLockPid(layout.lock) === process.pid) removeFile(layout.lock);
-    },
-  };
 }

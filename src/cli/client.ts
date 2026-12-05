@@ -54,6 +54,8 @@ function send(
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
   return new Promise((resolve, reject) => {
+    let timedOut = false;
+
     const call = request(
       {
         socketPath: socket,
@@ -75,8 +77,14 @@ function send(
       },
     );
 
+    call.on('timeout', () => {
+      // Without this the socket timeout only reports itself; the request would hang forever.
+      timedOut = true;
+      call.destroy(new Error('the request timed out'));
+    });
+
     call.on('error', (error: NodeJS.ErrnoException) => {
-      if (error.message === 'timeout') {
+      if (timedOut) {
         reject(
           serviceError(
             `The nova service for ${home} did not answer within ${timeoutMs} ms.`,

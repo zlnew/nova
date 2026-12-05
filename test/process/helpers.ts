@@ -94,58 +94,82 @@ export async function runNova(home: string, args: readonly string[], options: Ru
   }
 }
 
-export interface ServiceChild {
+export interface LaunchedServe {
   readonly child: ChildProcess;
-  readonly run: () => Promise<CliRun>;
+  /** The exit result once the process ended, otherwise `undefined`. */
+  exited(): CliRun | undefined;
+  /** Resolves when the process ends. */
+  readonly exit: Promise<CliRun>;
   stdout(): string;
   stderr(): string;
-  /** Sends a signal, or SIGTERM when none is given, and waits for the exit. */
-  stop(signal?: NodeJS.Signals): Promise<CliRun>;
 }
 
-function serviceCommand(home: string, options: RunOptions & { args?: readonly string[] }): {
-  child: ChildProcess;
-  output: { stdout(): string; stderr(): string };
-} {
+/** Spawns `nova serve` without waiting for it; the caller decides how to follow it. */
+export function launchServe(home: string, options: RunOptions & { args?: readonly string[] } = {}): LaunchedServe {
   const child = spawn(process.execPath, [CLI_ENTRY, 'serve', ...(options.args ?? [])], {
     cwd: options.cwd ?? dirname(home),
     env: childEnv(home, options.env),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  return { child, output: collect(child) };
-}
+  const output = collect(child);
 
-/** Starts `nova serve` and waits until it answers a status call on the socket. */
-export async function startService(home: string, options: RunOptions & { args?: readonly string[] } = {}): Promise<ServiceChild> {
-  const { child, output } = serviceCommand(home, options);
   const exit = exitOf(child).then((result) => ({ ...result, stdout: output.stdout(), stderr: output.stderr() }));
   let settled: CliRun | undefined;
   void exit.then((result) => {
     settled = result;
   });
 
-  const run = async (): Promise<CliRun> => {
-    const stopped = settled;
-    if (stopped !== undefined) return stopped;
-    throw new Error('the service is still running');
-  };
-
-  await waitFor(async () => {
-    if (settled !== undefined) {
-      throw new Error(`nova serve exited with ${settled.code}\n${settled.stderr}`);
-    }
-    const status = await runNova(home, ['status', '--json'], { env: options.env });
-    return status.code === 0;
-  }, options.timeoutMs ?? 20_000, 'nova serve to answer on its socket');
-
   return {
     child,
-    run,
+    exited: () => settled,
+    exit,
     stdout: output.stdout,
     stderr: output.stderr,
+  };
+}
+
+export interface ServiceChild {
+  readonly child: ChildProcess;
+  /** The exit result once the process ended. */
+  run(): Promise<CliRun>;
+  stdout(): string;
+  stderr(): string;
+  /** Sends a signal, or SIGTERM when none is given, and waits for the exit. */
+  stop(signal?: NodeJS.Signals): Promise<CliRun>;
+}
+
+/** Starts `nova serve` and waits until it answers a status call on the socket. */
+export async function startService(
+  home: string,
+  options: RunOptions & { args?: readonly string[] } = {},
+): Promise<ServiceChild> {
+  const launched = launchServe(home, options);
+
+  await waitFor(
+    async () => {
+      const stopped = launched.exited();
+      if (stopped !== undefined) {
+        throw new Error(`nova serve exited with ${stopped.code}\n${stopped.stderr}`);
+      }
+      const status = await runNova(home, ['status', '--json'], { env: options.env });
+      return status.code === 0;
+    },
+    options.timeoutMs ?? 20_000,
+    'nova serve to answer on its socket',
+  );
+
+  return {
+    child: launched.child,
+    run: async () => {
+      const stopped = launched.exited();
+      if (stopped !== undefined) return stopped;
+      throw new Error('the service is still running');
+    },
+    stdout: launched.stdout,
+    stderr: launched.stderr,
     stop: async (signal: NodeJS.Signals = 'SIGTERM') => {
-      if (settled === undefined) child.kill(signal);
-      return exit;
+      if (launched.exited() === undefined) launched.child.kill(signal);
+      return launched.exit;
     },
   };
 }
