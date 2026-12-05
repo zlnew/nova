@@ -17,6 +17,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { internalError } from '../core/errors.ts';
 import { isOpName } from '../service/ops.ts';
+import { configApproveKind } from '../config/kind.ts';
 
 /** An object of JSON values: what a shown document and an input are made of. */
 export type DecisionValues = Record<string, unknown>;
@@ -115,4 +116,4 @@ export function createDecisionKinds(initial: readonly DecisionKind[] = []): Deci
  * The kinds a normal start serves. A kind is added here once the command that prepares it
  * exists; a kind that only tests need is passed to the service instead, never listed here.
  */
-export const BUILT_IN_DECISION_KINDS: readonly DecisionKind[] = [];
+export const BUILT_IN_DECISION_KINDS: readonly DecisionKind[] = [configApproveKind];

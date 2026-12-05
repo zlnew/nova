@@ -3,9 +3,10 @@
 A local control plane and system of record for coding agents: specifications, tasks,
 verification, evidence and merges are kept by Nova, not by an agent's chat.
 
-Status: in progress. The storage core, the service skeleton and the repo registry run:
-`nova serve` holds the state directory, `nova status` answers over its Unix socket, and
-workspaces, projects and repos can be registered. Tasks, specs and verification arrive next.
+Status: in progress. The storage core, the service skeleton, the repo registry and config
+approval run: `nova serve` holds the state directory, `nova status` answers over its Unix
+socket, workspaces, projects and repos can be registered, and a repo's `nova.yaml` binds
+once the owner approves it in the terminal. Tasks, specs and verification arrive next.
 
 ## Develop
 
@@ -55,6 +56,34 @@ node bin/nova.js init             # a starter nova.yaml in the current repo; exi
 
 A repo without a GitHub `origin` is refused, and a workspace holding projects cannot be
 removed.
+
+## `nova.yaml`
+
+A repo's runs, gates and merges come from one file at the top of the clone, and only from a
+version of it the owner has approved. Nothing about branches, checks or profiles is built
+in: a branch name means what the file's rules say, and an empty `rules: []` means Nova
+merges nothing and every PR is the owner's to merge.
+
+```sh
+node bin/nova.js config diff      # the working copy against the approved version
+node bin/nova.js config show      # the bytes that bind now
+node bin/nova.js config approve   # an owner decision, in your terminal
+```
+
+`approve` prints the diff, the whole ordered rule list with its merger, profile and method,
+the GitHub account the repo runs as, and the git identity; then it asks for the digest it
+printed. It refuses without a terminal and under `--json`, because an envelope cannot show
+the decision or read the digest back. An approved version binds at once for every PR of the
+repo, and the previous version is superseded. Editing the file afterwards is a draft:
+`config show` and every run keep using the approved bytes until you approve again.
+
+A file that cannot be applied is refused as a whole, naming each problem with its line: an
+unknown key, an unknown profile or check name, a duplicate check name, a rule that names
+Nova without a method, or a value outside its range. `poll_seconds` accepts 15 to 900,
+`lease_hours` 1 to 72, `waiver_days` 1 to 90.
+
+`nova init` writes the smallest usable file: no checks, no rules, and one profile with an
+empty check list, so nothing verifies and nothing merges until you say what should.
 
 ## State directory
 
