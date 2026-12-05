@@ -254,3 +254,29 @@ test('a request without its fields is a usage error, not a refusal', () => {
     target.close();
   }
 });
+
+test('FR-802.1 an effect receives what was shown and nothing the owner did not see', () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const db = openDatabase(':memory:');
+  try {
+    const kinds = createDecisionKinds([
+      {
+        name: PROBE_KIND,
+        facts: (_db, subject) => ({ subject }),
+        effect: (_db, decision) => void seen.push({ ...decision }),
+      },
+    ]);
+    const challenge = prepareDecision(kinds, db, {
+      kind: PROBE_KIND,
+      subject: 'probe-subject',
+      input: { unshown: 'not in the facts' },
+      now: at(),
+    });
+    commitDecision(kinds, db, { challenge_id: challenge.challenge_id, route: 'terminal', typed: challenge.digest, now: at() });
+
+    assert.deepEqual(Object.keys(seen[0] ?? {}).sort(), ['at', 'digest', 'facts', 'id', 'kind', 'note', 'route', 'subject']);
+    assert.doesNotMatch(JSON.stringify(seen[0]), /not in the facts/);
+  } finally {
+    db.close();
+  }
+});

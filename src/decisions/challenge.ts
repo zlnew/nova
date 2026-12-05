@@ -286,7 +286,6 @@ export function commitDecision(kinds: DecisionKinds, db: DatabaseSync, request: 
       digest: challenge.digest,
       note: request.note,
       facts: rebuilt.facts,
-      input: challenge.input,
       at: now,
     });
 

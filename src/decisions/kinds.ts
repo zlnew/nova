@@ -47,8 +47,6 @@ export interface CommittedDecision {
   readonly digest: string;
   readonly note: string | undefined;
   readonly facts: DecisionValues;
-  /** The parameters the challenge was prepared with. */
-  readonly input: DecisionValues;
   /** When the commit happened. */
   readonly at: Date;
 }
@@ -67,7 +65,9 @@ export interface DecisionKind {
    */
   facts(db: DatabaseSync, subject: string, input: DecisionValues): DecisionValues;
   /**
-   * Applies the decision. Runs in the commit transaction, after the decision row and before
+   * Applies the decision. It is given the facts and never the prepare input, so it can act
+   * only on what the owner was shown: put every value the effect needs into `facts`.
+   * Runs in the commit transaction, after the decision row and before
    * its event; a throw leaves none of the three behind.
    */
   effect(db: DatabaseSync, decision: CommittedDecision): void;
