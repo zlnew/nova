@@ -11,6 +11,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { refusedError, serviceError, toNovaError } from '../core/errors.ts';
 import { BUILT_IN_DECISION_KINDS, createDecisionKinds, type DecisionKind } from '../decisions/kinds.ts';
 import { decisionHandlers } from '../decisions/ops.ts';
+import { passphraseHandlers } from '../ui/ops.ts';
 import { openDatabase } from '../store/db.ts';
 import type { ServiceContext, ServiceInfo } from './context.ts';
 import { DEFAULT_SETTINGS, type ServiceSettings } from './settings.ts';
@@ -88,11 +89,13 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     };
 
     const context: ServiceContext = { db, log, info };
+    const kinds = createDecisionKinds(options.decisionKinds ?? BUILT_IN_DECISION_KINDS);
     const ops = createOpRegistry({
       'service.status': (_request, ctx) => buildStatus(ctx.db, ctx.info),
-      ...decisionHandlers(createDecisionKinds(options.decisionKinds ?? BUILT_IN_DECISION_KINDS)),
+      ...decisionHandlers(kinds),
       ...registryOpHandlers,
       ...configOpHandlers,
+      ...passphraseHandlers(),
     });
     for (const [op, handler] of Object.entries(options.handlers ?? {})) ops.register(op, handler);
 
