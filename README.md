@@ -10,7 +10,9 @@ registered, each checked for GitHub access, a repo's `nova.yaml` binds once the 
 it, a spec file binds once they approve that too, each merge target's protection is read from
 GitHub and shown with its trust level, and a task is created, checked and moved through its
 states, claimed under a lease with a context package, noted and given back, and the same work is
-offered to an agent harness over MCP. Verification arrives next.
+offered to an agent harness over MCP. The verification runner makes a fresh checkout of a
+submitted head, builds the merge result, runs the profile's checks and hands the evidence on.
+Verification's runs, gates, statuses and merges arrive next.
 
 ## Develop
 
@@ -279,6 +281,38 @@ the request carries a deadline a second shorter than the client's own timeout: a
 would land after the caller gave up is refused instead, so a slow remote leaves no task
 half-created. With no service running every tool fails with `SERVICE` and writes nothing.
 
+## Verification runner
+
+A run starts from the repo's bare clone under `clones/<repo-id>.git` — created on first use,
+with the clone's URL as `origin` and your working copy as `local` — and fetches before it looks
+at anything. The head is checked out detached into `runs/<run-id>/wt`. When the head already
+contains the target's tip, it is the merge result; otherwise a merge commit is made with the
+head first and the tip second, by `Nova <nova@localhost>`, which is the shape GitHub's own
+"update branch" gives. A conflict is not a checkout to run in: the run reports every
+conflicting path and no check runs.
+
+The profile's checks then run in their declared order in that checkout, each with its setup and
+its command in one timeout. A check gets its declared variables, `PATH`, `HOME`, `LANG`,
+`TMPDIR` and the `NOVA_*` names — not the service's environment, so no token is passed on — and
+`NOVA_REPORT` names the file it may write. Output is kept bounded, and every non-empty declared
+value is replaced by `***` before a byte is stored, even when a value was written in two parts.
+Exit 0 is PASS and any other exit is FAIL; a timeout, a command that cannot start and a
+cancellation are INCONCLUSIVE, never a pass. Either way the stop reaches the check's whole
+process group, SIGTERM first and SIGKILL ten seconds later, and nothing a check started
+outlives it.
+
+Logs and reports are stored as blobs, the evidence is handed over while the checkout still
+exists — a gate may need to read `nova.yaml` or the diff from it — and the worktree and
+`runs/<run-id>` are removed afterwards, whatever happened. A folder a check made read-only is
+made writable to empty it, and a link it made is removed without being followed. A stopping
+service cancels the run it was on; a crash leaves one folder per run, which the next start
+removes after pruning the clone's worktrees.
+
+Git calls made over a checkout read no user or system config and run no hook, no signing key
+and no configured filter, because a repository's content must not decide what Nova's own
+checkout and merge do. The calls that reach `origin` are the owner's: they use your SSH or
+credential setup with every prompt turned off.
+
 ## State directory
 
 `$NOVA_HOME`, default `${XDG_DATA_HOME:-~/.local/share}/nova`:
@@ -289,7 +323,9 @@ half-created. With no service running every tool fails with `SERVICE` and writes
 | `nova.sock` | the API socket, mode 0600 |
 | `nova.lock` | a small database the running service holds an OS lock on, so a second start exits 5 |
 | `log/service.log` | JSON lines, rotated at 10 MB keeping 3 files |
-| `blobs/`, `clones/`, `runs/` | reserved for content, clones and verification checkouts |
+| `blobs/sha256/ab/<hex>` | content-addressed bytes: approved configs and specs, packages, logs, reports |
+| `clones/<repo-id>.git` | one bare clone per repo: `origin` is the clone's URL, `local` your working copy |
+| `runs/<run-id>/wt`, `out` | one run's checkout and check outputs; removed once its evidence is stored |
 
 A test build reads `NOVA_GITHUB_API` only when `NOVA_TEST=1`, and then only a loopback URL, so
 the suite never calls GitHub itself.
