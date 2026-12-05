@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { resolveStateLayout } from '../../src/service/home.ts';
@@ -31,7 +32,7 @@ function seedRepo(service: RunningService): void {
 }
 
 /** A claimed task whose lease runs out at `expiresAt`. */
-function seedClaim(service: RunningService, key: string, priorState: string, expiresAt: string): void {
+function seedClaim(service: RunningService, key: string, priorState: string | null, expiresAt: string): void {
   service.db
     .prepare(INSERT_TASK)
     .run(
@@ -101,7 +102,6 @@ test('FR-203.3 the service sweeps an expired lease on its own cycle, and stops s
       actor: 'service',
       route: 'service',
       reason: 'the lease expired',
-      lease_id: 'a'.repeat(32),
       back_to: 'READY',
       from: 'IN_PROGRESS',
       to: 'READY',
@@ -124,6 +124,44 @@ test('FR-203.3 the service sweeps an expired lease on its own cycle, and stops s
     } finally {
       after.close();
     }
+  } finally {
+    await service.close().catch(() => undefined);
+    box.dispose();
+  }
+});
+
+test('FR-203.3 a task that cannot be put back is reported and the sweep goes on with the rest', async () => {
+  const box: Sandbox = sandbox();
+  const layout = resolveStateLayout({ env: { NOVA_HOME: box.path('home') }, cwd: box.root });
+  let clock = new Date('2026-12-05T00:00:00.000Z');
+  const service = await startService({
+    layout,
+    version: '9.9.9',
+    env: { PATH: join(box.root, 'no-tools-here') },
+    settings: { ui_port: 7477, parallel: 2, notify: false },
+    pollIntervalMs: 100,
+    now: () => clock,
+  });
+
+  try {
+    seedRepo(service);
+    // A claimed row with nothing recorded to go back to: it cannot be returned.
+    seedClaim(service, 'TS-1', null, new Date(clock.getTime() + 4 * HOUR).toISOString());
+    seedClaim(service, 'TS-2', 'CHANGES_REQUESTED', new Date(clock.getTime() + 4 * HOUR).toISOString());
+
+    clock = new Date(clock.getTime() + 5 * HOUR);
+    await waitFor(
+      () => loadTask(service.db, 'TS-2').state === 'CHANGES_REQUESTED',
+      5_000,
+      'the task after the damaged one to be swept',
+    );
+
+    assert.equal(loadTask(service.db, 'TS-1').state, 'IN_PROGRESS', 'the damaged task is left as it is');
+    assert.equal(loadTask(service.db, 'TS-1').lease_id, 'a'.repeat(32), 'with its lease row untouched');
+
+    const log = readFileSync(layout.logFile, 'utf8');
+    assert.match(log, /lease\.sweep_failed/, 'the service reports the sweep it could not finish');
+    assert.match(log, /TS-1/, 'naming the task it left');
   } finally {
     await service.close().catch(() => undefined);
     box.dispose();

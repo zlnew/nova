@@ -61,7 +61,10 @@ test('the lease ops answer what the tools of the contract name', async () => {
       context,
     );
     assert.match(noted.note_id, /^[0-9A-HJKMNP-TV-Z]{26}$/);
-    const owner = await call<{ note_id: string }>(request('task.note', { key: task.key, text: 'from the owner' }), context);
+    const owner = await call<{ note_id: string }>(
+      request('task.note', { key: task.key, text: 'from the owner' }, 'cli'),
+      context,
+    );
     assert.notEqual(owner.note_id, noted.note_id);
 
     const authors = box.db.prepare('SELECT author, text FROM notes ORDER BY created_at, rowid').all() as Array<
@@ -109,6 +112,43 @@ test('a lease op without the lease it needs is a usage error, and the lease one 
     const first = await call<ClaimedBody>(request('task.claim', { key: task.key, agent: 'claude' }), context);
     await assert.rejects(call(request('task.claim', { key: task.key, agent: 'pi' }), context), isRefused);
     assert.equal(loadTask(box.db, task.key).lease_id, first.lease_id);
+  } finally {
+    box.close();
+  }
+});
+
+test('a note from an agent needs the lease it holds; only the terminal writes without one', async () => {
+  const box = taskSandbox();
+  const context = contextOf(box);
+  try {
+    const task = await box.create();
+
+    await assert.rejects(
+      call(request('task.note', { key: task.key, text: 'a note with no lease' }), context),
+      isRefused,
+      'the MCP tool carries a lease id, so a note without one is refused',
+    );
+    assert.equal(
+      Number((box.db.prepare('SELECT COUNT(*) AS total FROM notes').get() as { total?: number }).total ?? 0),
+      0,
+      'the refused note was not written',
+    );
+
+    const owner = await call<{ note_id: string }>(request('task.note', { key: task.key, text: 'the owner notes it' }, 'cli'), context);
+    assert.match(owner.note_id, /^[0-9A-HJKMNP-TV-Z]{26}$/);
+    const notes = box.db.prepare('SELECT author, text FROM notes').all() as Array<Record<string, unknown>>;
+    assert.deepEqual(
+      notes.map((row) => [row['author'], row['text']]),
+      [['owner', 'the owner notes it']],
+    );
+
+    // The same text through the terminal is not refused, and a holder's note still needs its own lease.
+    const claimed = await call<ClaimedBody>(request('task.claim', { key: task.key, agent: 'claude' }), context);
+    const held = await call<{ note_id: string }>(
+      request('task.note', { key: task.key, lease_id: claimed.lease_id, text: 'from the holder' }),
+      context,
+    );
+    assert.notEqual(held.note_id, owner.note_id);
   } finally {
     box.close();
   }

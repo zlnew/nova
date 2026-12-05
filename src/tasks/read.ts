@@ -53,9 +53,14 @@ export interface TaskTransitionView {
   readonly reason: string | null;
 }
 
-/** The lease a claim holds, or null while no agent holds one. */
+/**
+ * The lease a claim holds, or null while no agent holds one.
+ *
+ * The id is the holder's whole proof, so it is answered to the holder — in the claim and in the
+ * context it asks for — and appears in no view: a reader here sees who holds the task and until
+ * when, and cannot act as them.
+ */
 export interface TaskLeaseView {
-  readonly id: string;
   readonly holder: string;
   readonly expires_at: string;
 }
@@ -190,7 +195,6 @@ export function showTask(db: DatabaseSync, key: string): TaskShow {
       task.lease_id === null
         ? null
         : {
-            id: task.lease_id,
             holder: task.lease_holder ?? '',
             expires_at: task.lease_expires_at ?? '',
           },

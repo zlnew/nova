@@ -48,7 +48,7 @@ function renderShow(task: TaskShow): string {
   rows.push(`approved: ${task.approved ? 'yes' : 'no'}`);
   rows.push(
     `lease: ${
-      task.lease === null ? 'none' : `${task.lease.id} held by ${task.lease.holder} until ${task.lease.expires_at}`
+      task.lease === null ? 'none' : `held by ${task.lease.holder} until ${task.lease.expires_at}`
     }`,
   );
   rows.push(`pull request: ${task.pr ?? 'none'}`);

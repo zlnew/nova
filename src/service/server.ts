@@ -251,10 +251,20 @@ async function cycleRepos(
   await recheckRepos(db, log, env, signal);
 }
 
-/** Returns every task whose lease ran out to its prior state, and says which it moved. */
+/**
+ * Returns every task whose lease ran out to its prior state, and says which it moved.
+ *
+ * A task the sweep cannot put back is named in the log and left as it is: the leases after it
+ * are still returned, and the repair is the owner's.
+ */
 function sweepLeases(db: DatabaseSync, log: ServiceLogger, at: Date): void {
   try {
-    for (const key of sweepExpiredLeases(db, { now: at })) {
+    for (const key of sweepExpiredLeases(db, {
+      now: at,
+      onProblem: (key, cause) => {
+        log.write({ level: 'error', event: 'lease.sweep_failed', task: key, cause: cause.message });
+      },
+    })) {
       log.write({ level: 'info', event: 'lease.expired', task: key });
     }
   } catch (error) {
