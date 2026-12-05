@@ -71,7 +71,7 @@ export type ChainProblemKind =
   | 'prev_hash'
   /** The recomputed hash is not the stored one. */
   | 'hash'
-  /** `data_json` is not a JSON object, so the event cannot be recomputed. */
+  /** `data_json` is not the canonical JSON object the chain stores. */
   | 'data'
   /** The row at this seq does not carry the hash recorded for it. */
   | 'anchor'
@@ -131,16 +131,19 @@ function stored(row: Record<string, unknown>): StoredEvent {
   };
 }
 
-/** `data_json` parsed back into an object; null when it is not a JSON object. */
+/**
+ * `data_json` parsed back into an object. Null unless the stored text is exactly
+ * the canonical form of a JSON object, which is the only thing an append writes.
+ */
 function dataField(dataJson: string): Record<string, unknown> | null {
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(dataJson);
+    const parsed: unknown = JSON.parse(dataJson);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    // Throws on values the chain cannot hash; a tampered row must be reported, not raised.
+    return canonicalJson(parsed) === dataJson ? (parsed as Record<string, unknown>) : null;
   } catch {
     return null;
   }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-  return parsed as Record<string, unknown>;
 }
 
 /** The event the chain hashes, built from one stored row. */
@@ -208,12 +211,12 @@ export function appendEvent(db: DatabaseSync, input: AppendEventInput): EventRow
 /**
  * Recomputes the chain from the first event to the last and reports what
  * disagrees: a missing `seq`, a broken link, a hash that is not the event's, a
- * `data_json` that is not a JSON object, and any recorded head the chain does not
+ * `data_json` that is not canonical JSON, and any recorded head the chain does not
  * reach or does not carry.
  */
 export function verifyChain(db: DatabaseSync, options: ChainCheckOptions = {}): ChainStatus {
-  const recorded = new Map<number, string>();
-  for (const head of options.heads ?? []) recorded.set(head.seq, head.hash);
+  // Two records can name one seq with different hashes; each is checked.
+  const heads = options.heads ?? [];
 
   const problems: ChainProblem[] = [];
   let previous: ChainHead | null = null;
@@ -233,7 +236,7 @@ export function verifyChain(db: DatabaseSync, options: ChainCheckOptions = {}): 
 
     const data = dataField(event.data_json);
     if (data === null) {
-      problems.push({ kind: 'data', seq: event.seq, expected: 'a JSON object', actual: event.data_json });
+      problems.push({ kind: 'data', seq: event.seq, expected: 'canonical JSON of an object', actual: event.data_json });
     } else {
       const recomputed = eventHash(event.prev_hash, eventOf(event, data));
       if (recomputed !== event.hash) {
@@ -241,16 +244,17 @@ export function verifyChain(db: DatabaseSync, options: ChainCheckOptions = {}): 
       }
     }
 
-    const anchored = recorded.get(event.seq);
-    if (anchored !== undefined && anchored !== event.hash) {
-      problems.push({ kind: 'anchor', seq: event.seq, expected: anchored, actual: event.hash });
+    for (const head of heads) {
+      if (head.seq === event.seq && head.hash !== event.hash) {
+        problems.push({ kind: 'anchor', seq: event.seq, expected: head.hash, actual: event.hash });
+      }
     }
 
     previous = { seq: event.seq, hash: event.hash };
     checked += 1;
   }
 
-  for (const [seq, hash] of recorded) {
+  for (const { seq, hash } of heads) {
     if (previous !== null && seq <= previous.seq) continue;
     const actual = previous === null ? null : `${previous.seq}:${previous.hash}`;
     problems.push({ kind: 'truncated', seq: null, expected: `${seq}:${hash}`, actual });

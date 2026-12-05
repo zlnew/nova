@@ -616,3 +616,109 @@ describe('core/events', () => {
     }
   });
 });
+
+/** Drops the append-only triggers, as someone with the database file could. */
+function dropTriggers(db: DatabaseSync): void {
+  for (const name of ['events_no_update', 'events_no_delete']) db.exec(`DROP TRIGGER ${name}`);
+}
+
+describe('tampering the check must report rather than fail on', () => {
+  const rewrite = (db: DatabaseSync, seq: number, json: string) =>
+    db.prepare('UPDATE events SET data_json = ? WHERE seq = ?').run(json, seq);
+
+  for (const [label, json] of [
+    ['a fraction', '{"n":1.5}'],
+    ['an inexact integer', '{"n":1e300}'],
+    ['very deep nesting', `{"n":${'['.repeat(100_000)}${']'.repeat(100_000)}}`],
+  ] as const) {
+    it(`NFR-04.1 reports ${label} in the data and keeps checking`, () => {
+      const db = emptyDatabase();
+      try {
+        seedChain(db, 4);
+        dropTriggers(db);
+        rewrite(db, 2, json);
+        db.prepare('UPDATE events SET subject = ? WHERE seq = ?').run('tampered', 4);
+
+        const status = verifyChain(db);
+        assert.equal(status.ok, false);
+        assert.equal(status.checked, 4);
+        assert.deepEqual(
+          status.problems.map((problem) => [problem.kind, problem.seq]),
+          [
+            ['data', 2],
+            ['hash', 4],
+          ],
+        );
+      } finally {
+        db.close();
+      }
+    });
+  }
+
+  it('NFR-04.1 reports data rewritten into a different spelling of the same value', () => {
+    const db = emptyDatabase();
+    try {
+      withTx(db, (tx) => appendEvent(tx, { actor: 'owner', route: 'ui', type: 't.a', subject: '', data: { n: 1 } }));
+      dropTriggers(db);
+      for (const json of ['{"n":1.0}', '{"n":2,"n":1}', '{ "n": 1 }']) {
+        rewrite(db, 1, json);
+        assert.deepEqual(
+          verifyChain(db).problems.map((problem) => problem.kind),
+          ['data'],
+          json,
+        );
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('NFR-04.1 detects a correctly hashed event inserted anywhere before the end', () => {
+    for (let after = 0; after < 5; after += 1) {
+      const db = emptyDatabase();
+      try {
+        const rows = seedChain(db, 5);
+        dropTriggers(db);
+        for (let seq = 5; seq > after; seq -= 1) db.prepare('UPDATE events SET seq = ? WHERE seq = ?').run(seq + 1, seq);
+        const prevHash = after === 0 ? GENESIS_PREV_HASH : (rows[after - 1]?.hash ?? '');
+        const forged = {
+          seq: after + 1,
+          at: '2026-12-05T00:00:00.000Z',
+          actor: 'owner',
+          route: 'ui',
+          type: 'task.completed',
+          subject: 'NV-1',
+          data: {},
+        };
+        db.prepare(
+          `INSERT INTO events (seq, at, actor, route, type, subject, data_json, prev_hash, hash, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, '{}', ?, ?, ?)`,
+        ).run(forged.seq, forged.at, forged.actor, forged.route, forged.type, forged.subject, prevHash, eventHash(prevHash, forged), forged.at);
+
+        assert.equal(verifyChain(db).ok, false, `inserted after event ${after}`);
+      } finally {
+        db.close();
+      }
+    }
+  });
+
+  it('checks every recorded head, including two that disagree about one event', () => {
+    const db = emptyDatabase();
+    try {
+      const rows = seedChain(db, 3);
+      const real = { seq: 2, hash: rows[1]?.hash ?? '' };
+      const other = { seq: 2, hash: 'f'.repeat(64) };
+      for (const heads of [
+        [other, real],
+        [real, other],
+      ]) {
+        assert.deepEqual(
+          verifyChain(db, { heads }).problems.map((problem) => [problem.kind, problem.expected]),
+          [['anchor', other.hash]],
+        );
+      }
+    } finally {
+      db.close();
+    }
+  });
+});
