@@ -181,3 +181,82 @@ test('a spec file larger than 1 MiB is refused before it is parsed', () => {
   assert.equal(parsed.problems.length, 1);
   assert.match(String(parsed.problems[0]?.message), /larger than 1 MiB/);
 });
+
+test('an AC under a sub-heading of its requirement is still that requirement', () => {
+  const parsed = parseSpec(`### FR-1 One
+#### Acceptance
+- FR-1.1 One. Verify: auto
+`);
+  assert.deepEqual(parsed.problems, []);
+  assert.deepEqual(
+    parsed.requirements.map((requirement) => [requirement.id, requirement.acs.map((ac) => ac.id)]),
+    [['FR-1', ['FR-1.1']]],
+  );
+});
+
+test('a heading that names a requirement id in another form is a problem, and its ACs are kept', () => {
+  const parsed = parseSpec(`### FR-2: Title
+- FR-2.1 One. Verify: auto
+`);
+  assert.deepEqual(formatProblems(parsed.problems), [
+    'line 1: requirement FR-2 must be declared by a "### FR-2 <title> · <domain>" heading',
+  ]);
+  assert.deepEqual(
+    parsed.requirements.map((requirement) => [requirement.id, requirement.title, requirement.acs.map((ac) => ac.id)]),
+    [['FR-2', 'Title', ['FR-2.1']]],
+  );
+});
+
+test('an AC with another marker, indented, or with none is a problem naming its line', () => {
+  const parsed = parseSpec(`### FR-3 One
+* FR-3.2 Two. Verify: auto
+  - FR-3.3 Three. Verify: auto
+1. FR-8.1 One. Verify: auto
+FR-3.4 Four. Verify: auto
+- FR-3.5 Five. Verify: auto
+`);
+  assert.deepEqual(formatProblems(parsed.problems), [
+    'line 2: AC FR-3.2 must be declared by a "- " bullet at the left margin, under its requirement heading',
+    'line 3: AC FR-3.3 must be declared by a "- " bullet at the left margin, under its requirement heading',
+    'line 4: AC FR-8.1 must be declared by a "- " bullet at the left margin, under its requirement heading',
+    'line 5: AC FR-3.4 must be declared by a "- " bullet at the left margin, under its requirement heading',
+  ]);
+  assert.deepEqual(parsed.requirements[0]?.acs.map((ac) => ac.id), ['FR-3.5']);
+});
+
+test('an AC line with no requirement heading above it is a problem, not a silent drop', () => {
+  const parsed = parseSpec(`- FR-1.1 One. Verify: auto
+
+### FR-1 One
+- FR-1.2 Two. Verify: auto
+`);
+  assert.deepEqual(formatProblems(parsed.problems), ['line 1: AC FR-1.1 is not under a requirement heading']);
+  assert.deepEqual(parsed.requirements[0]?.acs.map((ac) => ac.id), ['FR-1.2']);
+});
+
+test('a line that continues an AC is a problem, not lost text', () => {
+  const parsed = parseSpec(`### FR-1 One
+- FR-1.1 One. Verify: auto
+  and this continues it.
+`);
+  assert.deepEqual(formatProblems(parsed.problems), [
+    'line 3: this line follows AC FR-1.1 and is not part of it; an AC ends at the end of its line',
+  ]);
+});
+
+test('headings and AC lines inside a fenced block are not read', () => {
+  const parsed = parseSpec(`### FR-1 One
+
+\`\`\`md
+### FR-9 Not a requirement
+- FR-9.1 Not an AC. Verify: auto
+\`\`\`
+
+- FR-1.1 One. Verify: auto
+`);
+  assert.deepEqual(parsed.problems, []);
+  assert.deepEqual(
+    parsed.requirements.map((requirement) => [requirement.id, requirement.acs.map((ac) => ac.id)]),
+    [['FR-1', ['FR-1.1']]],
+  );
+});

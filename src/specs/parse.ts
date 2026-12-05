@@ -29,8 +29,16 @@ import {
 const REQUIREMENT_ID = '[A-Z][A-Z0-9]*-[0-9]+';
 const REQUIREMENT_HEADING = new RegExp(`^###[ \\t]+(${REQUIREMENT_ID})(?:[ \\t]+(.*))?$`);
 const ACCEPTANCE_LINE = new RegExp(`^-[ \\t]+(${REQUIREMENT_ID})\\.([0-9]+)[ \\t]+(.*)$`);
-const PHASE_HEADING = /^##[ \t]+Phase[ \t]+([0-9]+)[ \t]*$/;
-const ANY_HEADING = /^#{1,6}[ \t]/;
+/** Any heading, with its level and its text. */
+const HEADING = /^(#{1,6})[ \t]+(.*)$/;
+/** `## Phase <n>`, written as a level-2 heading's text. */
+const PHASE_BODY = /^Phase[ \t]+([0-9]+)[ \t]*$/;
+/** The id a line means to declare, whether or not it uses the one form the grammar reads. */
+const DECLARED_TOKEN = /^([A-Z][A-Z0-9]*-[0-9]+)(?:\.([0-9]+))?(?=$|[^A-Za-z0-9-])/;
+/** A list item, however it is marked and however deep it is indented. */
+const LIST_ITEM = /^([ \t]*)([-*+]|[0-9]+[.)])[ \t]+(.*)$/;
+/** The fence around a block of code, whose contents are an example rather than the grammar. */
+const FENCE = /^[ \t]*(```|~~~)/;
 /** The Verify marker and the pointers after it, on the AC's own line. */
 const VERIFY_MARK = /[ \t]Verify:[ \t]*(.*)$/;
 const MIDDLE_DOT = '·';
@@ -169,6 +177,23 @@ function pointersOf(after: string): string[] {
     .filter((pointer) => pointer !== '');
 }
 
+/** The two messages a declaration that is not in the one valid form gets. */
+function declarationProblem(id: string, criterion: boolean): string {
+  return criterion
+    ? `AC ${id} must be declared by a "- " bullet at the left margin, under its requirement heading`
+    : `requirement ${id} must be declared by a "### ${id} <title> · <domain>" heading`;
+}
+
+/** The id a line means to declare, with the text after it, when it is written in no valid form. */
+function looseDeclaration(text: string): { readonly id: string; readonly criterion: boolean; readonly rest: string } | null {
+  const item = LIST_ITEM.exec(text);
+  const body = (item === null ? text.trimStart() : (item[3] as string)).trimStart();
+  const declared = DECLARED_TOKEN.exec(body);
+  if (declared === null) return null;
+  const id = declared[2] === undefined ? (declared[1] as string) : `${declared[1]}.${declared[2]}`;
+  return { id, criterion: declared[2] !== undefined, rest: body.slice((declared[0] as string).length) };
+}
+
 function closeRequirement(open: OpenRequirement, requirements: SpecRequirement[]): void {
   requirements.push({
     id: open.id,
@@ -210,39 +235,76 @@ export function parseSpec(text: string): ParsedSpec {
     open = null;
   };
 
+  let fence: string | null = null;
+
   for (let index = front.bodyStart; index < lines.length; index += 1) {
     const line = lines[index] as string;
     const number = index + 1;
 
-    const phaseHeading = PHASE_HEADING.exec(line);
-    if (phaseHeading !== null) {
-      close();
-      phase = Number(phaseHeading[1]);
+    // A fenced block is an example the owner wrote, so nothing inside it is read at all.
+    const fenceMark = FENCE.exec(line);
+    if (fence !== null) {
+      if (fenceMark !== null && fenceMark[1] === fence) fence = null;
+      continue;
+    }
+    if (fenceMark !== null) {
+      fence = fenceMark[1] as string;
       continue;
     }
 
-    const heading = REQUIREMENT_HEADING.exec(line);
+    const heading = HEADING.exec(line);
     if (heading !== null) {
-      close();
-      const id = heading[1] as string;
-      const { title, domain } = splitTitle(heading[2] ?? '');
-      if (title === '') problems.push({ line: number, message: `requirement ${id} has no title` });
-      remember(requirementIds, id, number, 'requirement', problems);
-      open = { id, title, domain, phase, line: number, textLines: [], acs: [] };
+      const level = (heading[1] as string).length;
+      const body = heading[2] as string;
+
+      const phaseHeading = level === 2 ? PHASE_BODY.exec(body) : null;
+      if (phaseHeading !== null) {
+        close();
+        phase = Number(phaseHeading[1]);
+        continue;
+      }
+
+      const requirement = level === 3 ? REQUIREMENT_HEADING.exec(line) : null;
+      if (requirement !== null) {
+        close();
+        const id = requirement[1] as string;
+        const { title, domain } = splitTitle(requirement[2] ?? '');
+        if (title === '') problems.push({ line: number, message: `requirement ${id} has no title` });
+        remember(requirementIds, id, number, 'requirement', problems);
+        open = { id, title, domain, phase, line: number, textLines: [], acs: [] };
+        continue;
+      }
+
+      // A heading that names an id means to declare something; only the one form is read.
+      const loose = looseDeclaration(body);
+      if (loose !== null) {
+        problems.push({ line: number, message: declarationProblem(loose.id, loose.criterion) });
+        if (level <= 3) {
+          close();
+          // The requirement is kept, so its ACs are still read and nothing is dropped.
+          if (!loose.criterion) {
+            const title = loose.rest.replace(/^[:.\u2013\u2014\-\s]+/, '').trim();
+            if (title === '') problems.push({ line: number, message: `requirement ${loose.id} has no title` });
+            remember(requirementIds, loose.id, number, 'requirement', problems);
+            open = { id: loose.id, title, domain: null, phase, line: number, textLines: [], acs: [] };
+          }
+        }
+        continue;
+      }
+
+      // A heading deeper than a requirement is a sub-section of it; the rest end it.
+      if (level <= 3) close();
       continue;
     }
-
-    if (ANY_HEADING.test(line)) {
-      close();
-      continue;
-    }
-
-    if (open === null) continue;
 
     const acceptance = ACCEPTANCE_LINE.exec(line);
     if (acceptance !== null) {
       const requirement = acceptance[1] as string;
       const id = `${requirement}.${acceptance[2] as string}`;
+      if (open === null) {
+        problems.push({ line: number, message: `AC ${id} is not under a requirement heading` });
+        continue;
+      }
       const rest = acceptance[3] as string;
       const marker = VERIFY_MARK.exec(rest);
       const text = marker === null ? rest : rest.slice(0, marker.index);
@@ -269,8 +331,25 @@ export function parseSpec(text: string): ParsedSpec {
       continue;
     }
 
-    // Prose under the heading is the requirement's own text; before its first AC only.
-    if (open.acs.length === 0) open.textLines.push(line);
+    // A declaration written in another form is still a declaration, and it is never dropped.
+    const loose = looseDeclaration(line);
+    if (loose !== null) {
+      problems.push({ line: number, message: declarationProblem(loose.id, loose.criterion) });
+      continue;
+    }
+
+    if (line.trim() === '' || open === null) continue;
+
+    // Prose under the heading is the requirement's own text, before its first AC.
+    if (open.acs.length === 0) {
+      open.textLines.push(line);
+      continue;
+    }
+    const last = open.acs[open.acs.length - 1] as SpecAcceptanceCriterion;
+    problems.push({
+      line: number,
+      message: `this line follows AC ${last.id} and is not part of it; an AC ends at the end of its line`,
+    });
   }
   close();
 
