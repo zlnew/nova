@@ -59,7 +59,7 @@ export interface RunOptions {
 }
 
 /** A token planted in the service environment: no check output or stored report may hold it. */
-export const PLANTED_TOKEN = 'ghp_plantedRUNNER0SECRET';
+export const PLANTED_TOKEN = 'planted-runner-secret-0123';
 
 /** `git` for building fixtures: no system or user config can change what a test sets up. */
 function gitEnv(root: string): NodeJS.ProcessEnv {
