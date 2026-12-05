@@ -29,6 +29,7 @@ import { registryOpHandlers } from '../registry/ops.ts';
 import { configOpHandlers } from '../config/ops.ts';
 import { specOpHandlers } from '../specs/ops.ts';
 import { taskOpHandlers } from '../tasks/ops.ts';
+import { sweepExpiredLeases } from '../tasks/leases.ts';
 
 export interface StartServiceOptions {
   /** Defaults to the layout resolved from `env`. */
@@ -57,6 +58,11 @@ export interface StartServiceOptions {
    * minute, or to `NOVA_POLL_MS` in a test build.
    */
   readonly pollIntervalMs?: number | undefined;
+  /**
+   * The clock the cycle reads, so a lease expiry can be reached without waiting for it.
+   * Defaults to the system clock.
+   */
+  readonly now?: (() => Date) | undefined;
 }
 
 /** Where the UI listener is asked to bind; port 0 asks the system for a free one. */
@@ -151,8 +157,12 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     // decision list within one cycle, and its GitHub actions stay paused until then. Nothing
     // waits on a check, so an unreachable host cannot keep the service from answering; a stop
     // cancels the one running and waits for it before the database and the log close.
+    //
+    // A lease that ran out is put back on the same cycle, before the calls out: it is local
+    // work, it needs no timer of its own, and it cannot outlive the cycle that runs it.
     const env = options.env ?? process.env;
     const store = db;
+    const readNow = options.now ?? ((): Date => new Date());
     const recheck = new AbortController();
     let sweep: Promise<void> = Promise.resolve();
     let inFlight = false;
@@ -161,7 +171,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       // rather than queued, so a slow host cannot pile checks up.
       if (inFlight || recheck.signal.aborted) return sweep;
       inFlight = true;
-      sweep = recheckRepos(store, log, env, recheck.signal).finally(() => {
+      sweep = cycleRepos(store, log, env, recheck.signal, readNow).finally(() => {
         inFlight = false;
       });
       return sweep;
@@ -221,6 +231,39 @@ function pollIntervalOf(options: StartServiceOptions): number {
     if (Number.isFinite(raw) && raw >= 50) return raw;
   }
   return 60_000;
+}
+
+/**
+ * One cycle: the local work first, then the calls out.
+ *
+ * An expired lease is put back where the claim took it from, and each task moved is logged; a
+ * sweep that fails is reported and does not stop the access check that follows it.
+ */
+async function cycleRepos(
+  db: DatabaseSync,
+  log: ServiceLogger,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+  now: () => Date,
+): Promise<void> {
+  if (signal.aborted) return;
+  sweepLeases(db, log, now());
+  await recheckRepos(db, log, env, signal);
+}
+
+/** Returns every task whose lease ran out to its prior state, and says which it moved. */
+function sweepLeases(db: DatabaseSync, log: ServiceLogger, at: Date): void {
+  try {
+    for (const key of sweepExpiredLeases(db, { now: at })) {
+      log.write({ level: 'info', event: 'lease.expired', task: key });
+    }
+  } catch (error) {
+    log.write({
+      level: 'error',
+      event: 'lease.sweep_failed',
+      cause: error instanceof Error ? error.message : String(error),
+    });
+  }
 }
 
 /**
