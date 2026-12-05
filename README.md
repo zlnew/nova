@@ -4,11 +4,12 @@ A local control plane and system of record for coding agents: specifications, ta
 verification, evidence and merges are kept by Nova, not by an agent's chat.
 
 Status: in progress. The storage core, the service skeleton, the repo registry, config and
-spec approval and the web UI's decision page run: `nova serve` holds the state directory,
-`nova status` answers over its Unix socket, workspaces, projects and repos can be registered,
-each checked for GitHub access, a repo's `nova.yaml` binds once the owner approves it, a
-spec file binds once they approve that too, and each merge target's protection is read from
-GitHub and shown with its trust level. Tasks and verification arrive next.
+spec approval, tasks and the web UI's decision page run: `nova serve` holds the state
+directory, `nova status` answers over its Unix socket, workspaces, projects and repos can be
+registered, each checked for GitHub access, a repo's `nova.yaml` binds once the owner approves
+it, a spec file binds once they approve that too, each merge target's protection is read from
+GitHub and shown with its trust level, and a task is created, checked and moved through its
+states. Verification arrives next.
 
 ## Develop
 
@@ -168,6 +169,33 @@ with no Verify pointer, and a `check:` pointer that names no check of the approv
 An approval files the bytes under their sha256, so `spec show --digest` still answers after the
 file changed, was removed, or its branch was rewritten. Editing a spec file afterwards is a
 draft: it is listed as `draft changes` and nothing about it binds until it is approved.
+
+## Tasks
+
+A task is one unit of work an agent can be handed: a repo, an objective, the requirement ids it
+serves (or a maintenance reason instead), the branch it comes from, the branch it merges into,
+optionally the tasks that must complete first and the paths it may touch.
+
+```sh
+node bin/nova.js task create --objective "add a parser" --req FR-201 --source feature/parser --target develop
+node bin/nova.js task create --objective "upgrade deps" --maintenance "security update" --source chore/deps --target develop
+node bin/nova.js task list [--state <S>] [--ready] [--project <slug>]
+node bin/nova.js task show <key>          # state, branches, and every transition with actor, route and time
+node bin/nova.js task approve <key>       # an owner decision, in your terminal
+node bin/nova.js task cancel <key>        # an owner decision, in your terminal
+```
+
+A task is refused when anything it names is not there — an unknown project, repo or
+requirement id, a target branch the remote does not have, an allowed path outside the profile
+the repo's first matching rule names — and the refusal names the field. The source branch's tip
+is stored as the task's baseline, or nothing when the branch does not exist yet.
+
+Every state change goes through one table: the states are PROPOSED, READY, IN_PROGRESS,
+SUBMITTED, VERIFYING, REVIEW, VERIFIED and COMPLETED, with CHANGES_REQUESTED, NEEDS_APPROVAL,
+BLOCKED and CANCELLED as exceptions, and a move the table does not hold is refused with
+nothing changed. A task citing only approved requirement ids becomes READY as soon as nothing
+it depends on is open; a maintenance task waits for your approval; cancelling is yours alone.
+Each move is one event, so `task show` is the whole history of how a task got where it is.
 
 ## State directory
 

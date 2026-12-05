@@ -1,0 +1,427 @@
+/**
+ * Creating a task: what it must name, what is checked before it is written, and where it starts.
+ *
+ * A task names a repo (and so its project), an objective, requirement ids or a maintenance
+ * reason, a source branch, a target branch, and optionally the tasks it depends on and the
+ * paths it may touch. Everything is checked before the row exists: an unknown project, repo or
+ * requirement id, a target branch the remote does not have, and an allowed path outside the
+ * profile the repo's own rule names are all refused with the field named, so a task that is
+ * written is one that can later run.
+ *
+ * A task starts PROPOSED and moves to READY by itself when it cites only approved requirement
+ * ids and every dependency has completed; a maintenance reason waits for the owner's approval.
+ * Both are transitions of the state table, and both are recorded as events, because a task's
+ * history is the sequence of those transitions and nothing else.
+ *
+ * Two reads reach outside the database: the source branch's tip, which is stored as
+ * `source_base`, and the target's existence. Both come from one `git ls-remote` through the
+ * clone's own credentials, so a task records what the remote held when it was created.
+ */
+import type { DatabaseSync } from 'node:sqlite';
+import { approvedConfig } from '../config/approved.ts';
+import { matchRule } from '../config/rules.ts';
+import { NOT_FOUND, isNovaError, refusedError, usageError } from '../core/errors.ts';
+import type { DecisionEnv } from '../decisions/kinds.ts';
+import { firstLine, runCommand } from '../process/command.ts';
+import { GIT_NO_PROMPT_ARGS, remoteGitEnv } from '../github/access.ts';
+import { resolveRepo } from '../registry/store.ts';
+import type { ProjectRow, RepoRow } from '../registry/types.ts';
+import { approvedRequirementIds } from '../specs/approved.ts';
+import { globBudget, pathGlobContains } from '../specs/paths.ts';
+import { withTx } from '../store/db.ts';
+import { ulid } from '../store/id.ts';
+import { appendTransitionEvent, settleReady, type TransitionBy } from './states.ts';
+import { findTask, loadTask, type TaskRow } from './store.ts';
+
+/** How a git call that reaches the remote runs: no prompt, the clone's own SSH command. */
+export interface GitCall {
+  readonly env: NodeJS.ProcessEnv;
+  readonly timeoutMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export interface CreateTaskInput {
+  /** The project's slug, when the client names one; the repo decides it otherwise. */
+  readonly project?: string | undefined;
+  /** The repo, by id, id prefix or path; the current folder's repo when omitted. */
+  readonly repo?: string | undefined;
+  readonly cwd: string;
+  readonly objective: string;
+  readonly req_ids?: readonly string[] | undefined;
+  readonly maintenance_reason?: string | undefined;
+  readonly source: string;
+  readonly target: string;
+  readonly depends_on?: readonly string[] | undefined;
+  readonly allowed_paths?: readonly string[] | undefined;
+  /** `owner` or `agent:<label>`, as every event records it. */
+  readonly actor: string;
+  /** `terminal` or `mcp`, as every event records it. */
+  readonly route: string;
+  readonly now?: Date | undefined;
+  /** Where the approved `nova.yaml` bytes come from. */
+  readonly env: DecisionEnv;
+  readonly git: GitCall;
+}
+
+function text(value: string, field: string): string {
+  const trimmed = value.trim();
+  if (trimmed === '') {
+    throw usageError(`--${field} needs a value.`, `Pass --${field} <value>.`);
+  }
+  return trimmed;
+}
+
+function optionalText(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+}
+
+/** The list as the row stores it: trimmed, without repeats, in the order it was named. */
+function listed(values: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const items: string[] = [];
+  for (const value of values) {
+    const trimmed = value.trim();
+    if (trimmed === '' || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    items.push(trimmed);
+  }
+  return items;
+}
+
+/** A task names the few places it may touch; these bound what one request can ask for. */
+const MAX_ALLOWED_GLOBS = 64;
+const MAX_ALLOWED_GLOB_LENGTH = 256;
+
+/** Characters git refuses anywhere in a reference name. */
+const REFUSED_CHARACTERS = new Set([' ', '~', '^', ':', '?', '*', '[', '\\']);
+
+/**
+ * What is wrong with a branch name, or null when nothing is.
+ *
+ * These are the rules `git check-ref-format --branch` applies: no empty name, no name starting
+ * with `-`, not `HEAD`, no control character and none of space, `~`, `^`, `:`, `?`, `*`, `[`
+ * or a backslash, no `..`, no `@{`, no leading or trailing `/`, no empty path element, no
+ * element starting with `.` or ending with `.lock`, and no trailing `.`. A source branch may
+ * not exist yet, but it still has to be a name a branch can have.
+ */
+export function branchProblem(name: string): string | null {
+  if (name === '') return 'it is empty';
+  if (name.startsWith('-')) return 'it starts with "-"';
+  if (name === 'HEAD') return 'HEAD is not a branch name';
+  for (const character of name) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f) return 'it holds a control character';
+    if (REFUSED_CHARACTERS.has(character)) return `it holds "${character}"`;
+  }
+  if (name.includes('..')) return 'it holds ".."';
+  if (name.includes('@{')) return 'it holds "@{"';
+  if (name.includes('//')) return 'it holds an empty path element';
+  if (name.startsWith('/') || name.endsWith('/')) return 'it starts or ends with "/"';
+  if (name.endsWith('.')) return 'it ends with "."';
+  for (const component of name.split('/')) {
+    if (component.startsWith('.')) return 'an element of it starts with "."';
+    if (component.endsWith('.lock')) return 'an element of it ends with ".lock"';
+  }
+  return null;
+}
+
+/**
+ * A branch name as the client wrote it, or a refusal naming the field.
+ *
+ * The source branch may not exist on the remote yet; the target must (checked against the
+ * remote below), but neither has to be a name git could not make a branch of.
+ */
+function branchName(value: string, field: 'source' | 'target'): string {
+  const name = text(value, field);
+  const problem = branchProblem(name);
+  if (problem !== null) {
+    throw refusedError(
+      `--${field} ${name} is not a branch name: ${problem}.`,
+      'Name the branch the way git does, such as "feature/parser" or "release/1.0".',
+    );
+  }
+  return name;
+}
+
+/**
+ * A repo-relative path glob as the client wrote it.
+ *
+ * A glob that is absolute, holds a backslash or climbs out with `..` names something outside
+ * the repo, so it is refused rather than compared with a profile that could never allow it.
+ */
+function allowedPath(glob: string): string {
+  const trimmed = glob.trim();
+  if (trimmed === '') throw usageError('--allow needs a glob.', 'Pass a repo-relative glob such as "src/**".');
+  if (trimmed.length > MAX_ALLOWED_GLOB_LENGTH || /\p{Cc}/u.test(trimmed)) {
+    throw refusedError(
+      `--allow takes a glob of at most ${MAX_ALLOWED_GLOB_LENGTH} characters, with no control characters.`,
+      'Pass a repo-relative glob such as "src/**".',
+    );
+  }
+  if (trimmed.startsWith('/') || trimmed.includes('\\') || trimmed.split('/').includes('..')) {
+    throw refusedError(
+      `--allow ${trimmed} is not a path inside the repo.`,
+      'Pass a repo-relative glob such as "src/**": a task may not be allowed to reach outside its repo.',
+    );
+  }
+  return trimmed;
+}
+
+/** The branch tip of every head the remote has, read without a prompt and without a shell. */
+async function remoteHeads(repo: RepoRow, git: GitCall): Promise<Map<string, string>> {
+  const name = `${repo.gh_owner}/${repo.gh_name}`;
+  const env = await remoteGitEnv(repo.local_path, git);
+  const result = await runCommand('git', [...GIT_NO_PROMPT_ARGS, '-C', repo.local_path, 'ls-remote', '--heads', 'origin'], {
+    env,
+    timeoutMs: git.timeoutMs ?? 20_000,
+    ...(git.signal === undefined ? {} : { signal: git.signal }),
+    // A repository with many branches answers a long line per branch; the ceiling is generous.
+    maxBytes: 8 * 1024 * 1024,
+  });
+  if (result.failure !== null) {
+    throw refusedError(
+      `git could not reach the remote of ${name}: ${result.failure}.`,
+      'Check that the clone can reach its origin with the credentials it already has, then try again.',
+    );
+  }
+  if (result.code !== 0) {
+    const cause = firstLine(result.stderr) || `git exited ${String(result.code)}`;
+    throw refusedError(
+      `git could not list the branches of ${name}: ${cause}.`,
+      'Check the clone\'s origin and its credentials, then try again.',
+    );
+  }
+
+  const heads = new Map<string, string>();
+  for (const line of result.stdout.split('\n')) {
+    const [sha, ref] = line.trim().split(/\s+/);
+    if (sha === undefined || ref === undefined) continue;
+    if (!ref.startsWith('refs/heads/')) continue;
+    heads.set(ref.slice('refs/heads/'.length), sha);
+  }
+  return heads;
+}
+
+/** The repo and project the task hangs from, with the field named when either is unknown. */
+function resolveTarget(db: DatabaseSync, input: CreateTaskInput): { repo: RepoRow; project: ProjectRow } {
+  const wanted = optionalText(input.project);
+  if (wanted !== undefined && db.prepare('SELECT 1 FROM projects WHERE slug = ?').get(wanted) === undefined) {
+    throw refusedError(`--project ${wanted} names no project.`, 'Run "nova project list" to see the projects there are.');
+  }
+
+  let resolved;
+  try {
+    resolved = resolveRepo(db, { ref: optionalText(input.repo), cwd: input.cwd });
+  } catch (error) {
+    if (isNovaError(error) && error.code === NOT_FOUND) {
+      throw refusedError(
+        `--repo ${optionalText(input.repo) ?? input.cwd} names no registered repo.`,
+        'Run "nova repo list" to see the repos there are, and pass its id or the clone\'s path.',
+      );
+    }
+    throw error;
+  }
+
+  if (wanted !== undefined && resolved.project.slug !== wanted) {
+    throw refusedError(
+      `--project ${wanted} does not hold the repo ${resolved.repo.gh_owner}/${resolved.repo.gh_name}.`,
+      `That repo belongs to project "${resolved.project.slug}".`,
+    );
+  }
+  return { repo: resolved.repo, project: resolved.project };
+}
+
+/**
+ * The allowed paths against the profile the repo's first matching rule names.
+ *
+ * A task may narrow what it touches, never widen it: each of its globs must name only paths
+ * that one glob of that profile also names, so `src/**` is refused under a profile glob of
+ * `src/*`, and `src/?` is refused under `src/*`. Containment that cannot be shown is refused
+ * rather than assumed. A profile that allows every path restricts nothing.
+ */
+function checkAllowedPaths(
+  db: DatabaseSync,
+  env: DecisionEnv,
+  repo: RepoRow,
+  project: ProjectRow,
+  source: string,
+  target: string,
+  allowedPaths: readonly string[],
+): void {
+  if (allowedPaths.length === 0) return;
+  const name = `${repo.gh_owner}/${repo.gh_name}`;
+  const approved = approvedConfig(db, env, repo.id);
+  if (approved === undefined) {
+    throw refusedError(
+      `No nova.yaml version is approved for ${name}.`,
+      'Approve one in your terminal with "nova config approve": it says which paths each profile allows.',
+    );
+  }
+
+  const rule = matchRule(approved.config, source, target);
+  const profile = approved.config.profiles[rule.profile];
+  if (profile === undefined) {
+    throw refusedError(
+      `The rule that matches ${source} -> ${target} names the profile "${rule.profile}", which the approved nova.yaml does not declare.`,
+      'Approve a nova.yaml version that declares every profile its rules name.',
+    );
+  }
+  const restriction = profile.allowed_paths;
+  if (restriction === null) return;
+
+  // One budget for the whole request, however many globs it and the profile bring.
+  const budget = globBudget();
+  for (const glob of allowedPaths) {
+    if (restriction.some((pattern) => pathGlobContains(pattern, glob, budget))) continue;
+    throw refusedError(
+      `--allow ${glob} is not inside the allowed paths of profile "${rule.profile}" (${project.slug}).`,
+      restriction.length === 0
+        ? `That profile allows no path at all, so a task may not name one.`
+        : `That profile allows ${restriction.join(', ')}.`,
+    );
+  }
+}
+
+/** The tasks a new task depends on, or a refusal naming the key that does not exist. */
+function dependenciesOf(db: DatabaseSync, keys: readonly string[]): TaskRow[] {
+  return keys.map((key) => {
+    const task = findTask(db, key);
+    if (task === undefined) {
+      throw refusedError(`--depends-on ${key} names no task.`, 'Run "nova task list" to see the tasks there are.');
+    }
+    return task;
+  });
+}
+
+/** Who a create starts the task as: the person in the terminal, or an agent through the service. */
+function initiatorOf(actor: string): TransitionBy {
+  if (actor === 'owner') return 'owner';
+  if (actor === 'service') return 'service';
+  return 'agent';
+}
+
+/** The next key one project hands out, and the sequence it leaves behind. */
+function nextKey(db: DatabaseSync, project: ProjectRow): string {
+  const row = db.prepare('SELECT next_seq, prefix FROM projects WHERE id = ?').get(project.id);
+  if (row === undefined) throw refusedError(`--project ${project.slug} is no longer registered.`, 'Run "nova project list".');
+  const seq = Number(row['next_seq']);
+  db.prepare('UPDATE projects SET next_seq = ? WHERE id = ?').run(seq + 1, project.id);
+  return `${String(row['prefix'])}-${String(seq)}`;
+}
+
+/**
+ * Creates one task, or refuses naming the field that is wrong.
+ *
+ * The remote is read before the transaction opens, so a slow or unreachable host cannot hold
+ * the database while it answers; everything after that is one transaction with the create's
+ * event, and the task is only there if both are.
+ */
+export async function createTask(db: DatabaseSync, input: CreateTaskInput): Promise<TaskRow> {
+  const now = input.now ?? new Date();
+  const objective = text(input.objective, 'objective');
+  const source = branchName(input.source, 'source');
+  const target = branchName(input.target, 'target');
+  if (source === target) {
+    throw refusedError(
+      `--source and --target name the same branch (${source}).`,
+      'A task compares one branch with the branch it merges into; name two different branches.',
+    );
+  }
+
+  const reqIds = listed(input.req_ids ?? []);
+  const maintenance = optionalText(input.maintenance_reason);
+  if (reqIds.length > 0 && maintenance !== undefined) {
+    throw usageError(
+      'A task cites requirement ids or a maintenance reason, not both.',
+      'Pass --req for the requirements the task serves, or --maintenance for the reason it exists; not both.',
+    );
+  }
+  if (reqIds.length === 0 && maintenance === undefined) {
+    throw usageError(
+      'A task needs requirement ids or a maintenance reason.',
+      'Pass --req <id> for each requirement it serves, or --maintenance <reason>.',
+    );
+  }
+
+  const allowedPaths = listed(input.allowed_paths ?? []).map(allowedPath);
+  if (allowedPaths.length > MAX_ALLOWED_GLOBS) {
+    throw refusedError(
+      `--allow was given ${allowedPaths.length} globs; a task takes at most ${MAX_ALLOWED_GLOBS}.`,
+      'Pass wider globs, such as "src/**".',
+    );
+  }
+  const dependencyKeys = listed(input.depends_on ?? []).map((key) => key.toUpperCase());
+
+  const { repo, project } = resolveTarget(db, input);
+
+  const approved = new Set(approvedRequirementIds(db, project.id));
+  const unknown = reqIds.filter((id) => !approved.has(id));
+  if (unknown.length > 0) {
+    throw refusedError(
+      `--req ${unknown.join(', ')} ${unknown.length === 1 ? 'is' : 'are'} not an approved requirement id of project ${project.slug}.`,
+      'Run "nova spec list" to see the ids an approved spec version declares, and approve the file that declares this one.',
+    );
+  }
+
+  checkAllowedPaths(db, input.env, repo, project, source, target, allowedPaths);
+
+  const heads = await remoteHeads(repo, input.git);
+  if (!heads.has(target)) {
+    throw refusedError(
+      `--target ${target} is not a branch on the remote of ${repo.gh_owner}/${repo.gh_name}.`,
+      'Push the branch the task merges into, or name one the remote already has.',
+    );
+  }
+  const sourceBase = heads.get(source) ?? null;
+
+  const dependencies = dependenciesOf(db, dependencyKeys);
+
+  return withTx(db, (tx) => {
+    const key = nextKey(tx, project);
+    const at = now.toISOString();
+    const id = ulid(now.getTime());
+    tx.prepare(
+      `INSERT INTO tasks (id, key, project_id, repo_id, objective, maintenance_reason, req_ids_json, source,
+                          source_base, target, allowed_paths_json, state, prior_state, failures,
+                          approved_decision_id, lease_id, lease_holder, lease_expires_at, pr_id, landing, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PROPOSED', NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, ?)`,
+    ).run(
+      id,
+      key,
+      project.id,
+      repo.id,
+      objective,
+      maintenance ?? null,
+      JSON.stringify(reqIds),
+      source,
+      sourceBase,
+      target,
+      JSON.stringify(allowedPaths),
+      at,
+    );
+
+    const insertDependency = tx.prepare('INSERT INTO task_deps (task_id, depends_on, created_at) VALUES (?, ?, ?)');
+    for (const dependency of dependencies) insertDependency.run(id, dependency.id, at);
+
+    const created = loadTask(tx, key);
+    appendTransitionEvent(tx, {
+      task: created,
+      from: null,
+      to: 'PROPOSED',
+      by: initiatorOf(input.actor),
+      actor: input.actor,
+      route: input.route,
+      now,
+    });
+
+    const started = settleReady(tx, key, {
+      actor: 'service',
+      route: 'service',
+      reason: 'it cites only approved requirement ids',
+      now,
+    });
+    return started?.task ?? loadTask(tx, key);
+  });
+}

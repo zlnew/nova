@@ -682,6 +682,26 @@ export function showSpec(db: DatabaseSync, env: DecisionEnv, repoId: string, pat
 }
 
 /**
+ * The requirement ids the project has approved, from the spec versions that bind now.
+ *
+ * Ids are unique per project, so a task anywhere in it may cite any of these; nothing else
+ * counts as a requirement a task can name.
+ */
+export function approvedRequirementIds(db: DatabaseSync, projectId: string): string[] {
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT r.req_id AS req_id
+         FROM requirements r
+         JOIN spec_versions s ON s.id = r.spec_version_id
+         JOIN repos p ON p.id = s.repo_id
+        WHERE p.project_id = ? AND s.status = 'approved'
+        ORDER BY r.req_id`,
+    )
+    .all(projectId) as Array<Record<string, unknown>>;
+  return rows.map((row) => String(row['req_id']));
+}
+
+/**
  * The requirements and ACs a context package carries, taken only from approved versions.
  *
  * The rows were written from the bytes that were approved, and the digest beside them names

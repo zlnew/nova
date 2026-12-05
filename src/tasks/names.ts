@@ -1,0 +1,12 @@
+/**
+ * The names the task commands and their owner decisions share.
+ *
+ * Kept apart from the code that reads the database, so the command-line side can name the
+ * decision it asks for without reaching the store.
+ */
+
+/** Approving a maintenance task so it may start: owner decision O3. */
+export const TASK_APPROVE_KIND = 'task.approve';
+
+/** Cancelling a task that has not completed: owner decision O8. */
+export const TASK_CANCEL_KIND = 'task.cancel';
