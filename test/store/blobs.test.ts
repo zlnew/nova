@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { sha256Hex } from '../../src/core/canonical.ts';
 import { createBlobStore } from '../../src/store/blobs.ts';
@@ -51,6 +51,22 @@ test('a blob whose bytes do not match the name it is filed under is refused', ()
     );
 
     assert.throws(() => store.get('not-a-digest'), /digest/i);
+  } finally {
+    box.dispose();
+  }
+});
+
+test('storing the approved bytes again repairs a damaged blob and leaves no temporary file', () => {
+  const box = scratch();
+  try {
+    const store = createBlobStore(join(box.root, 'blobs'));
+    const bytes = Buffer.from('the approved bytes', 'utf8');
+    const digest = store.put(bytes);
+
+    writeFileSync(store.path(digest), 'the appro');
+    assert.equal(store.put(bytes), digest);
+    assert.deepEqual(store.get(digest), bytes);
+    assert.deepEqual(readdirSync(dirname(store.path(digest))), [digest]);
   } finally {
     box.dispose();
   }

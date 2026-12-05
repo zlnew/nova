@@ -4,18 +4,38 @@
  * Bytes are filed under the sha256 of themselves, so a name proves its content: a file that
  * does not hash to the name it sits under is refused on read instead of being returned as
  * something the owner approved. A write lands in a temporary file in the same directory, is
- * flushed to disk and only then renamed into place, so a name that exists always holds
- * complete bytes; a crash leaves a temporary file, never a half-written blob.
+ * flushed to disk and only then renamed into place, and the directories are flushed after, so
+ * a name that is returned holds complete bytes even across a power loss; a crash leaves a
+ * temporary file, never a half-written blob.
  *
  * The store is a plain directory tree, so it outlives the database and can be read or copied
  * with ordinary tools. Nothing here knows what the bytes mean.
  */
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { sha256Hex } from '../core/canonical.ts';
 import { internalError } from '../core/errors.ts';
 
 const DIGEST = /^[0-9a-f]{64}$/;
+
+/** Makes the names inside a directory durable. */
+function flushDirectory(directory: string): void {
+  const handle = openSync(directory, 'r');
+  try {
+    fsyncSync(handle);
+  } finally {
+    closeSync(handle);
+  }
+}
+
+/** Whether the file at `path` holds exactly the bytes that hash to `digest`. */
+function holds(path: string, digest: string): boolean {
+  try {
+    return sha256Hex(readFileSync(path)) === digest;
+  } catch {
+    return false;
+  }
+}
 
 export interface BlobStore {
   /** Directory the store lives in. */
@@ -47,19 +67,26 @@ export function createBlobStore(root: string): BlobStore {
     put: (bytes) => {
       const digest = sha256Hex(bytes);
       const target = path(digest);
-      if (existsSync(target)) return digest;
+      // A damaged file under this name is written again rather than trusted.
+      if (holds(target, digest)) return digest;
 
       mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
       const temporary = `${target}.tmp-${process.pid}-${Date.now().toString(36)}`;
       const handle = openSync(temporary, 'wx', 0o600);
       try {
-        writeSync(handle, bytes);
-        fsyncSync(handle);
-      } finally {
-        closeSync(handle);
+        try {
+          writeFileSync(handle, bytes);
+          fsyncSync(handle);
+        } finally {
+          closeSync(handle);
+        }
+        // The rename is what makes the name exist: before it, only a temporary file does.
+        renameSync(temporary, target);
+      } catch (error) {
+        rmSync(temporary, { force: true });
+        throw error;
       }
-      // The rename is what makes the name exist: before it, only a temporary file does.
-      renameSync(temporary, target);
+      for (const directory of [dirname(target), join(root, 'sha256'), root]) flushDirectory(directory);
       return digest;
     },
 
