@@ -33,6 +33,14 @@ const CHECK_KEYS = ['run', 'setup', 'timeout_seconds', 'env', 'report', 'proves'
 const PROFILE_KEYS = ['checks', 'allowed_paths', 'owner_review', 'test_patterns'];
 const RULE_KEYS = ['source', 'target', 'merger', 'profile', 'method'];
 
+/** A config is settings, not content: past this it is refused before it is parsed. */
+const MAX_CONFIG_BYTES = 1024 * 1024;
+
+/** The language rows a profile may override, as the test-pattern table names them. */
+const PATTERN_LANGS = ['ts', 'js', 'jsx', 'tsx', 'mjs', 'cjs', 'mts', 'cts', 'go', 'py', 'php', 'all'];
+const PATTERN_FIELDS = ['files', 'assert', 'expected', 'disable'];
+const REGEX_FIELDS = ['assert', 'expected', 'disable'];
+
 const CHECK_NAME = /^[a-z][a-z0-9-]*$/;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MERGERS: readonly Merger[] = ['nova', 'owner'];
@@ -186,11 +194,11 @@ function methodAt(value: unknown, path: Path, problems: Problem[]): MergeMethod 
 }
 
 function buildChecks(value: unknown, problems: Problem[]): Record<string, ConfigCheck> {
-  const checks: Record<string, ConfigCheck> = {};
-  if (value === undefined) return checks;
+  const entries: Array<[string, ConfigCheck]> = [];
+  if (value === undefined) return Object.fromEntries(entries);
   if (!isRecord(value)) {
     problems.push({ path: ['checks'], message: 'checks must be a mapping from check name to its settings' });
-    return checks;
+    return Object.fromEntries(entries);
   }
 
   for (const [name, settings] of Object.entries(value)) {
@@ -234,26 +242,33 @@ function buildChecks(value: unknown, problems: Problem[]): Record<string, Config
     const files =
       stringListAt(settings['files'], [...path, 'files'], `check "${name}" files`, problems, 'a list of file globs') ?? [];
 
-    checks[name] = {
+    entries.push([
       name,
-      run: run ?? '',
-      setup: setup ?? null,
-      timeout_seconds: timeoutSeconds,
-      env,
-      report,
-      proves: proves ?? '',
-      files,
-    };
+      {
+        name,
+        run: run ?? '',
+        setup: setup ?? null,
+        timeout_seconds: timeoutSeconds,
+        env,
+        report,
+        proves: proves ?? '',
+        files,
+      },
+    ]);
   }
-  return checks;
+  return Object.fromEntries(entries);
 }
 
-function buildProfiles(value: unknown, checks: Readonly<Record<string, ConfigCheck>>, problems: Problem[]): Record<string, ConfigProfile> {
-  const profiles: Record<string, ConfigProfile> = {};
-  if (value === undefined) return profiles;
+function buildProfiles(
+  value: unknown,
+  checks: Readonly<Record<string, ConfigCheck>>,
+  problems: Problem[],
+): Record<string, ConfigProfile> {
+  const entries: Array<[string, ConfigProfile]> = [];
+  if (value === undefined) return Object.fromEntries(entries);
   if (!isRecord(value)) {
     problems.push({ path: ['profiles'], message: 'profiles must be a mapping from profile name to its settings' });
-    return profiles;
+    return Object.fromEntries(entries);
   }
 
   for (const [name, settings] of Object.entries(value)) {
@@ -267,7 +282,7 @@ function buildProfiles(value: unknown, checks: Readonly<Record<string, ConfigChe
     const names =
       stringListAt(settings['checks'], [...path, 'checks'], `profile "${name}" checks`, problems, 'a list of check names') ?? [];
     for (const [index, check] of names.entries()) {
-      if (checks[check] === undefined) {
+      if (!Object.hasOwn(checks, check)) {
         problems.push({
           path: [...path, 'checks', index],
           message: `profile "${name}" names the check "${check}", which no check declares`,
@@ -282,19 +297,83 @@ function buildProfiles(value: unknown, checks: Readonly<Record<string, ConfigChe
       'a list of path globs',
     );
     const testPatterns = settings['test_patterns'];
-    if (testPatterns !== undefined && !isRecord(testPatterns)) {
-      problems.push({ path: [...path, 'test_patterns'], message: `profile "${name}" test_patterns must be a mapping` });
-    }
 
-    profiles[name] = {
+    entries.push([
       name,
-      checks: names,
-      allowed_paths: allowedPaths ?? null,
-      owner_review: booleanAt(settings['owner_review'], [...path, 'owner_review'], `profile "${name}" owner_review`, problems),
-      test_patterns: isRecord(testPatterns) ? testPatterns : {},
-    };
+      {
+        name,
+        checks: names,
+        allowed_paths: allowedPaths ?? null,
+        owner_review: booleanAt(settings['owner_review'], [...path, 'owner_review'], `profile "${name}" owner_review`, problems),
+        test_patterns: buildTestPatterns(testPatterns, [...path, 'test_patterns'], `profile "${name}" test_patterns`, problems),
+      },
+    ]);
   }
-  return profiles;
+  return Object.fromEntries(entries);
+}
+
+/** One list of regular expressions, each compiled so a bad one is refused where it is written. */
+function regexListAt(value: unknown, path: Path, label: string, problems: Problem[]): string[] | undefined {
+  if (!Array.isArray(value)) {
+    problems.push({ path, message: `${label} must be a list of regular expressions` });
+    return undefined;
+  }
+  const regexes: string[] = [];
+  for (const [index, entry] of value.entries()) {
+    if (typeof entry !== 'string') {
+      problems.push({ path: [...path, index], message: `${label}[${index}] must be text` });
+      continue;
+    }
+    try {
+      new RegExp(entry);
+    } catch (error) {
+      problems.push({ path: [...path, index], message: `${label}[${index}] is not a regular expression: ${(error as Error).message}` });
+      continue;
+    }
+    regexes.push(entry);
+  }
+  return regexes;
+}
+
+/**
+ * A profile's per-language override of the test-pattern table.
+ *
+ * A language the table does not name, a field it does not have, a value of the wrong shape or
+ * a pattern that does not compile is refused: a pattern nobody can compile silently matches
+ * nothing, which is the same as a test-integrity check that never runs.
+ */
+function buildTestPatterns(value: unknown, path: Path, prefix: string, problems: Problem[]): Record<string, unknown> {
+  const entries: Array<[string, Record<string, unknown>]> = [];
+  if (value === undefined) return Object.fromEntries(entries);
+  if (!isRecord(value)) {
+    problems.push({ path, message: `${prefix} must be a mapping from language to its overrides` });
+    return Object.fromEntries(entries);
+  }
+
+  for (const [language, row] of Object.entries(value)) {
+    const rowPath = [...path, language];
+    const label = `test_patterns "${language}"`;
+    if (!PATTERN_LANGS.includes(language)) {
+      problems.push({ path: rowPath, message: `${prefix} names the language "${language}", which no test-pattern row declares` });
+      continue;
+    }
+    if (!isRecord(row)) {
+      problems.push({ path: rowPath, message: `${label} must be a mapping of fields` });
+      continue;
+    }
+    rejectUnknown(row, PATTERN_FIELDS, rowPath, problems);
+
+    const fields: Record<string, unknown> = {};
+    const files = stringListAt(row['files'], [...rowPath, 'files'], `${label} files`, problems, 'a list of file globs');
+    if (files !== undefined) fields['files'] = files;
+    for (const field of REGEX_FIELDS) {
+      if (row[field] === undefined) continue;
+      const regexes = regexListAt(row[field], [...rowPath, field], `${label} ${field}`, problems);
+      if (regexes !== undefined) fields[field] = regexes;
+    }
+    entries.push([language, fields]);
+  }
+  return Object.fromEntries(entries);
 }
 
 function buildRules(value: unknown, profiles: Readonly<Record<string, ConfigProfile>>, problems: Problem[]): ConfigRule[] {
@@ -321,7 +400,7 @@ function buildRules(value: unknown, profiles: Readonly<Record<string, ConfigProf
 
     const merger = mergerAt(entry['merger'], [...path, 'merger'], `${label} merger`, problems);
     const profile = stringAt(entry['profile'], [...path, 'profile'], `${label} profile`, problems, true);
-    if (profile !== undefined && profiles[profile] === undefined) {
+    if (profile !== undefined && !Object.hasOwn(profiles, profile)) {
       problems.push({ path: [...path, 'profile'], message: `${label} names the profile "${profile}", which no profile declares` });
     }
     const method = methodAt(entry['method'], [...path, 'method'], problems);
@@ -366,7 +445,7 @@ function build(data: unknown, problems: Problem[]): Config {
   const profiles = buildProfiles(data['profiles'], checks, problems);
 
   const defaultProfile = stringAt(data['default_profile'], ['default_profile'], 'default_profile', problems, true);
-  if (defaultProfile !== undefined && profiles[defaultProfile] === undefined) {
+  if (defaultProfile !== undefined && !Object.hasOwn(profiles, defaultProfile)) {
     problems.push({
       path: ['default_profile'],
       message: `default_profile names "${defaultProfile}", which no profile declares`,
@@ -419,13 +498,24 @@ function lineOf(
  */
 export function parseConfig(text: string, options: { readonly path?: string } = {}): Config {
   const name = options.path ?? CONFIG_FILE;
+  const bytes = Buffer.byteLength(text, 'utf8');
+  if (bytes > MAX_CONFIG_BYTES) {
+    throw refusedError(
+      `${name} is larger than 1 MiB (${bytes} bytes).`,
+      'A config names settings and rules; keep the file under 1 MiB.',
+    );
+  }
+
   const counter = new LineCounter();
   const document = parseDocument(text, { lineCounter: counter, uniqueKeys: true });
 
-  if (document.errors.length > 0) {
+  // A warning is a config Nova would read differently from what the owner wrote, such as an
+  // unresolved tag quietly resolved to a plain value; it is refused, never ignored.
+  const refusals = [...document.errors, ...document.warnings];
+  if (refusals.length > 0) {
     throw invalid(
       name,
-      document.errors.map((error) => error.message),
+      refusals.map((refusal) => refusal.message),
     );
   }
 

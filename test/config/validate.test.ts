@@ -176,3 +176,109 @@ test('a rule needs both globs: a missing source or target is named', () => {
     (error: unknown) => isRefused(error) && /rule 1 needs a source glob/.test(messageOf(error)),
   );
 });
+
+test('a name the file mentions is checked against declared names, never against Object.prototype', () => {
+  // 'constructor', 'toString' and 'hasOwnProperty' are own properties of any plain object,
+  // so a lookup that only asks "is it undefined?" would accept a name nobody declared.
+  const inventedCheck = configText({
+    profiles: { standard: { checks: ['constructor'] } },
+  });
+  assert.throws(
+    () => parseConfig(inventedCheck),
+    (error: unknown) =>
+      isRefused(error) && /profile "standard" names the check "constructor", which no check declares/.test(messageOf(error)),
+  );
+
+  const inventedProfile = configText({
+    rules: [{ source: 'feature/*', target: 'develop', merger: 'owner', profile: 'toString' }],
+  });
+  assert.throws(
+    () => parseConfig(inventedProfile),
+    (error: unknown) => isRefused(error) && /rule 1 names the profile "toString"/.test(messageOf(error)),
+  );
+
+  const inventedDefault = configText({ default_profile: 'hasOwnProperty' });
+  assert.throws(
+    () => parseConfig(inventedDefault),
+    (error: unknown) => isRefused(error) && /default_profile names "hasOwnProperty"/.test(messageOf(error)),
+  );
+
+  // A declared name still works, including one that shadows an Object member.
+  const declared = configText({
+    checks: { constructor: { run: 'npm test', proves: 'unit tests pass' } },
+    profiles: { standard: { checks: ['constructor'] } },
+  });
+  assert.deepEqual(parseConfig(declared).profiles['standard']?.checks, ['constructor']);
+});
+
+test('test_patterns names a language and its fields, and every regex compiles', () => {
+  const cases: Array<[Record<string, unknown>, RegExp]> = [
+    [
+      { profiles: { standard: { test_patterns: { rust: { files: ['**/*.rs'] } } } } },
+      /profile "standard" test_patterns names the language "rust"/,
+    ],
+    [
+      { profiles: { standard: { test_patterns: { ts: { asserts: ['x'] } } } } },
+      /unknown key "asserts"/,
+    ],
+    [
+      { profiles: { standard: { test_patterns: { ts: { files: 'x' } } } } },
+      /test_patterns "ts" files must be a list/,
+    ],
+    [
+      { profiles: { standard: { test_patterns: { ts: { assert: ['('] } } } } },
+      /test_patterns "ts" assert\[0\] is not a regular expression/,
+    ],
+    [
+      { profiles: { standard: { test_patterns: { go: { disable: [3] } } } } },
+      /test_patterns "go" disable\[0\] must be text/,
+    ],
+  ];
+  for (const [overrides, pattern] of cases) {
+    assert.throws(
+      () => parseConfig(configText(overrides)),
+      (error: unknown) => isRefused(error) && pattern.test(messageOf(error)),
+    );
+  }
+
+  const patterns = {
+    ts: { files: ['**/*.test.ts'], assert: ['\\bexpect\\s*\\('], expected: [], disable: ['\\.only\\s*\\('] },
+    all: { files: ['**/*.snap'] },
+  };
+  const config = parseConfig(configText({ profiles: { standard: { test_patterns: patterns } } }));
+  assert.deepEqual(config.profiles['standard']?.test_patterns, patterns);
+});
+
+test('a YAML warning is a refusal: an unresolved tag never quietly becomes a plain value', () => {
+  const text = `version: 1
+default_profile: standard
+profiles:
+  standard:
+    checks: []
+rules:
+  - source: feature/*
+    target: develop
+    merger: !x nova
+    profile: standard
+    method: squash
+`;
+  assert.throws(
+    () => parseConfig(text),
+    (error: unknown) => isRefused(error) && /Unresolved tag/.test(messageOf(error)),
+  );
+});
+
+test('nova.yaml has a size limit of 1 MiB', () => {
+  const limit = 1024 * 1024;
+  const oversized = `# ${'a'.repeat(limit)}`;
+  assert.ok(Buffer.byteLength(oversized, 'utf8') > limit);
+  assert.throws(
+    () => parseConfig(oversized),
+    (error: unknown) => isRefused(error) && /larger than 1 MiB/.test(messageOf(error)),
+  );
+
+  const base = configText();
+  const atLimit = `${base}# ${'a'.repeat(limit - base.length - 2)}`;
+  assert.equal(Buffer.byteLength(atLimit, 'utf8'), limit);
+  assert.equal(parseConfig(atLimit).default_profile, 'standard');
+});
