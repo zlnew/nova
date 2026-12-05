@@ -15,6 +15,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { internalError, refusedError, usageError } from '../core/errors.ts';
 import { appendEvent } from '../core/events.ts';
 import { withTx } from '../store/db.ts';
+import { CHALLENGE_TTL_MS } from '../decisions/challenge.ts';
 import type { DecisionKind, DecisionValues } from '../decisions/kinds.ts';
 
 /** scrypt cost parameters; NFR-02.4 fixes all three. */
@@ -278,11 +279,6 @@ export function recordFailedAttempt(db: DatabaseSync, now: Date): RecordedAttemp
   return { recent: attempts.length, lockedUntil };
 }
 
-/** Empties the lockout without touching the stored hash. */
-export function clearFailedAttempts(db: DatabaseSync): void {
-  db.prepare('UPDATE owner_secret SET failed_attempts_json = ? WHERE id = 1').run(attemptStateJson([], null));
-}
-
 /** How a passphrase came to be set. */
 export type SetVia = 'first' | 'current' | 'reset';
 
@@ -314,9 +310,15 @@ function resetDecisionUsed(db: DatabaseSync, decisionId: string): boolean {
   return false;
 }
 
-/** Refuses a reset decision that does not authorise setting a passphrase. */
-function assertResetDecision(db: DatabaseSync, decisionId: string): void {
-  const row = db.prepare('SELECT kind, route FROM decisions WHERE id = ?').get(decisionId);
+/**
+ * Refuses a reset decision that does not authorise setting a passphrase.
+ *
+ * A reset is a way past a forgotten passphrase, so it authorises one set and no more, and only
+ * for as long as the challenge behind it could have lived: a decision left unused expires with
+ * the challenge it came from.
+ */
+function assertResetDecision(db: DatabaseSync, decisionId: string, now: Date): void {
+  const row = db.prepare('SELECT kind, route, created_at FROM decisions WHERE id = ?').get(decisionId);
   if (row === undefined) {
     throw refusedError(
       `No decision ${decisionId} is recorded.`,
@@ -341,6 +343,13 @@ function assertResetDecision(db: DatabaseSync, decisionId: string): void {
       'A reset is used once; record another one with "nova passphrase reset".',
     );
   }
+  const committed = Date.parse(String(row['created_at']));
+  if (!Number.isFinite(committed) || now.getTime() - committed > CHALLENGE_TTL_MS) {
+    throw refusedError(
+      `Reset decision ${decisionId} was made more than ten minutes ago.`,
+      'Run "nova passphrase reset" again and type the new passphrase straight away.',
+    );
+  }
 }
 
 /**
@@ -359,7 +368,7 @@ export function setPassphrase(db: DatabaseSync, request: SetPassphraseRequest): 
     if (secret === undefined) {
       via = 'first';
     } else if (request.resetDecision !== undefined) {
-      assertResetDecision(tx, request.resetDecision);
+      assertResetDecision(tx, request.resetDecision, request.now);
       via = 'reset';
     } else if (request.current === undefined) {
       throw refusedError(
@@ -413,9 +422,10 @@ function instantOf(input: DecisionValues): Date {
 /**
  * Resetting a forgotten passphrase: what the owner is shown, and what committing it changes.
  *
- * The facts hold the state of the lockout and when the passphrase was set, never a secret;
- * committing clears the lockout, and the new passphrase is supplied afterwards by the command
- * that ran the decision.
+ * The facts hold the state of the lockout and when the passphrase was set, never a secret.
+ * Committing records the decision and nothing else: the new passphrase is typed immediately
+ * afterwards and comes back through `setPassphrase`, which is where the lockout is cleared.
+ * A commit that is never followed by a new passphrase therefore changes nothing.
  */
 export const passphraseResetKind: DecisionKind = {
   name: PASSPHRASE_RESET_KIND,
@@ -428,10 +438,9 @@ export const passphraseResetKind: DecisionKind = {
       configured: secret !== undefined,
       set_at: secret?.createdAt ?? null,
       lockout: { locked: lockout.locked, until: lockout.until, recorded: lockout.recent },
-      clears: 'the UI lockout, and then a new passphrase is typed',
+      clears: 'nothing yet: a new passphrase is typed next, and setting it clears the lockout',
     };
   },
-  effect: (db) => {
-    clearFailedAttempts(db);
-  },
+  // The decision authorises one set; the lockout is cleared when that set happens.
+  effect: () => {},
 };

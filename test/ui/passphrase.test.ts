@@ -310,17 +310,37 @@ test('FR-801.2 a passphrase reset cannot be decided through the UI route', () =>
 });
 
 /** A memory database with one passphrase set, for the arithmetic of the lockout. */
-function secretDatabase(at: Date): ReturnType<typeof openDatabase> {
+function secretDatabase(at: Date): { db: ReturnType<typeof openDatabase>; kinds: ReturnType<typeof createDecisionKinds> } {
   const db = openDatabase(':memory:');
   setPassphrase(db, { next: FIRST, now: at });
-  return db;
+  return { db, kinds: createDecisionKinds([passphraseResetKind]) };
+}
+
+/** A committed `passphrase.reset` decision, made at `at`. */
+function resetDecision(
+  db: ReturnType<typeof openDatabase>,
+  kinds: ReturnType<typeof createDecisionKinds>,
+  at: Date,
+): string {
+  const prepared = prepareDecision(kinds, db, {
+    kind: PASSPHRASE_RESET_KIND,
+    subject: 'passphrase',
+    input: { at: at.toISOString() },
+    now: at,
+  });
+  return commitDecision(kinds, db, {
+    challenge_id: prepared.challenge_id,
+    route: 'terminal',
+    typed: prepared.digest,
+    now: at,
+  }).decision_id;
 }
 
 const BASE = new Date('2026-12-05T09:00:00.000Z');
 const minute = (n: number): Date => new Date(BASE.getTime() + n * 60 * 1000);
 
 test('NFR-03.4 the lockout lasts ten minutes from the wrong passphrase that reaches the threshold', () => {
-  const db = secretDatabase(BASE);
+  const { db } = secretDatabase(BASE);
   try {
     // Four spread out, then the fifth almost ten minutes later: the threshold is only reached
     // by the last one, so the lock has to run from there.
@@ -336,6 +356,52 @@ test('NFR-03.4 the lockout lasts ten minutes from the wrong passphrase that reac
     assert.equal(lockoutOf(secret, minute(19.4)).locked, true, 'still locked a moment before ten minutes');
     assert.equal(lockoutOf(secret, minute(19.5)).locked, false, 'open ten minutes after the fifth attempt');
     assert.equal(lockoutOf(secret, minute(19.51)).locked, false);
+  } finally {
+    db.close();
+  }
+});
+
+test('FR-801.2 committing a reset changes nothing; setting the new passphrase is what clears the lockout', () => {
+  const { db, kinds } = secretDatabase(BASE);
+  try {
+    for (let attempt = 0; attempt < LOCKOUT_THRESHOLD; attempt += 1) recordFailedAttempt(db, BASE);
+    const decisionId = resetDecision(db, kinds, BASE);
+
+    const afterCommit = readSecret(db);
+    assert.ok(afterCommit !== undefined);
+    assert.equal(afterCommit.failedAttempts.length, LOCKOUT_THRESHOLD, 'the decision alone clears nothing');
+    assert.equal(lockoutOf(afterCommit, BASE).locked, true);
+
+    const set = setPassphrase(db, { next: SECOND, resetDecision: decisionId, now: BASE });
+    assert.equal(set.via, 'reset');
+    const afterSet = readSecret(db);
+    assert.ok(afterSet !== undefined);
+    assert.deepEqual(afterSet.failedAttempts, [], 'setting the new passphrase clears the lockout');
+    assert.equal(lockoutOf(afterSet, BASE).locked, false);
+    assert.equal(verifyPassphrase(afterSet, SECOND), true);
+  } finally {
+    db.close();
+  }
+});
+
+test('FR-801.2 a reset decision expires as soon as the challenge it came from would have', () => {
+  const { db, kinds } = secretDatabase(BASE);
+  try {
+    const decisionId = resetDecision(db, kinds, BASE);
+
+    assert.throws(
+      () => setPassphrase(db, { next: SECOND, resetDecision: decisionId, now: minute(11) }),
+      (error: unknown) => (error as { exitCode?: number }).exitCode === 4,
+      'a reset decision older than a challenge lives no longer authorises anything',
+    );
+    const unchanged = readSecret(db);
+    assert.ok(unchanged !== undefined);
+    assert.equal(verifyPassphrase(unchanged, FIRST), true, 'the old passphrase is still the one in force');
+
+    const freshId = resetDecision(db, kinds, minute(20));
+    const set = setPassphrase(db, { next: SECOND, resetDecision: freshId, now: minute(29) });
+    assert.equal(set.via, 'reset', 'a reset used inside its ten minutes works');
+    assert.equal(verifyPassphrase(readSecret(db) as never, SECOND), true);
   } finally {
     db.close();
   }

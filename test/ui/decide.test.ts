@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { commitDecision } from '../../src/decisions/challenge.ts';
-import { readSecret } from '../../src/ui/passphrase.ts';
+import { readSecret, setPassphrase } from '../../src/ui/passphrase.ts';
 import { countRows, PASSPHRASE, RESET_SUBJECT, uiSandbox } from './helpers.ts';
 
 /** The readable text of a page, for matching what the owner was told. */
@@ -97,7 +97,7 @@ test('NFR-03.4 five wrong passphrases in ten minutes refuse UI decisions for ten
   }
 });
 
-test('NFR-03.4 FR-801.2 the UI cannot make a passphrase reset; the terminal route clears the lockout', async () => {
+test('NFR-03.4 FR-801.2 the UI cannot make a passphrase reset, and only a new passphrase from the terminal clears the lockout', async () => {
   const ui = await uiSandbox();
   try {
     // The reset is a terminal decision, so the UI refuses it even with the right passphrase.
@@ -121,8 +121,8 @@ test('NFR-03.4 FR-801.2 the UI cannot make a passphrase reset; the terminal rout
     }
     assert.equal(readSecret(ui.db)?.failedAttempts.length, 5);
 
-    // The reset the owner runs now shows the lockout, and committing it in the terminal with
-    // its digest empties the record.
+    // The reset the owner runs now shows the lockout; committing it with the typed digest
+    // records the decision and changes nothing else.
     const reset = ui.prepare('passphrase.reset', RESET_SUBJECT, { at: ui.now().toISOString() });
     const lockout = reset.shown.facts['lockout'] as { locked: boolean; until: string | null; recorded: number };
     assert.equal(lockout.locked, true, 'the owner is shown that the UI is locked');
@@ -135,11 +135,28 @@ test('NFR-03.4 FR-801.2 the UI cannot make a passphrase reset; the terminal rout
       now: ui.now(),
     });
     assert.equal(committed.route, 'terminal');
-    assert.deepEqual(readSecret(ui.db)?.failedAttempts, [], 'the reset clears the lockout');
+    assert.equal(readSecret(ui.db)?.failedAttempts.length, 5, 'the decision alone clears nothing');
 
     const fresh = ui.prepare('test.probe', 'probe-subject');
-    const open = await ui.post(`/decide/${fresh.challenge_id}`, {
+    const stillLocked = await ui.post(`/decide/${fresh.challenge_id}`, {
       challenge_id: fresh.challenge_id,
+      passphrase: PASSPHRASE,
+    });
+    assert.equal(stillLocked.status, 403, 'the UI is still locked after the commit');
+    assert.match(theText(stillLocked.text), /lock/i);
+
+    // The new passphrase is what the reset is for, and setting it is what clears the lockout.
+    const applied = setPassphrase(ui.db, {
+      next: PASSPHRASE,
+      resetDecision: committed.decision_id,
+      now: ui.now(),
+    });
+    assert.equal(applied.via, 'reset');
+    assert.deepEqual(readSecret(ui.db)?.failedAttempts, [], 'setting the new passphrase clears the lockout');
+
+    const after = ui.prepare('test.probe', 'probe-subject');
+    const open = await ui.post(`/decide/${after.challenge_id}`, {
+      challenge_id: after.challenge_id,
       passphrase: PASSPHRASE,
     });
     assert.equal(open.status, 200, theText(open.text));
