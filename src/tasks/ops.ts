@@ -2,14 +2,17 @@
  * The service operations of tasks.
  *
  * Creating a task is one op, so the command line and any other client go through the same
- * validation and the same event. Listing and showing are reads. Approval and cancellation are
- * owner decisions, so they are not here: they are prepared and committed through the decision
- * machinery, which only an interactive terminal reaches.
+ * validation and the same event. Listing and showing are reads. Claiming a task, reading its
+ * package, adding a note and releasing it are the lease ops: every one of them is refused
+ * unless the caller names the lease it holds. Approval and cancellation are owner decisions, so
+ * they are not here: they are prepared and committed through the decision machinery, which only
+ * an interactive terminal reaches.
  */
 import { usageError } from '../core/errors.ts';
 import { envOf } from '../decisions/ops.ts';
 import type { ServiceHandler, ServiceRequest } from '../service/ops.ts';
 import { createTask } from './create.ts';
+import { addNote, claimTask, releaseTask, taskContext } from './leases.ts';
 import { listTasks, showTask } from './read.ts';
 
 type Body = Record<string, unknown>;
@@ -96,5 +99,45 @@ export const taskOpHandlers: Record<string, ServiceHandler> = {
   'task.show': (request, context) => {
     const body = bodyOf(request);
     return showTask(context.db, requiredText(body, 'key', request.op));
+  },
+
+  'task.claim': (request, context) => {
+    const body = bodyOf(request);
+    return claimTask(context.db, {
+      key: requiredText(body, 'key', request.op),
+      agent: text(body, 'agent'),
+      fallback_agent: request.client === 'mcp' ? 'nova' : 'cli',
+      route: routeOf(request),
+      env: envOf(context),
+    });
+  },
+
+  'task.context': (request, context) => {
+    const body = bodyOf(request);
+    return taskContext(context.db, {
+      key: requiredText(body, 'key', request.op),
+      lease_id: requiredText(body, 'lease_id', request.op),
+      env: envOf(context),
+    });
+  },
+
+  'task.note': (request, context) => {
+    const body = bodyOf(request);
+    return addNote(context.db, {
+      key: requiredText(body, 'key', request.op),
+      lease_id: text(body, 'lease_id'),
+      text: requiredText(body, 'text', request.op),
+      env: envOf(context),
+    });
+  },
+
+  'task.release': (request, context) => {
+    const body = bodyOf(request);
+    return releaseTask(context.db, {
+      key: requiredText(body, 'key', request.op),
+      lease_id: requiredText(body, 'lease_id', request.op),
+      route: routeOf(request),
+      env: envOf(context),
+    });
   },
 };
