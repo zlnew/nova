@@ -77,8 +77,10 @@ export const GIT_NO_PROMPT_ARGS: readonly string[] = [
   'core.askPass=',
 ];
 
-/** The SSH command git uses: no interactive prompt, and no connection left hanging. */
-export const GIT_SSH_COMMAND = 'ssh -o BatchMode=yes -o ConnectTimeout=10';
+/** An SSH command with interactive prompting off and no connection left hanging. */
+function batched(command: string): string {
+  return `${command} -o BatchMode=yes -o ConnectTimeout=10`;
+}
 
 /**
  * The environment a git call gets: no prompt, no credential program, no interactive SSH.
@@ -95,7 +97,7 @@ export function gitEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     GIT_TERMINAL_PROMPT: '0',
     GIT_ASKPASS: '',
     GCM_INTERACTIVE: 'never',
-    GIT_SSH_COMMAND,
+    GIT_SSH_COMMAND: batched(env['GIT_SSH_COMMAND'] || 'ssh'),
   };
 }
 
@@ -123,9 +125,34 @@ export async function checkAccess(target: AccessTarget, deps: AccessDeps): Promi
   };
 }
 
+/**
+ * The SSH command the clone itself would use, in git's own order of precedence, so that a
+ * clone which picks its key this way is checked with that key.
+ */
+async function cloneSshCommand(localPath: string, deps: AccessDeps): Promise<string> {
+  const fromEnv = deps.env['GIT_SSH_COMMAND'];
+  if (fromEnv) return batched(fromEnv);
+
+  const configured = await runCommand(
+    'git',
+    [...GIT_NO_PROMPT_ARGS, '-C', localPath, 'config', '--get', 'core.sshCommand'],
+    {
+      env: gitEnv(deps.env),
+      timeoutMs: deps.timeoutMs ?? 10_000,
+      ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+    },
+  );
+  const own = configured.code === 0 ? configured.stdout.trim() : '';
+  if (own !== '') return batched(own);
+
+  const program = deps.env['GIT_SSH'];
+  return batched(program ? `'${program.replaceAll("'", `'\\''`)}'` : 'ssh');
+}
+
 async function checkGit(target: AccessTarget, deps: AccessDeps): Promise<GitHalf> {
+  const sshCommand = await cloneSshCommand(target.localPath, deps);
   const result = await runCommand('git', [...GIT_NO_PROMPT_ARGS, '-C', target.localPath, 'ls-remote', 'origin'], {
-    env: gitEnv(deps.env),
+    env: { ...gitEnv(deps.env), GIT_SSH_COMMAND: sshCommand },
     timeoutMs: deps.timeoutMs ?? 10_000,
     ...(deps.signal === undefined ? {} : { signal: deps.signal }),
     // A repository with many refs answers a long line per ref; only the exit code matters
@@ -143,15 +170,12 @@ async function checkGit(target: AccessTarget, deps: AccessDeps): Promise<GitHalf
   const parsed = parseRemote(target.remoteUrl);
   if (parsed === null || parsed.kind !== 'ssh') return { identity: '', cause: null };
 
-  const greeting = await runCommand(
-    'ssh',
-    ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', `git@${parsed.host}`],
-    {
+  // The command is run through a shell, as git runs it; the host is an argument, never text.
+  const greeting = await runCommand('sh', ['-c', `${sshCommand} "$@"`, 'sh', '-T', `git@${parsed.host}`], {
     env: deps.env,
-      timeoutMs: deps.timeoutMs ?? 10_000,
-      ...(deps.signal === undefined ? {} : { signal: deps.signal }),
-    },
-  );
+    timeoutMs: deps.timeoutMs ?? 10_000,
+    ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+  });
   const text = `${greeting.stdout}\n${greeting.stderr}`;
   const match = GREETING.exec(text);
   return { identity: match?.[1] ?? '', cause: null };

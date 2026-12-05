@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { configText } from '../config/helpers.ts';
 import type { NeededDecision } from '../../src/decisions/needs.ts';
-import { githubPaused } from '../../src/github/access.ts';
+import { checkAccess, githubPaused } from '../../src/github/access.ts';
 import { GitHubAccounts } from '../../src/github/accounts.ts';
 import { apiEndpoint } from '../../src/github/api.ts';
 import { recordAccess } from '../../src/registry/access.ts';
@@ -812,5 +813,48 @@ test('FR-702.4 a repo row written before the check existed is checked at the nex
   } finally {
     await fake.close();
     box.dispose();
+  }
+});
+
+test("FR-702.4 the check reaches the remote with the clone's own SSH command, still without a prompt", async () => {
+  const box = sandbox();
+  const fake = await widgets();
+  try {
+    const clone = cloneWithRemote(box.root, 'widgets', 'git@github.com:acme/widgets.git');
+    const access = accessEnv(box.root, fake, { accounts: { 'owner-one': OWNER_TOKEN }, greeting: 'work-key' });
+    const used = join(box.root, 'own-ssh.log');
+    const own = join(box.root, 'own-ssh.sh');
+    writeFileSync(own, `#!/bin/sh\necho "$*" >> '${used}'\nexec ssh "$@"\n`, { mode: 0o755 });
+    execFileSync('git', ['-C', clone, 'config', 'core.sshCommand', `${own} -o IdentityFile=from-clone`], {
+      env: access.env,
+    });
+    const target = {
+      localPath: clone,
+      remoteUrl: 'git@github.com:acme/widgets.git',
+      owner: 'acme',
+      name: 'widgets',
+      account: 'owner-one',
+    };
+
+    for (const [env, key] of [
+      [access.env, 'from-clone'],
+      // As git itself does, an SSH command in the environment wins over the clone's.
+      [{ ...access.env, GIT_SSH_COMMAND: `${own} -o IdentityFile=from-env` }, 'from-env'],
+    ] as const) {
+      writeFileSync(used, '');
+      const result = await checkAccess(target, { env, accounts: new GitHubAccounts({ env }) });
+      assert.equal(result.gitCause, null);
+      assert.equal(result.gitIdentity, 'work-key');
+
+      const lines = callsOf(used);
+      assert.ok(lines.some((line) => line.includes('upload-pack')), `the remote is reached with it: ${lines.join(' | ')}`);
+      assert.ok(lines.some((line) => line.includes('-T')), `the identity probe uses it: ${lines.join(' | ')}`);
+      for (const line of lines.filter((entry) => !entry.startsWith('-G '))) {
+        assert.ok(line.includes(`IdentityFile=${key}`), line);
+        assert.ok(line.includes('BatchMode=yes'), line);
+      }
+    }
+  } finally {
+    await fake.close();
   }
 });

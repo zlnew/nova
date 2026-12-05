@@ -287,8 +287,8 @@ async function stop(parts: ServiceParts): Promise<void> {
   if (parts.server.listening) await closeServer(parts.server);
 
   // A re-check may still be running. Stop the cycle, cancel the check and wait for it before
-  // the database and the log close, so a stopped service writes nothing afterwards and no
-  // call it made outlives it.
+  // the database and the log close, so the cycle writes nothing afterwards and none of its
+  // calls outlives it. A check that a request started still ends at its own timeout.
   parts.halt();
   parts.recheck.abort();
   await parts.sweep();
