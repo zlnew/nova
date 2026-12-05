@@ -133,9 +133,9 @@ function noteTextOf(value: string): string {
   return text;
 }
 
-/** How many notes one task holds. */
-function notesOfTask(db: DatabaseSync, taskId: string): number {
-  const row = db.prepare('SELECT COUNT(*) AS total FROM notes WHERE task_id = ?').get(taskId);
+/** How many notes holders have added to one task. */
+function holderNotesOfTask(db: DatabaseSync, taskId: string): number {
+  const row = db.prepare("SELECT COUNT(*) AS total FROM notes WHERE task_id = ? AND author <> 'owner'").get(taskId);
   return Number(row?.['total'] ?? 0);
 }
 
@@ -291,10 +291,10 @@ export function addNote(db: DatabaseSync, input: NoteInput): { note_id: string }
     } else {
       task = heldLease(tx, input.key, input.lease_id, now);
       // The package carries every note of the task, so a holder may add only so many.
-      const held = notesOfTask(tx, task.id);
+      const held = holderNotesOfTask(tx, task.id);
       if (held >= MAX_NOTES_PER_TASK) {
         throw refusedError(
-          `Task ${task.key} already holds ${held} notes, and a task takes at most ${MAX_NOTES_PER_TASK}.`,
+          `Task ${task.key} already holds ${held} notes from its holders, and takes at most ${MAX_NOTES_PER_TASK} of them.`,
           'Put what is left in the submission summary or the report; only the owner may add more notes.',
         );
       }

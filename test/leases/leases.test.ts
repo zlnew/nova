@@ -423,3 +423,24 @@ test('notes are bounded per task for the holder, and an owner note is not refuse
     box.close();
   }
 });
+
+test('FR-204.1 notes the owner writes do not use up the count the holder has', async () => {
+  const box = taskSandbox();
+  try {
+    const task = await box.create();
+    for (let index = 0; index < MAX_NOTES_PER_TASK; index += 1) {
+      addNote(box.db, { key: task.key, text: `owner note ${String(index)}`, now: box.now, env: box.env });
+    }
+    const claimed = claim(box, task.key, { agent: 'claude' });
+    const held = addNote(box.db, {
+      key: task.key,
+      lease_id: claimed.lease_id,
+      text: 'the holder still has its own notes',
+      now: later(box, 1),
+      env: box.env,
+    });
+    assert.match(held.note_id, /^[0-9A-HJKMNP-TV-Z]{26}$/);
+  } finally {
+    box.close();
+  }
+});
