@@ -312,3 +312,18 @@ function gitAcceptsBranch(name: string): boolean {
     return false;
   }
 }
+
+test('FR-201.4 more allowed globs, longer ones or ones with control characters than a path needs are refused', async () => {
+  const box = taskSandbox();
+  try {
+    const many = Array.from({ length: 65 }, (_, index) => `src/file-${index}.ts`);
+    for (const allowed_paths of [many, [`src/${'a'.repeat(253)}`], ['src/a\u0000b'], ['src/a\nb']]) {
+      await assert.rejects(box.create({ allowed_paths }), isRefused);
+    }
+    assert.equal(count(box.db, 'tasks'), 0);
+    const edge = await box.create({ allowed_paths: [`src/${'a'.repeat(252)}`] });
+    assert.equal(edge.allowed_paths.length, 1);
+  } finally {
+    box.close();
+  }
+});

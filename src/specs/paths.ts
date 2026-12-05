@@ -96,12 +96,22 @@ export function anyPathMatches(globs: readonly string[], path: string): boolean 
 }
 
 /**
- * The most pairs of glob states one containment check walks before it refuses.
+ * The work containment walks may spend before they refuse, counted in glob positions visited.
  *
- * A pair of short globs settles in a few dozen; the ceiling is what turns a pathological
- * pattern into a refusal instead of an answer nobody waited for.
+ * A pair of short globs settles in a few thousand. One step costs the length of both globs and
+ * is taken once per character they tell apart, so the count covers all three; a ceiling on
+ * pairs alone would not, and a glob of many different characters would run for minutes.
  */
-const MAX_GLOB_PAIRS = 4096;
+const MAX_GLOB_WORK = 4_000_000;
+
+/** Work left to the walks that share it, so many checks for one caller are bounded together. */
+export interface GlobBudget {
+  left: number;
+}
+
+export function globBudget(): GlobBudget {
+  return { left: MAX_GLOB_WORK };
+}
 
 /** Stands for every character that neither glob names, so the alphabet stays finite. */
 const OTHER_CHARACTER = '\u0000';
@@ -182,14 +192,19 @@ function alphabetOf(outer: readonly Token[], inner: readonly Token[]): string[] 
  * latter reaches `src/a/b`), `src/?` does not contain `src/*` (the latter reaches `src/ab`),
  * and `docs/*.md` contains `docs/a.md` but not `docs/**.md`. Equal globs contain each other.
  *
- * The walk is a breadth-first search over pairs of position sets with a ceiling, so a pattern
- * built to backtrack settles or refuses in bounded work. Containment that cannot be shown is
- * refused: a caller that narrows permissions must not be handed a yes it cannot prove.
+ * Equal globs, and an inner glob that is one plain path, are answered directly. Otherwise the
+ * walk is a breadth-first search over pairs of position sets that spends from a budget, so a
+ * pattern built to be slow settles or refuses in bounded work. Containment that cannot be shown
+ * is refused: a caller that narrows permissions must not be handed a yes it cannot prove.
  */
-export function pathGlobContains(outer: string, inner: string): boolean {
+export function pathGlobContains(outer: string, inner: string, budget: GlobBudget = globBudget()): boolean {
+  if (outer === inner) return true;
+  if (!inner.includes('*') && !inner.includes('?')) return pathGlobMatches(outer, inner);
+
   const outerTokens = tokensOf(outer);
   const innerTokens = tokensOf(inner);
   const symbols = alphabetOf(outerTokens, innerTokens);
+  const step = innerTokens.length + outerTokens.length + 2;
 
   const seen = new Set<string>();
   let wave: Array<[Uint8Array, Uint8Array]> = [
@@ -202,12 +217,13 @@ export function pathGlobContains(outer: string, inner: string): boolean {
       const key = `${stateKey(innerStates)}|${stateKey(outerStates)}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      if (seen.size > MAX_GLOB_PAIRS) return false;
 
       // A string the inner glob accepts and the outer one does not is the whole counter-example.
       if (accepted(innerStates, innerTokens) && !accepted(outerStates, outerTokens)) return false;
 
       for (const symbol of symbols) {
+        budget.left -= step;
+        if (budget.left < 0) return false;
         const innerNext = advance(innerTokens, innerStates, symbol);
         if (!statesLeft(innerNext)) continue;
         next.push([innerNext, advance(outerTokens, outerStates, symbol)]);

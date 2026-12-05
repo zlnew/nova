@@ -69,3 +69,32 @@ test('FR-201.4 a long adversarial glob is decided in bounded work', () => {
 
   assert.ok(Date.now() - started < 2000, 'a glob built to backtrack is settled without backtracking');
 });
+
+/** `count` different letters, so that the two globs tell that many characters apart. */
+const distinct = (count: number): string =>
+  Array.from({ length: count }, (_, index) => String.fromCodePoint(0x100 + index)).join('');
+
+test('FR-201.4 a glob of very many different characters is decided or refused quickly', () => {
+  const started = Date.now();
+  // Without a wildcard the inner glob is one path, so the matcher answers it exactly.
+  assert.equal(pathGlobContains('**', distinct(4000)), true);
+  assert.equal(pathGlobContains('src/**', distinct(4000)), false);
+  // With one, what cannot be shown within the work allowed is refused.
+  assert.equal(pathGlobContains('**', `${distinct(4000)}*`), false);
+  assert.equal(pathGlobContains(`${distinct(4000)}**`, `${distinct(4000)}*`), false);
+  assert.ok(Date.now() - started < 3000, 'the work does not grow with the product of letters and length');
+});
+
+test('FR-201.4 many containment checks that share one budget stop when it is spent', () => {
+  const budget = { left: 4_000_000 };
+  const started = Date.now();
+  for (let index = 0; index < 2000; index += 1) {
+    pathGlobContains('**', `${distinct(150)}${index}*`, budget);
+  }
+  assert.ok(budget.left <= 0);
+  assert.ok(Date.now() - started < 5000);
+  // An equal glob and a plain path need no walk, so they still get their true answer.
+  assert.equal(pathGlobContains('src/*', 'src/*', budget), true);
+  assert.equal(pathGlobContains('src/*', 'src/a.ts', budget), true);
+  assert.equal(pathGlobContains('src/**', 'src/*', budget), false);
+});

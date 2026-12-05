@@ -27,7 +27,7 @@ import { GIT_NO_PROMPT_ARGS, remoteGitEnv } from '../github/access.ts';
 import { resolveRepo } from '../registry/store.ts';
 import type { ProjectRow, RepoRow } from '../registry/types.ts';
 import { approvedRequirementIds } from '../specs/approved.ts';
-import { pathGlobContains } from '../specs/paths.ts';
+import { globBudget, pathGlobContains } from '../specs/paths.ts';
 import { withTx } from '../store/db.ts';
 import { ulid } from '../store/id.ts';
 import { appendTransitionEvent, settleReady, type TransitionBy } from './states.ts';
@@ -90,6 +90,10 @@ function listed(values: readonly string[]): string[] {
   return items;
 }
 
+/** A task names the few places it may touch; these bound what one request can ask for. */
+const MAX_ALLOWED_GLOBS = 64;
+const MAX_ALLOWED_GLOB_LENGTH = 256;
+
 /** Characters git refuses anywhere in a reference name. */
 const REFUSED_CHARACTERS = new Set([' ', '~', '^', ':', '?', '*', '[', '\\']);
 
@@ -150,6 +154,12 @@ function branchName(value: string, field: 'source' | 'target'): string {
 function allowedPath(glob: string): string {
   const trimmed = glob.trim();
   if (trimmed === '') throw usageError('--allow needs a glob.', 'Pass a repo-relative glob such as "src/**".');
+  if (trimmed.length > MAX_ALLOWED_GLOB_LENGTH || /\p{Cc}/u.test(trimmed)) {
+    throw refusedError(
+      `--allow takes a glob of at most ${MAX_ALLOWED_GLOB_LENGTH} characters, with no control characters.`,
+      'Pass a repo-relative glob such as "src/**".',
+    );
+  }
   if (trimmed.startsWith('/') || trimmed.includes('\\') || trimmed.split('/').includes('..')) {
     throw refusedError(
       `--allow ${trimmed} is not a path inside the repo.`,
@@ -261,8 +271,10 @@ function checkAllowedPaths(
   const restriction = profile.allowed_paths;
   if (restriction === null) return;
 
+  // One budget for the whole request, however many globs it and the profile bring.
+  const budget = globBudget();
   for (const glob of allowedPaths) {
-    if (restriction.some((pattern) => pathGlobContains(pattern, glob))) continue;
+    if (restriction.some((pattern) => pathGlobContains(pattern, glob, budget))) continue;
     throw refusedError(
       `--allow ${glob} is not inside the allowed paths of profile "${rule.profile}" (${project.slug}).`,
       restriction.length === 0
@@ -334,6 +346,12 @@ export async function createTask(db: DatabaseSync, input: CreateTaskInput): Prom
   }
 
   const allowedPaths = listed(input.allowed_paths ?? []).map(allowedPath);
+  if (allowedPaths.length > MAX_ALLOWED_GLOBS) {
+    throw refusedError(
+      `--allow was given ${allowedPaths.length} globs; a task takes at most ${MAX_ALLOWED_GLOBS}.`,
+      'Pass wider globs, such as "src/**".',
+    );
+  }
   const dependencyKeys = listed(input.depends_on ?? []).map((key) => key.toUpperCase());
 
   const { repo, project } = resolveTarget(db, input);
