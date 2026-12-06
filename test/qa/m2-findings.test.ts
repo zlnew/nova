@@ -130,7 +130,7 @@ test('F6 a cancel that lands while the submission step is in flight leaves no pu
   }
 });
 
-test('F7 a status whose answer was lost is not posted twice with the same text', on, async () => {
+test('F7 a status whose answer was lost is not posted twice with the same text', async () => {
   const r = await m2Rig();
   try {
     const hold = r.proxy.hold((method, path) => method === 'POST' && /\/statuses\//.test(path));

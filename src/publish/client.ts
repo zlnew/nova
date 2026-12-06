@@ -208,6 +208,12 @@ interface Call {
   readonly etag?: string | undefined;
   /** True for the calls that create content and so take a slot from the limiter. */
   readonly creates: boolean;
+  /**
+   * True for a call whose answer being lost is decided by reading back what GitHub holds, never
+   * by sending it again: GitHub keeps a status posted twice with the same text, and the copy is a
+   * line a person reads twice.
+   */
+  readonly resolvedByRead?: boolean;
   readonly what: string;
 }
 
@@ -279,6 +285,11 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
         } catch (error) {
           const cause = error instanceof Error ? firstLine(error.message) : 'the request failed';
           limiter.noteResponse(0, null);
+          // Nothing answered, and nothing says the request was not taken: the caller reads back
+          // what GitHub holds instead of risking a second copy of the same write.
+          if (call.resolvedByRead === true) {
+            return { ok: false, kind: 'unreachable', status: 0, cause: `nothing answered for ${call.what}: ${cause}` };
+          }
           if (attempt + 1 >= maxAttempts) {
             return { ok: false, kind: 'unreachable', status: 0, cause: `the GitHub API could not be reached: ${cause}` };
           }
@@ -396,6 +407,7 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
           path: `/statuses/${encodeURIComponent(sha)}`,
           body: { state: input.state, context: input.context, description: input.description },
           creates: true,
+          resolvedByRead: true,
           what: `the status of ${sha}`,
         },
         statusOf,
