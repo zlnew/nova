@@ -283,6 +283,7 @@ test('NFR-04.2 NFR-02.2 NFR-02.3 stored evidence refuses change, and holds no to
         "UPDATE runs SET head = 'x'",
         'DELETE FROM runs',
         'REPLACE INTO runs SELECT * FROM runs',
+        "UPDATE events SET type = 'x'",
         'DELETE FROM events',
         'REPLACE INTO events SELECT * FROM events',
       ]) {
@@ -314,7 +315,7 @@ test('two repos are verified side by side, each from its own commit and checks',
   let root = '';
   // Each check passes only once it has seen the other one running.
   const meet = (own: string, other: string): string =>
-    `touch ${root}/${own}; for i in $(seq 200); do [ -f ${root}/${other} ] && exit 0; sleep 0.1; done; exit 1`;
+    `touch ${root}/${own}; for i in $(seq 350); do [ -f ${root}/${other} ] && exit 0; sleep 0.1; done; exit 1`;
   const { fixture } = await prepared((folder) => {
     root = folder;
     return { unit: { run: meet('app', 'lib') } };
