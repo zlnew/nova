@@ -22,9 +22,19 @@ export interface ServiceInfo {
   readonly settings: ServiceSettings;
 }
 
+/** What an operation that queues a run tells the service: work has arrived. */
+export interface RunWaker {
+  wake(): void;
+}
+
 /** Everything an operation may use. */
 export interface ServiceContext {
   readonly db: DatabaseSync;
   readonly log: ServiceLogger;
   readonly info: ServiceInfo;
+  /**
+   * The run queue of this service, when one is going. An operation that queues a run wakes a
+   * worker with it so the verification starts at once rather than at the next idle check.
+   */
+  readonly runs?: RunWaker | undefined;
 }

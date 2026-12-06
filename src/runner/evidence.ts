@@ -1,0 +1,587 @@
+/**
+ * Turning what a run observed into evidence, and an outcome the task can act on.
+ *
+ * Evidence is the record of a judgement: one row per gate and per check, holding the command
+ * that ran, its exit code, what it found, the bytes it left and the merges and digests it was
+ * about. It is written once, by the service, and never changed: the schema refuses an update and
+ * a delete, and the run columns that say what was judged are frozen as soon as a row of its
+ * evidence exists. The state and the outcome stay writable, so a run whose evidence landed but
+ * whose outcome did not can still be settled from its own rows.
+ *
+ * Everything a run's evidence is about commits together: the evidence, the outcome, the run's
+ * verdict and the task's move. A settled run whose head, approved config or task moved while it
+ * ran writes nothing at all — its outcome is dropped, the task returns to SUBMITTED, and the
+ * head that is on the pull request now gets a run of its own. That is what keeps a run from
+ * moving a task it no longer describes.
+ *
+ * The outcome follows the gates that exist: a check that failed, timed out or never ran fails
+ * its gate, and so does a merge that could not be made. A `code` gate that fails sends the
+ * change back to the agent; an `owner` gate that fails asks the owner to decide. The static
+ * gates of the owner's config join that list with their own kind, and the outcome keeps
+ * following them without another rule here.
+ */
+import type { DatabaseSync } from 'node:sqlite';
+import { approvedVersion } from '../config/approved.ts';
+import { withTx } from '../store/db.ts';
+import { ulid } from '../store/id.ts';
+import { transition } from '../tasks/states.ts';
+import { findTaskById, type TaskRow } from '../tasks/store.ts';
+import type { Artifact, CheckEvidence, MergeOutcome, RunResult } from './types.ts';
+import { findManagedPr, findRun, type ManagedPrRow, type RunRow } from './queue.ts';
+
+/** The four results evidence can hold. WAIVED is a view over live waivers, never a row. */
+export type EvidenceResult = 'PASS' | 'FAIL' | 'NOT_RUN' | 'INCONCLUSIVE';
+
+/** One finding of a gate: a path, the line it is about, and what was wrong with it. */
+export interface EvidenceFinding {
+  readonly file: string;
+  /** The line in the judged content, when the finding is about one. */
+  readonly line: number | null;
+  readonly kind: string;
+  readonly text: string;
+}
+
+/** One `evidence` row as this module writes it. */
+export interface EvidenceRow {
+  readonly gate: string;
+  readonly check: string | null;
+  readonly command: string | null;
+  readonly exit_code: number | null;
+  readonly result: EvidenceResult;
+  readonly findings: readonly EvidenceFinding[];
+  /** The per-test results of a check's report, when one was read and parsed. */
+  readonly tests_blob: string | null;
+  readonly artifacts: readonly Artifact[];
+  readonly started_at: string;
+  readonly ended_at: string;
+}
+
+/**
+ * One gate as the outcome reads it.
+ *
+ * `kind` says who can answer a failure: `code` sends the change back to the agent, `owner` asks
+ * the owner to decide. A gate that did not run is not a pass.
+ */
+export interface GateVerdict {
+  readonly gate: string;
+  readonly kind: 'code' | 'owner';
+  readonly result: EvidenceResult;
+  readonly summary: string;
+}
+
+/** How many conflicting paths one summary names before it says how many are left. */
+const SUMMARY_PATHS = 5;
+
+/** The longest summary one gate reports. */
+const SUMMARY_CHARS = 500;
+
+function bounded(text: string): string {
+  return text.length > SUMMARY_CHARS ? `${text.slice(0, SUMMARY_CHARS - 3)}...` : text;
+}
+
+/** `a, b and 3 more`, bounded. */
+function pathsText(paths: readonly string[]): string {
+  const shown = paths.slice(0, SUMMARY_PATHS);
+  const rest = paths.length - shown.length;
+  return rest > 0 ? `${shown.join(', ')} and ${String(rest)} more` : shown.join(', ');
+}
+
+/** What one check came to, in the words a failure summary uses. */
+function resultWord(result: EvidenceResult): string {
+  switch (result) {
+    case 'PASS':
+      return 'passed';
+    case 'FAIL':
+      return 'failed';
+    case 'NOT_RUN':
+      return 'did not run';
+    case 'INCONCLUSIVE':
+      return 'was inconclusive';
+  }
+}
+
+/** What one check came to, in the words a failure summary uses. */
+function checkSummary(check: CheckEvidence): string {
+  const code = check.exit_code === null ? '' : ` (exit code ${String(check.exit_code)})`;
+  const notes = check.notes.length === 0 ? '' : `: ${check.notes.join('; ')}`;
+  return `${check.check} ${resultWord(check.result)}${code}${notes}`;
+}
+
+function worst(results: readonly EvidenceResult[]): EvidenceResult {
+  if (results.includes('FAIL')) return 'FAIL';
+  if (results.includes('INCONCLUSIVE')) return 'INCONCLUSIVE';
+  if (results.includes('NOT_RUN')) return 'NOT_RUN';
+  return 'PASS';
+}
+
+/**
+ * The gate rows and the verdicts of one run.
+ *
+ * The merge is the first thing that can stop a run; when it conflicts there is no merge result
+ * to check, so the only row is the conflict, with the paths git could not decide. A profile
+ * with no checks cannot verify anything: its one row says the gate did not run, which is not a
+ * pass. Otherwise one row per check, in the order they ran.
+ */
+export function gateResults(result: RunResult): { rows: EvidenceRow[]; verdicts: GateVerdict[] } {
+  if (result.merge !== null && result.merge.kind === 'unrelated') {
+    // No path is involved: the finding is about the two histories, so its file is empty.
+    const summary = 'the commit shares no history with the target, so nothing it holds would land';
+    return {
+      rows: [
+        {
+          gate: 'merge',
+          check: null,
+          command: null,
+          exit_code: null,
+          result: 'FAIL',
+          findings: [{ file: '', line: null, kind: 'unrelated', text: summary }],
+          tests_blob: null,
+          artifacts: [],
+          started_at: result.started_at,
+          ended_at: result.ended_at,
+        },
+      ],
+      verdicts: [{ gate: 'merge', kind: 'code', result: 'FAIL', summary }],
+    };
+  }
+
+  if (result.merge !== null && result.merge.kind === 'conflict') {
+    const findings = result.merge.paths.map(
+      (path): EvidenceFinding => ({
+        file: path,
+        line: null,
+        kind: 'conflict',
+        text: 'the merge could not decide this path',
+      }),
+    );
+    const summary = `the merge conflicts in ${pathsText(result.merge.paths)}`;
+    return {
+      rows: [
+        {
+          gate: 'merge',
+          check: null,
+          command: null,
+          exit_code: null,
+          result: 'FAIL',
+          findings,
+          tests_blob: null,
+          artifacts: [],
+          started_at: result.started_at,
+          ended_at: result.ended_at,
+        },
+      ],
+      verdicts: [{ gate: 'merge', kind: 'code', result: 'FAIL', summary: bounded(summary) }],
+    };
+  }
+
+  if (result.checks.length === 0) {
+    return {
+      rows: [
+        {
+          gate: 'checks',
+          check: null,
+          command: null,
+          exit_code: null,
+          result: 'NOT_RUN',
+          findings: [],
+          tests_blob: null,
+          artifacts: [],
+          started_at: result.started_at,
+          ended_at: result.ended_at,
+        },
+      ],
+      verdicts: [
+        {
+          gate: 'checks',
+          kind: 'code',
+          result: 'NOT_RUN',
+          summary: 'no check ran: the profile declares none, so nothing verified this change',
+        },
+      ],
+    };
+  }
+
+  const rows: EvidenceRow[] = result.checks.map((check) => ({
+    gate: 'checks',
+    check: check.check,
+    command: check.command,
+    exit_code: check.exit_code,
+    result: check.result,
+    findings: [],
+    tests_blob: null,
+    artifacts: [...check.artifacts],
+    started_at: check.started_at,
+    ended_at: check.ended_at,
+  }));
+  const failed = result.checks.filter((check) => check.result !== 'PASS');
+  const summary =
+    failed.length === 0
+      ? result.checks.map((check) => check.check).join(', ')
+      : failed.map((check) => checkSummary(check)).join('; ');
+
+  return {
+    rows,
+    verdicts: [
+      {
+        gate: 'checks',
+        kind: 'code',
+        result: worst(result.checks.map((check) => check.result)),
+        summary: bounded(summary),
+      },
+    ],
+  };
+}
+
+/** The outcome word the run and its pull request record. */
+export type RunOutcome = 'changes_requested' | 'needs_approval' | 'review' | 'verified';
+
+export interface Outcome {
+  readonly state: 'CHANGES_REQUESTED' | 'NEEDS_APPROVAL' | 'REVIEW' | 'VERIFIED';
+  readonly word: RunOutcome;
+  readonly gates: readonly GateVerdict[];
+}
+
+/**
+ * The state a run's gates bring the task to.
+ *
+ * Every gate passed: the run passes, and the profile decides whether the owner still reviews
+ * it. Any other gate failed: a `code` gate sends the change back to the agent, and only an
+ * `owner` gate asks the owner to decide. A gate that did not run counts as a failure, so an
+ * unverifiable change is never reported as verified.
+ */
+export function outcomeOf(verdicts: readonly GateVerdict[], ownerReview: boolean): Outcome {
+  const failed = verdicts.filter((verdict) => verdict.result !== 'PASS');
+  if (failed.length === 0) {
+    return ownerReview
+      ? { state: 'REVIEW', word: 'review', gates: verdicts }
+      : { state: 'VERIFIED', word: 'verified', gates: verdicts };
+  }
+  if (failed.some((verdict) => verdict.kind === 'code')) {
+    return { state: 'CHANGES_REQUESTED', word: 'changes_requested', gates: verdicts };
+  }
+  return { state: 'NEEDS_APPROVAL', word: 'needs_approval', gates: verdicts };
+}
+
+export interface FinishInput {
+  readonly run_id: string;
+  readonly result: RunResult;
+  /** The approved config version's digest the run used. */
+  readonly config_digest: string;
+  readonly spec_digests: Readonly<Record<string, string>>;
+  readonly owner_review: boolean;
+  readonly now: Date;
+  /** True when the service is stopping: the run goes back to the queue instead of being judged. */
+  readonly aborted: boolean;
+}
+
+/** What settling a run did. */
+export type FinishResult =
+  | { readonly kind: 'done'; readonly task: string; readonly outcome: RunOutcome }
+  | { readonly kind: 'requeued'; readonly task: string }
+  | { readonly kind: 'interrupted'; readonly task: string; readonly cause: string }
+  | { readonly kind: 'dropped'; readonly reason: string };
+
+/**
+ * Settles one running run: evidence, outcome, run row and task state, in one transaction.
+ *
+ * A stop re-queues the run untouched; a run that never reached a merge result is interrupted
+ * and its cause is logged, never stored as a verdict. Before anything is written, the run is
+ * compared with what it was about: a task that moved, a head that moved and an approved config
+ * that moved all drop the outcome, so nothing is recorded that no longer describes the pull
+ * request.
+ */
+export function finishRun(db: DatabaseSync, input: FinishInput): FinishResult {
+  return withTx(db, (tx) => settle(tx, input));
+}
+
+function settle(db: DatabaseSync, input: FinishInput): FinishResult {
+  const run = findRun(db, input.run_id);
+  if (run === undefined) return { kind: 'dropped', reason: 'the run is gone' };
+  if (run.state !== 'running') return { kind: 'dropped', reason: `the run is ${run.state}` };
+
+  const pr = findManagedPr(db, run.pr_id);
+  if (pr === undefined) {
+    db.prepare("UPDATE runs SET state = 'interrupted' WHERE id = ? AND state = 'running'").run(run.id);
+    return { kind: 'dropped', reason: 'its pull request is gone' };
+  }
+  const task = pr.task_id === null ? undefined : findTaskById(db, pr.task_id);
+  const key = task?.key ?? '';
+
+  if (input.aborted) {
+    requeue(db, run, task, pr);
+    return { kind: 'requeued', task: key };
+  }
+
+  if (input.result.failure !== null) {
+    interrupt(db, run, task, pr, input.result.failure, input.now);
+    return { kind: 'interrupted', task: key, cause: input.result.failure };
+  }
+
+  const moved = movedSince(db, run, pr, task, input);
+  if (moved !== null) {
+    interrupt(db, run, task, pr, moved, input.now);
+    return { kind: 'dropped', reason: moved };
+  }
+  // `movedSince` answered null only with a task that still waits for this run.
+  const waiting = task as TaskRow;
+
+  const { rows, verdicts } = gateResults(input.result);
+  const outcome = outcomeOf(verdicts, input.owner_review);
+
+  // The judged columns are written before the evidence that freezes them, and the state and
+  // outcome after it, so the row never holds a verdict its own evidence cannot explain.
+  const judged = db
+    .prepare(
+      "UPDATE runs SET target_tip = ?, merge_result = ?, merge_tree = ? WHERE id = ? AND state = 'running'",
+    )
+    .run(
+      input.result.target_tip,
+      mergeCommitOf(input.result.merge),
+      mergeTreeOf(input.result.merge),
+      run.id,
+    );
+  if (Number(judged.changes) !== 1) return { kind: 'dropped', reason: 'the run moved while it was being settled' };
+
+  const insert = db.prepare(
+    `INSERT INTO evidence (id, run_id, gate, check_name, command, exit_code, result, findings_json,
+                           tests_blob, artifacts_json, started_at, ended_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  for (const row of rows) {
+    insert.run(
+      ulid(input.now.getTime()),
+      run.id,
+      row.gate,
+      row.check,
+      row.command,
+      row.exit_code,
+      row.result,
+      JSON.stringify(row.findings),
+      row.tests_blob,
+      JSON.stringify(row.artifacts.map((artifact) => ({ name: artifact.name, sha256: artifact.digest, bytes: artifact.bytes }))),
+      row.started_at,
+      row.ended_at,
+      input.now.toISOString(),
+    );
+  }
+
+  db.prepare("UPDATE runs SET state = 'done', outcome = ? WHERE id = ?").run(outcome.word, run.id);
+  db.prepare('UPDATE managed_prs SET state = ? WHERE id = ?').run(outcome.word, pr.id);
+
+  transition(db, {
+    key: waiting.key,
+    to: outcome.state,
+    by: 'service',
+    actor: 'service',
+    route: 'service',
+    now: input.now,
+    data: { run: run.id, outcome: outcome.word, gates: verdicts.map((verdict) => ({ gate: verdict.gate, result: verdict.result })) },
+  });
+
+  return { kind: 'done', task: waiting.key, outcome: outcome.word };
+}
+
+/**
+ * The merge result a run records, and its tree: null when what the run judged is no merge
+ * result at all — a conflict, or a history the target does not share.
+ */
+function mergeCommitOf(merge: MergeOutcome | null): string | null {
+  return merge === null || merge.kind === 'conflict' || merge.kind === 'unrelated' ? null : merge.commit;
+}
+
+function mergeTreeOf(merge: MergeOutcome | null): string | null {
+  return merge === null || merge.kind === 'conflict' || merge.kind === 'unrelated' ? null : merge.tree;
+}
+
+/**
+ * What moved under a run that is being settled, or null when it still describes what it judged.
+ *
+ * The head is the one the pull request holds now, the config is the version that binds now and
+ * the task must still be VERIFYING for this run.
+ */
+function movedSince(
+  db: DatabaseSync,
+  run: RunRow,
+  pr: ManagedPrRow,
+  task: TaskRow | undefined,
+  input: FinishInput,
+): string | null {
+  if (task === undefined) return 'its task is gone';
+  if (task.state !== 'VERIFYING') return `its task is ${task.state}`;
+  if (pr.head_sha !== run.head) return 'the pull request holds another head';
+  const approved = approvedVersion(db, pr.repo_id);
+  if (approved === undefined) return 'no config version is approved any more';
+  if (approved.digest !== input.config_digest) return 'the approved config changed';
+  return null;
+}
+
+/** Puts a run and its task back where a stop found them, with nothing judged. */
+function requeue(db: DatabaseSync, run: RunRow, task: TaskRow | undefined, pr: ManagedPrRow): void {
+  db.prepare("UPDATE runs SET state = 'queued' WHERE id = ? AND state = 'running'").run(run.id);
+  if (pr.task_id === null) return;
+  db.prepare("UPDATE managed_prs SET state = 'queued' WHERE id = ?").run(pr.id);
+  if (task === undefined || task.state !== 'VERIFYING') return;
+  transition(db, {
+    key: task.key,
+    to: 'SUBMITTED',
+    by: 'service',
+    actor: 'service',
+    route: 'service',
+    data: { reason: 'the service stopped during the run', run: run.id },
+  });
+}
+
+/** Ends a run that judged nothing, and returns its task to SUBMITTED when it still waits. */
+function interrupt(
+  db: DatabaseSync,
+  run: RunRow,
+  task: TaskRow | undefined,
+  pr: ManagedPrRow,
+  cause: string,
+  now: Date,
+): void {
+  db.prepare("UPDATE runs SET state = 'interrupted' WHERE id = ? AND state = 'running'").run(run.id);
+  if (task === undefined || task.state !== 'VERIFYING') return;
+  db.prepare("UPDATE managed_prs SET state = 'queued' WHERE id = ?").run(pr.id);
+  transition(db, {
+    key: task.key,
+    to: 'SUBMITTED',
+    by: 'service',
+    actor: 'service',
+    route: 'service',
+    now,
+    data: { reason: cause, run: run.id },
+  });
+}
+
+export interface AbandonInput {
+  readonly run_id: string;
+  /** Why the service could not finish the run, kept as one line. */
+  readonly cause: string;
+  readonly now: Date;
+}
+
+/**
+ * Settles a running run the service could not finish, as a last resort.
+ *
+ * A run that threw before its verdict was written judged nothing, so it becomes interrupted and
+ * its task goes back to SUBMITTED: nothing was decided, and the next cycle may try again. It
+ * stands alone in its own transaction, because the reason it is called is that the caller's own
+ * transaction did not commit. It answers whether the run was still running and is now settled.
+ */
+export function abandonRun(db: DatabaseSync, input: AbandonInput): boolean {
+  return withTx(db, (tx) => {
+    const run = findRun(tx, input.run_id);
+    if (run === undefined || run.state !== 'running') return false;
+    const pr = findManagedPr(tx, run.pr_id);
+    if (pr === undefined) {
+      tx.prepare("UPDATE runs SET state = 'interrupted' WHERE id = ? AND state = 'running'").run(run.id);
+      return true;
+    }
+    const task = pr.task_id === null ? undefined : findTaskById(tx, pr.task_id);
+    interrupt(tx, run, task, pr, input.cause, input.now);
+    return true;
+  });
+}
+
+/** One gate of a task's last failed run, as the task status and the package report it. */
+export interface FailureGate {
+  readonly gate: string;
+  readonly result: EvidenceResult;
+  readonly summary: string;
+}
+
+/** The latest failed verification of a task. */
+export interface LastFailure {
+  readonly run_id: string;
+  readonly gates: readonly FailureGate[];
+}
+
+interface EvidenceStored {
+  readonly gate: string;
+  readonly check: string | null;
+  readonly exit_code: number | null;
+  readonly result: EvidenceResult;
+  readonly findings: readonly EvidenceFinding[];
+}
+
+const FAILURE_OUTCOMES = new Set(['changes_requested', 'needs_approval', 'failed']);
+
+/**
+ * The last run of one task that failed, with one entry per failing gate.
+ *
+ * It is read from the stored evidence, never from a package or a claim: the summary an agent
+ * sees is the one the service recorded when it judged the commit.
+ */
+export function lastFailureOf(db: DatabaseSync, taskId: string): LastFailure | null {
+  const rows = db
+    .prepare(
+      `SELECT r.id AS id, r.outcome AS outcome FROM runs r JOIN managed_prs p ON p.id = r.pr_id
+        WHERE p.task_id = ? AND r.state = 'done' AND r.outcome IS NOT NULL
+        ORDER BY r.created_at DESC, r.rowid DESC`,
+    )
+    .all(taskId) as Array<Record<string, unknown>>;
+
+  for (const candidate of rows) {
+    if (!FAILURE_OUTCOMES.has(String(candidate['outcome'] ?? ''))) continue;
+    const runId = String(candidate['id']);
+    const stored = db.prepare('SELECT * FROM evidence WHERE run_id = ? ORDER BY gate, check_name').all(runId) as Array<
+      Record<string, unknown>
+    >;
+    const failing = stored
+      .map((entry) => evidenceOf(entry))
+      .filter((entry): entry is EvidenceStored => entry !== null && entry.result !== 'PASS');
+    if (failing.length > 0) return { run_id: runId, gates: gatesOf(failing) };
+  }
+  return null;
+}
+
+function evidenceOf(row: Record<string, unknown>): EvidenceStored | null {
+  const result = String(row['result']);
+  if (result !== 'PASS' && result !== 'FAIL' && result !== 'NOT_RUN' && result !== 'INCONCLUSIVE') return null;
+  let findings: EvidenceFinding[] = [];
+  try {
+    const parsed: unknown = JSON.parse(String(row['findings_json'] ?? '[]'));
+    if (Array.isArray(parsed)) findings = parsed as EvidenceFinding[];
+  } catch {
+    findings = [];
+  }
+  return {
+    gate: String(row['gate']),
+    check: row['check_name'] === null || row['check_name'] === undefined ? null : String(row['check_name']),
+    exit_code: row['exit_code'] === null || row['exit_code'] === undefined ? null : Number(row['exit_code']),
+    result,
+    findings,
+  };
+}
+
+/** One summary per failing gate, in the order the gates ran. */
+function gatesOf(failing: readonly EvidenceStored[]): FailureGate[] {
+  const byGate = new Map<string, EvidenceStored[]>();
+  for (const entry of failing) {
+    const group = byGate.get(entry.gate) ?? [];
+    group.push(entry);
+    byGate.set(entry.gate, group);
+  }
+
+  const gates: FailureGate[] = [];
+  for (const [gate, entries] of byGate) {
+    const parts = entries.map((entry) => {
+      if (entry.gate === 'merge') {
+        const conflicts = entry.findings.filter((finding) => finding.kind === 'conflict').map((finding) => finding.file);
+        if (conflicts.length > 0) return `the merge conflicts in ${pathsText(conflicts)}`;
+        const said = entry.findings.map((finding) => finding.text).filter((text) => text !== '');
+        return said.length > 0 ? said.join('; ') : 'the merge could not be made';
+      }
+      const name = entry.check ?? 'checks';
+      const code = entry.exit_code === null ? '' : ` (exit code ${String(entry.exit_code)})`;
+      return `${name} ${resultWord(entry.result)}${code}`;
+    });
+    gates.push({
+      gate,
+      result: worst(entries.map((entry) => entry.result)),
+      summary: bounded(parts.join('; ')),
+    });
+  }
+  return gates;
+}

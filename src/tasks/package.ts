@@ -23,6 +23,7 @@ import { matchRule } from '../config/rules.ts';
 import { canonicalBytes, canonicalHash } from '../core/canonical.ts';
 import { internalError, refusedError } from '../core/errors.ts';
 import type { DecisionEnv } from '../decisions/kinds.ts';
+import { lastFailureOf } from '../runner/evidence.ts';
 import { approvedRequirements, type PackageRequirement } from '../specs/approved.ts';
 import type { BlobStore } from '../store/blobs.ts';
 import { ulid } from '../store/id.ts';
@@ -180,7 +181,9 @@ export function buildCore(db: DatabaseSync, env: DecisionEnv, task: TaskRow): Pa
     config_digest: approved.version.digest,
     profile: { name: rule.profile, owner_review: profile.owner_review, checks },
     rules_for_agents: RULES_FOR_AGENTS,
-    last_failure: null,
+    // What the last failed verification found, so the next holder starts from it rather than
+    // from the notes alone. It is read from the stored evidence, which never changes.
+    last_failure: lastFailureOf(db, task.id),
   };
 }
 

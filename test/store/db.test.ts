@@ -10,6 +10,7 @@ import {
   withTx,
 } from '../../src/store/db.ts';
 import { isNovaError } from '../../src/store/errors.ts';
+import { LATEST_SCHEMA_VERSION, MIGRATIONS } from '../../src/store/migrations.ts';
 import { AT, sandbox, type Sandbox } from './helpers.ts';
 
 const INSERT_WORKSPACE = 'INSERT INTO workspaces (id, name, path, created_at) VALUES (?, ?, ?, ?)';
@@ -62,7 +63,7 @@ describe('store/db', () => {
   it('creates the state directory when it is missing', () => {
     const nested = openDatabase(box.path('deep', 'nested', 'nova.db'));
     try {
-      assert.equal(readSchemaVersion(nested), 1);
+      assert.equal(readSchemaVersion(nested), LATEST_SCHEMA_VERSION);
     } finally {
       nested.close();
     }
@@ -72,26 +73,27 @@ describe('store/db', () => {
     const rows = db
       .prepare('SELECT version, name, applied_at FROM schema_migrations ORDER BY version')
       .all() as Array<Record<string, unknown>>;
-    assert.equal(rows.length, 1);
+    assert.equal(rows.length, MIGRATIONS.length);
     assert.equal(rows[0]?.version, 1);
     assert.equal(rows[0]?.name, '0001_init');
+    assert.equal(rows[rows.length - 1]?.version, LATEST_SCHEMA_VERSION);
     const appliedAt = String(rows[0]?.applied_at);
     assert.equal(new Date(appliedAt).toISOString(), appliedAt);
-    assert.equal(readSchemaVersion(db), 1);
+    assert.equal(readSchemaVersion(db), LATEST_SCHEMA_VERSION);
   });
 
   it('is idempotent when the same file is opened twice', () => {
     const second = openDatabase(dbPath);
     try {
-      assert.equal(count(second, 'schema_migrations'), 1);
-      assert.equal(readSchemaVersion(second), 1);
+      assert.equal(count(second, 'schema_migrations'), MIGRATIONS.length);
+      assert.equal(readSchemaVersion(second), LATEST_SCHEMA_VERSION);
     } finally {
       second.close();
     }
   });
 
   it('migrate() is a no-op on a current database', () => {
-    assert.deepEqual(migrate(db), { applied: [], version: 1 });
+    assert.deepEqual(migrate(db), { applied: [], version: LATEST_SCHEMA_VERSION });
   });
 
   it('commits a write transaction and reports the transaction state', () => {

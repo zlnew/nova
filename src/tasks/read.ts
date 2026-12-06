@@ -156,6 +156,9 @@ export function prUrlOf(db: DatabaseSync, task: TaskRow): string | null {
     )
     .get(task.pr_id);
   if (row === undefined) return null;
+  // A task's pull request row exists from the first submission, before GitHub has given it a
+  // number and before the branch has been pushed; there is no URL to show until it has one.
+  if (row['number'] === null || row['number'] === undefined) return null;
   return `https://github.com/${textOf(row['gh_owner'])}/${textOf(row['gh_name'])}/pull/${String(row['number'])}`;
 }
 

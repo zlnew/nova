@@ -328,6 +328,8 @@ test('NFR-04.2 the database refuses UPDATE and DELETE on events and evidence thr
       'events_no_update',
       'evidence_no_delete',
       'evidence_no_update',
+      'runs_judged_frozen',
+      'runs_no_delete_after_evidence',
     ]);
 
     withTx(db, (tx) => {

@@ -122,6 +122,24 @@ describe('service/transport', () => {
     assert.match(error.message, /demo\.missing/);
   });
 
+  test('an unknown op lists the operations to the command line and to no agent', async () => {
+    const hintFor = async (client: string): Promise<string> => {
+      const response = await rawRequest(socket, '/v1/demo.missing', {
+        headers: { ...CLIENT_HEADERS, 'x-nova-client': client },
+        body: '{}',
+      });
+      assert.equal(response.status, 400);
+      return (response.json as { error: { hint: string } }).error.hint;
+    };
+
+    const forCli = await hintFor('cli');
+    const forAgent = await hintFor('mcp');
+    for (const op of ops.names()) {
+      assert.ok(forCli.includes(op), `the command line is told about ${op}`);
+      assert.ok(!forAgent.includes(op), `an agent is not told about ${op}`);
+    }
+  });
+
   test('a body that is not JSON is a malformed request', async () => {
     const response = await rawRequest(socket, '/v1/demo.echo', { headers: CLIENT_HEADERS, body: 'not json' });
     assert.equal(response.status, 400);

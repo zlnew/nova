@@ -90,35 +90,69 @@ function assertKnownVersion(version: number): void {
  *
  * A database written by a newer binary is never touched: the caller gets exit
  * code 1 and a hint to upgrade.
+ *
+ * A migration that rebuilds a referenced table needs foreign keys off while it runs, because
+ * the old table is dropped and a new one takes its name; SQLite cannot hold a transaction and a
+ * change to that setting at once, so it is turned off around the transaction and every reference
+ * is checked inside it before the commit, and it is turned on again afterwards, whatever it was
+ * before: every connection this module opens holds foreign keys on.
  */
 export function migrate(db: DatabaseSync): MigrationResult {
   const current = readSchemaVersion(db);
   assertKnownVersion(current);
 
-  if (!MIGRATIONS.some((migration) => migration.version > current)) {
-    return { applied: [], version: current };
+  const pending = MIGRATIONS.filter((migration) => migration.version > current);
+  if (pending.length === 0) return { applied: [], version: current };
+
+  const rebuilds = pending.some((migration) => migration.rebuild === true);
+  if (rebuilds) {
+    if (isInTransaction(db)) {
+      throw new NovaError(
+        'INTERNAL',
+        'A schema migration that rebuilds a table cannot run inside a transaction.',
+        { hint: 'Open the database before starting any transaction, as the service does.' },
+      );
+    }
+    db.exec('PRAGMA foreign_keys = OFF;');
   }
 
-  return withTx(db, (tx) => {
-    const liveVersion = readSchemaVersion(tx);
-    assertKnownVersion(liveVersion);
+  try {
+    return withTx(db, (tx) => {
+      const liveVersion = readSchemaVersion(tx);
+      assertKnownVersion(liveVersion);
 
-    const applied: number[] = [];
-    for (const migration of MIGRATIONS) {
-      if (migration.version <= liveVersion) continue;
-      tx.exec(migration.sql);
-      const at = new Date().toISOString();
-      tx.prepare('INSERT INTO schema_migrations (version, name, applied_at, created_at) VALUES (?, ?, ?, ?)').run(
-        migration.version,
-        migration.name,
-        at,
-        at,
-      );
-      applied.push(migration.version);
-    }
+      const applied: number[] = [];
+      for (const migration of MIGRATIONS) {
+        if (migration.version <= liveVersion) continue;
+        tx.exec(migration.sql);
+        const at = new Date().toISOString();
+        tx.prepare('INSERT INTO schema_migrations (version, name, applied_at, created_at) VALUES (?, ?, ?, ?)').run(
+          migration.version,
+          migration.name,
+          at,
+          at,
+        );
+        applied.push(migration.version);
+      }
 
-    return { applied, version: readSchemaVersion(tx) };
-  });
+      if (rebuilds) assertReferencesIntact(tx);
+      return { applied, version: readSchemaVersion(tx) };
+    });
+  } finally {
+    if (rebuilds) db.exec('PRAGMA foreign_keys = ON;');
+  }
+}
+
+/** Refuses a migration that left a row pointing at a record that is no longer there. */
+function assertReferencesIntact(db: DatabaseSync): void {
+  const violations = db.prepare('PRAGMA foreign_key_check').all();
+  if (violations.length === 0) return;
+  const first = violations[0] as Record<string, unknown>;
+  throw new NovaError(
+    'INTERNAL',
+    `A schema migration left a reference from ${String(first['table'])} to ${String(first['parent'])} unresolved.`,
+    { hint: 'The database was not changed; restore it from a backup and try again.' },
+  );
 }
 
 /**

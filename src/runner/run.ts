@@ -23,10 +23,11 @@
  */
 import { existsSync, mkdirSync } from 'node:fs';
 import type { ConfigCheck } from '../config/model.ts';
+import { internalError } from '../core/errors.ts';
 import type { StateLayout } from '../service/home.ts';
 import type { BlobStore } from '../store/blobs.ts';
 import { DEFAULT_LIMITS, runCheck, type CheckLimits } from './check.ts';
-import { ensureBareClone, refreshClone, restoreClone, type CloneRestoreOptions } from './clone.ts';
+import { ensureBareClone, branchTip, refreshClone, restoreClone, type CloneRestoreOptions } from './clone.ts';
 import { removeRun } from './cleanup.ts';
 import { checkEnvironment } from './env.ts';
 import { cloneLocks, type CloneLocks } from './lock.ts';
@@ -56,8 +57,13 @@ export interface RunRequest {
   readonly repo: RunnerRepo;
   /** The commit under verification, which the clone must already hold. */
   readonly head: string;
-  /** The target's tip when the run started. */
-  readonly target_tip: string;
+  /** The target's tip when the run started; absent when the run fetches it itself. */
+  readonly target_tip?: string | undefined;
+  /**
+   * The branch the run merges into. Used when `target_tip` is absent: the clone fetches
+   * `origin`, and the tip of that branch after the fetch is what the run merges and records.
+   */
+  readonly target?: string | undefined;
   /** The checks of the profile, in the order the approved config declares them. */
   readonly checks: readonly ConfigCheck[];
   readonly started_at?: string | undefined;
@@ -101,7 +107,16 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
   const repoId = pathId(request.repo.id, 'repo id');
   const clonePath = bareClonePath(deps.layout.clones, repoId);
   const head = commitId(request.head);
-  const targetTip = commitId(request.target_tip);
+  const requestedTip = request.target_tip === undefined ? null : commitId(request.target_tip);
+  const targetBranch = request.target === undefined ? null : request.target.trim();
+  if (requestedTip === null && (targetBranch === null || targetBranch === '')) {
+    throw internalError(
+      'a run names neither the target tip it verifies against nor the branch to read it from',
+      'The run record is damaged: it holds neither a target tip nor a target branch.',
+    );
+  }
+  // The tip the run judged: the one it was queued for, or the branch's tip after its own fetch.
+  let targetTip: string | null = requestedTip;
   for (const check of request.checks) checkName(check.name);
 
   const locks = deps.locks ?? cloneLocks;
@@ -158,11 +173,26 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
             clone,
             localPath: request.repo.clone_path,
             head,
-            targetTip,
+            ...(requestedTip === null ? {} : { targetTip: requestedTip }),
             env: deps.env,
             ...(deps.signal === undefined ? {} : { signal: deps.signal }),
             ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
           });
+
+          // The fetch above is what makes a branch's tip readable, so a run queued before the
+          // target existed, or before it moved, still verifies against the tip it sees now.
+          if (targetTip === null) {
+            if (targetBranch === null) {
+              return { outcome: null, failure: 'the run names no target branch to read a tip from' } as const;
+            }
+            targetTip = await branchTip({
+              clone,
+              branch: targetBranch,
+              env: deps.env,
+              ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+              ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
+            });
+          }
 
           await restoreClone(identity());
           return checkoutAndMerge({
@@ -212,7 +242,7 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
       repo_id: repoId,
       clone: clonePath,
       head,
-      target_tip: targetTip,
+      target_tip: targetTip ?? '',
       merge,
       started_at: startedAt,
       ended_at: new Date().toISOString(),
@@ -249,7 +279,7 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
       repo_id: repoId,
       clone: clonePath,
       head,
-      target_tip: targetTip,
+      target_tip: targetTip ?? '',
       merge,
       started_at: startedAt,
       ended_at: new Date().toISOString(),

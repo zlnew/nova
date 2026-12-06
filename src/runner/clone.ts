@@ -35,6 +35,12 @@ export interface BareCloneOptions extends CloneCall {
   readonly remoteUrl: string;
   /** The owner's working copy, which `local` keeps. */
   readonly localPath: string;
+  /**
+   * Where an absent clone takes its objects from. `origin` reaches the remote with the owner's
+   * credentials; `local` copies the owner's working copy, so a submission can be fetched before
+   * anything has reached the remote. Defaults to `origin`.
+   */
+  readonly seed?: 'origin' | 'local' | undefined;
 }
 
 /** The bare clones that exist under `clones/`, for a start that has no database to ask. */
@@ -167,7 +173,8 @@ export interface RefreshOptions extends CloneCall {
   readonly clone: string;
   readonly localPath: string;
   readonly head: string;
-  readonly targetTip: string;
+  /** The target tip the run was queued for; absent when the run reads it from `origin`. */
+  readonly targetTip?: string | undefined;
 }
 
 /** Whether the path is a folder, without following a link at it. */
@@ -258,16 +265,22 @@ export async function ensureBareClone(options: BareCloneOptions): Promise<string
   }
 
   mkdirSync(options.clonesDir, { recursive: true, mode: 0o700 });
-  const env = await remoteEnv(options);
-  const cloned = await runCommand('git', [...GIT_HARDENED_ARGS, 'clone', '--bare', '--quiet', options.remoteUrl, path], {
+  // A clone that must not reach the remote is seeded from the owner's working copy; everything
+  // afterwards is the same, including the `origin` URL it records for later fetches.
+  const seedFromLocal = options.seed === 'local';
+  const source = seedFromLocal ? options.localPath : options.remoteUrl;
+  const env = seedFromLocal ? localGitEnv(options.env) : await remoteEnv(options);
+  const cloned = await runCommand('git', [...GIT_HARDENED_ARGS, 'clone', '--bare', '--quiet', source, path], {
     env,
     timeoutMs,
     ...(options.signal === undefined ? {} : { signal: options.signal }),
   });
   if (cloned.failure !== null || cloned.code !== 0) {
     throw internalError(
-      `nova could not clone ${options.remoteUrl}: ${gitCause(cloned)}`,
-      'Check the repository access; the next run tries again.',
+      `nova could not clone ${source}: ${gitCause(cloned)}`,
+      seedFromLocal
+        ? "Check that the owner's working copy is still there; the submission is not fetched."
+        : 'Check the repository access; the next run tries again.',
     );
   }
 
@@ -293,6 +306,19 @@ async function configureClone(path: string, options: BareCloneOptions): Promise<
   const env = localGitEnv(options.env);
   const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
   const signal = options.signal === undefined ? {} : { signal: options.signal };
+
+  const origin = await runGit(['config', '--replace-all', 'remote.origin.url', options.remoteUrl], {
+    cwd: path,
+    env,
+    timeoutMs,
+    ...signal,
+  });
+  if (origin.failure !== null || origin.code !== 0) {
+    throw internalError(
+      `nova could not name ${options.remoteUrl} as the origin of ${path}: ${gitCause(origin)}`,
+      'The state directory cannot be written; check its permissions.',
+    );
+  }
 
   const configured = await runGit(['config', '--replace-all', 'remote.origin.fetch', ORIGIN_FETCH], {
     cwd: path,
@@ -362,7 +388,9 @@ export async function refreshClone(options: RefreshOptions): Promise<void> {
     );
   }
 
-  for (const commit of [commitId(options.head), commitId(options.targetTip)]) {
+  const commits = [commitId(options.head)];
+  if (options.targetTip !== undefined) commits.push(commitId(options.targetTip));
+  for (const commit of commits) {
     const present = await runGit(['cat-file', '-e', `${commit}^{commit}`], {
       cwd: options.clone,
       env: localGitEnv(options.env),
@@ -376,4 +404,117 @@ export async function refreshClone(options: RefreshOptions): Promise<void> {
       );
     }
   }
+}
+
+/** One branch's tip as the clone holds it after a fetch of `origin`. */
+export interface BranchTipOptions extends CloneCall {
+  readonly clone: string;
+  /** The branch name, without `refs/heads/`. */
+  readonly branch: string;
+}
+
+/**
+ * The tip of one branch the clone already holds, read back as a commit id.
+ *
+ * The name is only ever a path below `refs/heads/`, never an option or a revision expression,
+ * so a branch an owner named cannot make git read something else.
+ */
+export async function branchTip(options: BranchTipOptions): Promise<string> {
+  const branch = options.branch.trim();
+  if (branch === '' || /[\u0000-\u0020\u007f]/.test(branch)) {
+    throw internalError(
+      `"${options.branch}" is not a branch name, so no tip is read for it.`,
+      'The record that holds this target branch is damaged.',
+    );
+  }
+  const result = await runGit(['rev-parse', '--verify', `refs/heads/${branch}^{commit}`], {
+    cwd: options.clone,
+    env: localGitEnv(options.env),
+    timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+  if (result.failure !== null || result.code !== 0) {
+    throw internalError(
+      `the branch ${branch} has no tip in the clone ${options.clone}: ${gitCause(result)}`,
+      'The remote does not hold the target branch, or the fetch did not reach it; the next run reads it again.',
+    );
+  }
+  return result.stdout.trim();
+}
+
+/** What asking about the owner's working copy needs. */
+export interface OwnerCopyOptions extends CloneCall {
+  readonly localPath: string;
+}
+
+/**
+ * True when the owner's working copy is a shallow clone.
+ *
+ * A bare clone seeded from one is shallow as well, and its missing history hides what a
+ * submission and the target share, so such a copy is not submitted from. A path that is not a
+ * repository answers false: the fetch that follows says what is wrong with it. A git call that
+ * never answered is thrown, since a guess either way could seed a shallow clone.
+ */
+export async function isShallowCopy(options: OwnerCopyOptions): Promise<boolean> {
+  const result = await runGit(['-C', options.localPath, 'rev-parse', '--is-shallow-repository'], {
+    env: localGitEnv(options.env),
+    timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+  if (result.failure !== null) {
+    throw internalError(
+      `nova could not check the working copy ${options.localPath}: ${result.failure}`,
+      'Nothing was submitted; submit the commit again.',
+    );
+  }
+  return result.code === 0 && result.stdout.trim() === 'true';
+}
+
+/** What fetching one submitted commit needs. */
+export interface SubmissionFetchOptions extends CloneCall {
+  readonly clone: string;
+  /** The owner's working copy, which the clone keeps as `local`. */
+  readonly localPath: string;
+  /** The commit id a caller named, already proven by the caller to be a full object id. */
+  readonly commit: string;
+}
+
+/** Whether the submission was fetched, and why not when it was not. */
+export type SubmissionFetch =
+  | { readonly fetched: true }
+  | { readonly fetched: false; readonly cause: string };
+
+/**
+ * Brings one submitted commit into the clone from the owner's working copy and proves it is a
+ * commit.
+ *
+ * A commit the owner's copy does not hold, on no branch or with no such name, is answered
+ * rather than thrown: the submission is refused with that cause and nothing is written. The
+ * commit id is passed as one argument after `local`, never as an option, and the caller has
+ * already proven it is hex, so a caller cannot name a ref, a flag or a path here.
+ */
+export async function fetchSubmission(options: SubmissionFetchOptions): Promise<SubmissionFetch> {
+  const env = localGitEnv(options.env);
+  const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
+  const signal = options.signal === undefined ? {} : { signal: options.signal };
+
+  const fetched = await runGit(['fetch', '--no-tags', '--quiet', 'local', options.commit], {
+    cwd: options.clone,
+    env,
+    timeoutMs,
+    ...signal,
+  });
+  if (fetched.failure !== null || fetched.code !== 0) {
+    return { fetched: false, cause: gitCause(fetched) };
+  }
+
+  const commit = await runGit(['cat-file', '-e', `${options.commit}^{commit}`], {
+    cwd: options.clone,
+    env,
+    timeoutMs,
+    ...signal,
+  });
+  if (commit.failure !== null) return { fetched: false, cause: commit.failure };
+  if (commit.code !== 0) return { fetched: false, cause: `${options.commit} is not a commit` };
+  return { fetched: true };
 }
