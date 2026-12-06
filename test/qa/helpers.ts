@@ -58,7 +58,8 @@ export async function prepared(wanted: ChecksFor, extra = 0): Promise<{ fixture:
       cwd: fixture.clone,
       objective: `more work ${String(index)}`,
       req_ids: ['FR-101'],
-      source: 'feature/one',
+      // Each task works on a branch of its own: two live tasks may not share one.
+      source: `feature/more-${String(index)}`,
       target: 'main',
       actor: 'owner',
       route: 'terminal',

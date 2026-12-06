@@ -1,17 +1,16 @@
 /**
- * Findings of the milestone 2 QA. Each test here FAILS against the current product code, on purpose:
- * it states what the specs require and shows what the code does instead. They do not run in the
- * normal suite; run them with `M2_FINDINGS=1 node --test test/qa/m2-findings.test.ts`.
+ * Findings of the milestone 2 QA, each one a test that failed against the code it was written for
+ * and passes now. They stay in the normal suite so a fixed finding cannot come back.
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
 import { publishSubmission } from '../../src/publish/publish.ts';
+import { loadTask } from '../../src/tasks/store.ts';
 import { waitFor } from '../process/helpers.ts';
 import { publishBox } from '../publish/helpers.ts';
+import { openDatabase } from '../../src/store/db.ts';
 import { dataOf, m2Rig, type M2Rig } from './m2-rig.ts';
-
-const on = { skip: process.env['M2_FINDINGS'] !== '1' };
 
 const NOVA_START = '<!-- nova -->';
 const NOVA_END = '<!-- /nova -->';
@@ -19,7 +18,7 @@ const count = (text: string, needle: string): number => text.split(needle).lengt
 
 /** An agent proposes a task through MCP, as `nova_propose` allows, and it starts READY by itself. */
 async function propose(r: M2Rig, fields: Record<string, unknown>): Promise<string> {
-  const result = await r.mcp.call('nova_propose', { repo: r.fixture.repoId, req_ids: ['FR-101'], source: 'feature/one', target: 'main', ...fields });
+  const result = await r.mcp.call('nova_propose', { repo: r.fixture.repoId, req_ids: ['FR-101'], source: 'feature/proposed', target: 'main', ...fields });
   assert.notEqual(result.isError, true, JSON.stringify(result.content));
   return String(dataOf(result)['key']);
 }
@@ -33,7 +32,7 @@ test('F1 a task objective with the Nova markers cannot add or move a marked sect
     await r.settled(key, ['VERIFIED', 'CHANGES_REQUESTED']);
     await waitFor(() => r.statuses(commit).length >= 2, 20_000, 'statuses');
     await r.posted();
-    const body = r.pulls('feature/one')[0]?.body ?? '';
+    const body = r.pulls('feature/proposed')[0]?.body ?? '';
     assert.equal(count(body, NOVA_START), 1, `start markers in ${JSON.stringify(body)}`);
     assert.equal(count(body, NOVA_END), 1, `end markers in ${JSON.stringify(body)}`);
   } finally {
@@ -46,8 +45,8 @@ test('F2 the pull request title is one line of at most 256 characters, whatever 
   try {
     const key = await propose(r, { objective: `${'long objective '.repeat(30)}\nsecond line` });
     await r.work(key);
-    await waitFor(() => r.pulls('feature/one').length === 1, 20_000, 'the pull request');
-    const title = r.pulls('feature/one')[0]?.title ?? '';
+    await waitFor(() => r.pulls('feature/proposed').length === 1, 20_000, 'the pull request');
+    const title = r.pulls('feature/proposed')[0]?.title ?? '';
     assert.ok(title.length <= 256, `title of ${String(title.length)} characters (GitHub refuses more than 256)`);
     assert.equal(/[\r\n]/.test(title), false, 'title with a line break');
   } finally {
@@ -55,13 +54,20 @@ test('F2 the pull request title is one line of at most 256 characters, whatever 
   }
 });
 
-test('F3 a task whose source is another branch of the repo (here main) never has the unverified submission pushed to it', on, async () => {
+test('F3 a task whose source is another branch of the repo (here main) never has the unverified submission pushed to it', async () => {
   const r = await m2Rig();
   try {
     const mainBefore = r.tip('main');
     assert.ok(mainBefore !== null);
-    // The agent proposes it: source `main`, target `feature/one`. The approved requirement starts it READY.
-    const key = await propose(r, { objective: 'work on main', source: 'main', target: 'feature/one' });
+    // Creation refuses a task on main, so the row is put there the only other way one comes to
+    // exist: written into the store. Its source is `main`, its target `feature/one`.
+    const key = await r.task({ objective: 'work on main', source: 'feature/placeholder', target: 'main' });
+    const db = openDatabase(r.fixture.database);
+    try {
+      db.prepare("UPDATE tasks SET source = 'main', target = 'feature/one' WHERE key = ?").run(key);
+    } finally {
+      db.close();
+    }
     // A commit that fails the check (it adds no src/ok.txt).
     const { commit } = await r.work(key, { files: { 'src/other.txt': 'x\n' } });
     assert.equal((await r.settled(key))['state'], 'CHANGES_REQUESTED');
@@ -72,11 +78,40 @@ test('F3 a task whose source is another branch of the repo (here main) never has
   }
 });
 
-test('F4 a second task on the source branch of a live task does not overwrite its push or share its pull request', on, async () => {
+test('F3 a proposal whose source is the branch work lands in is refused at creation', async () => {
+  const r = await m2Rig();
+  try {
+    const mainBefore = r.tip('main');
+    assert.ok(mainBefore !== null);
+    // The agent proposes it: source `main`, target `feature/one`. `main` is a branch a live task
+    // merges into, so it is not a branch a task may work on, and the proposal is refused with a
+    // typed refusal that names the field and the fact that closes it.
+    const refused = await r.mcp.call('nova_propose', {
+      repo: r.fixture.repoId,
+      objective: 'work on main',
+      req_ids: ['FR-101'],
+      source: 'main',
+      target: 'feature/one',
+    });
+    assert.equal(refused.isError, true, `the proposal was accepted: ${JSON.stringify(refused.content)}`);
+    assert.match(JSON.stringify(refused.content), /REFUSED/);
+    assert.equal(r.rows('SELECT key FROM tasks WHERE source = ?', 'main').length, 0, 'a task on main was written');
+    // And no submission ever reaches it, so the branch holds what it held.
+    assert.equal(r.tip('main'), mainBefore, 'main must not move');
+  } finally {
+    await r.close();
+  }
+});
+
+test('F4 a second task on the source branch of a live task does not overwrite its push or share its pull request', async () => {
   const box = await publishBox();
   try {
     const a = await box.box.create({ source: 'feature/shared', objective: 'task A' });
-    const b = await box.box.create({ source: 'feature/shared', objective: 'task B' });
+    // A second live task on that branch is refused at creation, so B is put there the only other
+    // way a row comes to exist: written into the store.
+    const made = await box.box.create({ source: 'feature/other', objective: 'task B' });
+    box.db.prepare('UPDATE tasks SET source = ? WHERE id = ?').run('feature/shared', made.id);
+    const b = loadTask(box.db, made.key);
     const wa = await box.work({ task: a });
     assert.equal((await publishSubmission(box.deps(), wa.claimed)).kind, 'published');
     const wb = await box.work({ task: b, from: 'target' });

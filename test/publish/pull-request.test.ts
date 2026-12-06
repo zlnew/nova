@@ -27,6 +27,7 @@ function pushWork(box: PublishBox, work: SubmittedWork) {
     branch: work.task.source,
     commit: work.commit,
     now: new Date(box.clock.now()),
+    taskId: work.task.id,
     env: box.env,
   });
 }

@@ -200,6 +200,7 @@ test('M2 push safety: a branch somebody else made is never forced, in any of its
     assert.equal((await publishSubmission(box.deps(), mine.claimed)).kind, 'published');
     assert.equal(tip(box, 'feature/mine'), mine.commit);
     const ontop = foreignPush(box, 'feature/mine', 'ontop.txt', mine.commit);
+    box.db.prepare("UPDATE tasks SET state = 'CANCELLED' WHERE id = ?").run(mine.task.id);
     const rewrite = await box.work({ task: await box.box.create({ source: 'feature/mine' }), from: 'target' });
     const refused2 = await publishSubmission(box.deps(), rewrite.claimed);
     assert.equal(refused2.kind, 'push-failed', JSON.stringify(refused2));
@@ -210,6 +211,7 @@ test('M2 push safety: a branch somebody else made is never forced, in any of its
     assert.equal((await publishSubmission(box.deps(), again.claimed)).kind, 'published');
     deleteRemote(box, 'feature/again');
     const recreated = foreignPush(box, 'feature/again', 'again.txt', null);
+    box.db.prepare("UPDATE tasks SET state = 'CANCELLED' WHERE id = ?").run(again.task.id);
     const third = await box.work({ task: await box.box.create({ source: 'feature/again' }), from: 'target' });
     const refused3 = await publishSubmission(box.deps(), third.claimed);
     assert.equal(refused3.kind, 'push-failed', JSON.stringify(refused3));
@@ -227,6 +229,7 @@ test('M2 push safety: a rewrite of nova\'s own head is forced only against the h
   try {
     const first = await box.work({ task: await box.box.create({ source: 'feature/own' }) });
     assert.equal((await publishSubmission(box.deps(), first.claimed)).kind, 'published');
+    box.db.prepare("UPDATE tasks SET state = 'CANCELLED' WHERE id = ?").run(first.task.id);
     const second = await box.work({ task: await box.box.create({ source: 'feature/own' }), from: 'target' });
     const outcome = await publishSubmission(box.deps(), second.claimed);
     assert.equal(outcome.kind, 'published', JSON.stringify(outcome));

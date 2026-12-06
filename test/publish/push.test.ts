@@ -33,6 +33,7 @@ function pushOf(box: PublishBox, work: SubmittedWork) {
     branch: work.task.source,
     commit: work.commit,
     now: new Date(box.clock.now()),
+    taskId: work.task.id,
     env: box.env,
   });
 }
@@ -66,7 +67,9 @@ test('FR-601.1 a resubmitted head that moves the branch forward is a plain push'
     assert.equal((await pushOf(box, first)).kind, 'pushed');
     const firstTip = remoteTip(box, 'feature/one');
 
-    const second = await box.work();
+    // The task that took the branch first is done, so a second attempt may have it.
+    box.db.prepare("UPDATE tasks SET state = 'CANCELLED' WHERE id = ?").run(first.task.id);
+    const second = await box.work({ task: await box.box.create({ source: 'feature/one' }) });
     const outcome = await pushOf(box, second);
     assert.deepEqual(outcome, { kind: 'pushed', created: false, forced: false });
     assert.equal(remoteTip(box, 'feature/one'), second.commit);
@@ -86,6 +89,8 @@ test('FR-601.1 a rewritten head is force-pushed, with a lease, only on a branch 
     const tipAfterFirst = remoteTip(box, 'feature/owned');
     assert.equal(tipAfterFirst, one.commit);
 
+    // The first task is done, so the branch is free for a second attempt on it.
+    box.db.prepare("UPDATE tasks SET state = 'CANCELLED' WHERE id = ?").run(one.task.id);
     // A second attempt on the same task branches from the target again, so its commit is not a
     // descendant of what is on the branch: a plain push cannot land it.
     const second = await box.box.create({ source: 'feature/owned' });
@@ -158,6 +163,8 @@ test('FR-601.1 a branch nova made once, deleted and made again by somebody else,
     box.git(['push', '--quiet', 'origin', 'feature/recreated']);
     box.git(['checkout', '--quiet', 'main']);
 
+    // The task that made the branch is done, so a second attempt may take it.
+    box.db.prepare("UPDATE tasks SET state = 'CANCELLED' WHERE id = ?").run(one.task.id);
     const second = await box.box.create({ source: 'feature/recreated' });
     const two = await box.work({ task: second, from: 'target' });
     const outcome = await pushOf(box, two);

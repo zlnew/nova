@@ -14,8 +14,16 @@
  * Every attempt is a row: an `intent` before git runs, and `done` or `failed` after. That is how
  * a later reader knows which commits of a branch are Nova's own work and which are not (A§9), and
  * how a crash between the intent and the answer is told apart from a push that never happened.
+ *
+ * Nothing is pushed to a branch that is not the task's own: not the repo's default branch, not a
+ * branch a live task or a rule merges into, and not a branch another live task's open pull request
+ * is on. The refusal is here as well as at create, because a task row can be written another way,
+ * and a refusal never records an attempt and never moves a ref.
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { approvedConfig } from '../config/approved.ts';
+import type { DecisionEnv } from '../decisions/kinds.ts';
+import { branchTaken } from '../tasks/branches.ts';
 import { remoteGitEnv } from '../github/access.ts';
 import { runCommand } from '../process/command.ts';
 import { GIT_HARDENED_ARGS, GIT_NO_SUBSTITUTES, GIT_TIMEOUT_MS, gitCause } from '../runner/git.ts';
@@ -43,6 +51,10 @@ export interface PushRequest extends PushDeps {
   readonly branch: string;
   readonly commit: string;
   readonly now: Date;
+  /** The pull request's task, whose own open pull request is not another task's. */
+  readonly taskId?: string | null | undefined;
+  /** Where the approved config is read from, so the rules can say which branches are shared. */
+  readonly decisions?: DecisionEnv | undefined;
 }
 
 export type PushOutcome =
@@ -131,6 +143,44 @@ export async function remoteBranchTip(
   const line = result.stdout.split('\n').find((entry) => entry.trim() !== '');
   if (line === undefined) return { ok: true, tip: null };
   return { ok: true, tip: line.split(/\s+/)[0] ?? null };
+}
+
+/** The remote's default branch and one branch's tip, as git answers both in one read. */
+export async function remoteRefs(
+  deps: PushDeps & { readonly clone: string; readonly localPath: string; readonly branch: string },
+): Promise<
+  | { readonly ok: true; readonly defaultBranch: string | null; readonly tip: string | null }
+  | { readonly ok: false; readonly cause: string }
+> {
+  const branch = branchOf(deps.branch);
+  const env = await remoteGitEnv(deps.localPath, {
+    env: deps.env,
+    ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+    ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
+  });
+  const result = await runCommand('git', [...GIT_HARDENED_ARGS, '-C', deps.clone, 'ls-remote', '--symref', 'origin', 'HEAD', `refs/heads/${branch}`], {
+    env: { ...env, ...GIT_NO_SUBSTITUTES },
+    timeoutMs: deps.timeoutMs ?? GIT_TIMEOUT_MS,
+    ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+  });
+  if (result.failure !== null) return { ok: false, cause: `git could not run: ${result.failure}` };
+  if (result.code !== 0) return { ok: false, cause: `git ls-remote failed: ${gitCause(result)}` };
+
+  let defaultBranch: string | null = null;
+  let tip: string | null = null;
+  for (const line of result.stdout.split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed === '') continue;
+    // `ref: refs/heads/main\tHEAD` is the branch the remote's own HEAD reads from.
+    if (trimmed.startsWith('ref:')) {
+      const ref = trimmed.split(/\s+/)[1] ?? '';
+      if (ref.startsWith('refs/heads/')) defaultBranch = ref.slice('refs/heads/'.length);
+      continue;
+    }
+    const [sha, ref] = trimmed.split(/\s+/);
+    if (ref === `refs/heads/${branch}` && sha !== undefined) tip = sha;
+  }
+  return { ok: true, defaultBranch, tip };
 }
 
 /** True when a `pushes` row says Nova made this branch. */
@@ -232,8 +282,23 @@ export async function pushCommit(request: PushRequest): Promise<PushOutcome> {
     };
   }
 
-  const remote = await remoteBranchTip({ ...request, branch });
+  const remote = await remoteRefs({ ...request, branch });
   if (!remote.ok) return { kind: 'failed', cause: remote.cause };
+  // A branch that is shared is never pushed to: the work reaches it through a pull request, and
+  // the default branch is the one branch the remote itself says it reads from. The row this run
+  // belongs to is not another task's, so its own open pull request does not close the branch.
+  const binds = request.decisions === undefined ? undefined : approvedConfig(request.db, request.decisions, request.repoId);
+  const taken = branchTaken(request.db, {
+    repoId: request.repoId,
+    branch,
+    defaultBranch: remote.defaultBranch,
+    ...(binds === undefined ? {} : { config: binds.config }),
+    exceptTaskId: request.taskId ?? null,
+    step: 'push',
+  });
+  if (taken !== null) {
+    return { kind: 'failed', cause: `the push of ${commit} to ${branch} was refused: ${branch} ${taken.cause}, so nothing was pushed` };
+  }
   const tip = remote.tip;
   const created = createdBefore(request.db, request.repoId, branch) || tip === null;
   // The head the branch holds now has to be one nova put there: a rewrite replaces only what
