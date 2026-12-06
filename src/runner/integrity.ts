@@ -218,6 +218,9 @@ const NOT_A_STATEMENT = /^\s*(import|\/\/|#)/;
 /** A quoted run, so brackets inside a string count for nothing. */
 const QUOTED = /(['"`])(?:\\.|(?!\1).)*\1/g;
 
+/** A line that carries on the statement a line above it started. */
+const CONTINUES = /^\s*\??\./;
+
 /** The number of brackets a line opens minus the ones it closes. */
 function depthOf(line: string): number {
   const bare = line.replace(QUOTED, '');
@@ -232,9 +235,11 @@ function collapsed(text: string): string {
  * Every assertion statement of one version.
  *
  * A line that starts an assertion is followed to the line its brackets balance on, so an
- * assertion whose expected value is written on a later line is one statement and not two. A
- * statement that never balances is cut at `MAX_STATEMENT_LINES`: what follows belongs to
- * whatever the file does next.
+ * assertion whose expected value is written on a later line is one statement and not two, and
+ * a statement whose brackets balance on its first line is still followed while the next line
+ * begins a call on what came before (a dot or an optional dot after the whitespace):
+ * `expect(a)` and the `.toBe(1)` under it are one claim about one value. A statement that never
+ * balances is cut at `MAX_STATEMENT_LINES`: what follows belongs to whatever the file does next.
  */
 function statementsOf(text: string, patterns: TestPatterns): Statement[] {
   const matchers = patterns.assert.map((pattern) => new RegExp(pattern));
@@ -252,7 +257,10 @@ function statementsOf(text: string, patterns: TestPatterns): Statement[] {
       chunk.push(read.trim());
       depth += depthOf(read);
       endLine = at;
-      if (depth <= 0) break;
+      if (depth > 0) continue;
+      const next = lines[at + 1];
+      if (next !== undefined && CONTINUES.test(next)) continue;
+      break;
     }
     statements.push({ text: collapsed(chunk.join(' ')), line: index + 1, endLine: endLine + 1 });
   }

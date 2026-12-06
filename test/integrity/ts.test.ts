@@ -274,3 +274,50 @@ test('FR-405.1 a ts test file at the repository root is judged too', async () =>
     f.dispose();
   }
 });
+
+const CHAINED = `import { test } from 'node:test';
+import { expect } from 'vitest';
+
+test('adds', () => {
+  expect(add(1, 2))
+    .toBe(3);
+});
+
+test('optional', () => {
+  expect(sub(3, 2))
+    ?.toBe(1);
+});
+`;
+
+test('FR-405.1 an assertion that continues on the next line is judged whole', async () => {
+  const f = fixture();
+  try {
+    const base = baseWith(f, { 'test/chain.test.ts': CHAINED });
+
+    const edited = commitChange(f, 'feature/chain', base, 'change the chained value', (seed) => {
+      write(seed, 'test/chain.test.ts', CHAINED.replace('    .toBe(3);', '    .toBe(4);'));
+    });
+    const changed = await integrity(f, edited, base);
+    assert.equal(changed.result, 'FAIL');
+    assert.deepEqual(pairs(changed), [['test/chain.test.ts', 'assertion_removed']]);
+    assert.deepEqual(lines(changed), [[5, 'assertion_removed']], 'the line is where the statement starts');
+    assert.match(changed.findings[0]?.text ?? '', /\.toBe\(3\)/);
+
+    // A chain that continues with `?.` is the same statement, and one that continues is not.
+    const optional = commitChange(f, 'feature/optional', base, 'change the optional value', (seed) => {
+      write(seed, 'test/chain.test.ts', CHAINED.replace('    ?.toBe(1);', '    ?.toBe(2);'));
+    });
+    const chained = await integrity(f, optional, base);
+    assert.equal(chained.result, 'FAIL');
+    assert.deepEqual(pairs(chained), [['test/chain.test.ts', 'assertion_removed']]);
+    assert.deepEqual(lines(chained), [[10, 'assertion_removed']]);
+
+    // The chained form kept as it is takes nothing away, so it is silent.
+    const kept = commitChange(f, 'feature/kept', base, 'touch a note beside the chain', (seed) => {
+      write(seed, 'test/chain.test.ts', `${CHAINED}\n// a note\n`);
+    });
+    assert.deepEqual((await integrity(f, kept, base)).findings, []);
+  } finally {
+    f.dispose();
+  }
+});
