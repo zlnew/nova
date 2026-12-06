@@ -20,6 +20,13 @@
  * change back to the agent; an `owner` gate that fails asks the owner to decide. The static
  * gates of the owner's config join that list with their own kind, and the outcome keeps
  * following them without another rule here.
+ *
+ * The order is fixed (FR-205, FR-205.2): a `code` gate that fails is a failed verification, and
+ * a task that fails three of them is BLOCKED rather than sent back a third time. Only an `owner`
+ * gate failing is NEEDS_APPROVAL, and that decision is not a failed verification, so it uses no
+ * retry. A gate a live waiver names reads as WAIVED in the view the outcome judges — the
+ * evidence row keeps the failure it recorded — so a run whose every gate passed or was waived
+ * verifies, and the same rows say FAIL again once the waiver is revoked or has expired.
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedVersion } from '../config/approved.ts';
@@ -29,6 +36,7 @@ import { withTx } from '../store/db.ts';
 import { ulid } from '../store/id.ts';
 import { transition } from '../tasks/states.ts';
 import { findTaskById, type TaskRow } from '../tasks/store.ts';
+import { waivedGates } from '../waivers/live.ts';
 import type { Artifact, CheckEvidence, MergeOutcome, RunResult } from './types.ts';
 import { findManagedPr, findRun, type ManagedPrRow, type RunRow } from './queue.ts';
 
@@ -60,6 +68,12 @@ export interface EvidenceRow {
 }
 
 /**
+ * A gate's result as a reader sees it: the four it recorded, or WAIVED when a live waiver names
+ * it. WAIVED is only ever a view (FR-404.3, FR-409.2): no evidence row holds it.
+ */
+export type ViewResult = EvidenceResult | 'WAIVED';
+
+/**
  * One gate as the outcome reads it.
  *
  * `kind` says who can answer a failure: `code` sends the change back to the agent, `owner` asks
@@ -68,8 +82,21 @@ export interface EvidenceRow {
 export interface GateVerdict {
   readonly gate: string;
   readonly kind: 'code' | 'owner';
-  readonly result: EvidenceResult;
+  readonly result: ViewResult;
   readonly summary: string;
+}
+
+/**
+ * The same gates with the ones a live waiver names shown as WAIVED.
+ *
+ * Only a gate that did not pass is shown that way: a waiver says what the owner accepted, so it
+ * never turns a failing row into a pass, and it never rewrites a row that passed. The evidence
+ * itself is not touched (FR-409.2).
+ */
+export function waivedVerdicts(verdicts: readonly GateVerdict[], gates: ReadonlySet<string>): GateVerdict[] {
+  return verdicts.map((verdict) =>
+    verdict.result !== 'PASS' && gates.has(verdict.gate) ? { ...verdict, result: 'WAIVED' } : verdict,
+  );
 }
 
 /**
@@ -369,33 +396,44 @@ export function gateResults(
 }
 
 /** The outcome word the run and its pull request record. */
-export type RunOutcome = 'changes_requested' | 'needs_approval' | 'review' | 'verified';
+export type RunOutcome = 'changes_requested' | 'blocked' | 'needs_approval' | 'review' | 'verified';
 
 export interface Outcome {
-  readonly state: 'CHANGES_REQUESTED' | 'NEEDS_APPROVAL' | 'REVIEW' | 'VERIFIED';
+  readonly state: 'CHANGES_REQUESTED' | 'BLOCKED' | 'NEEDS_APPROVAL' | 'REVIEW' | 'VERIFIED';
   readonly word: RunOutcome;
   readonly gates: readonly GateVerdict[];
+  /** True when this outcome used up one of the task's three retries. */
+  readonly counted: boolean;
 }
 
+/** How many failed verifications a task gets before it is blocked for the owner (FR-205.2). */
+export const MAX_FAILURES = 3;
+
 /**
- * The state a run's gates bring the task to.
+ * The state a run's gates bring the task to, in the order the run prescribes.
  *
- * Every gate passed: the run passes, and the profile decides whether the owner still reviews
- * it. Any other gate failed: a `code` gate sends the change back to the agent, and only an
- * `owner` gate asks the owner to decide. A gate that did not run counts as a failure, so an
- * unverifiable change is never reported as verified.
+ * Every gate passed or was waived: the run passes, and the profile decides whether the owner
+ * still reviews it. Any other gate failed: a `code` gate sends the change back to the agent, and
+ * only an `owner` gate asks the owner to decide. A gate that did not run counts as a failure, so
+ * an unverifiable change is never reported as verified.
+ *
+ * A failure a `code` gate caused is one of the task's retries: the third one blocks the task for
+ * the owner instead of sending it back (FR-205.2). NEEDS_APPROVAL is the owner's decision to
+ * take, not a failed attempt, so it uses no retry (FR-205.1) and leaves the count as it was.
  */
-export function outcomeOf(verdicts: readonly GateVerdict[], ownerReview: boolean): Outcome {
-  const failed = verdicts.filter((verdict) => verdict.result !== 'PASS');
+export function outcomeOf(verdicts: readonly GateVerdict[], ownerReview: boolean, failures = 0): Outcome {
+  const failed = verdicts.filter((verdict) => verdict.result !== 'PASS' && verdict.result !== 'WAIVED');
   if (failed.length === 0) {
     return ownerReview
-      ? { state: 'REVIEW', word: 'review', gates: verdicts }
-      : { state: 'VERIFIED', word: 'verified', gates: verdicts };
+      ? { state: 'REVIEW', word: 'review', gates: verdicts, counted: false }
+      : { state: 'VERIFIED', word: 'verified', gates: verdicts, counted: false };
   }
   if (failed.some((verdict) => verdict.kind === 'code')) {
-    return { state: 'CHANGES_REQUESTED', word: 'changes_requested', gates: verdicts };
+    return failures + 1 >= MAX_FAILURES
+      ? { state: 'BLOCKED', word: 'blocked', gates: verdicts, counted: true }
+      : { state: 'CHANGES_REQUESTED', word: 'changes_requested', gates: verdicts, counted: true };
   }
-  return { state: 'NEEDS_APPROVAL', word: 'needs_approval', gates: verdicts };
+  return { state: 'NEEDS_APPROVAL', word: 'needs_approval', gates: verdicts, counted: false };
 }
 
 export interface FinishInput {
@@ -417,7 +455,19 @@ export type FinishResult =
   | { readonly kind: 'done'; readonly task: string; readonly outcome: RunOutcome }
   | { readonly kind: 'requeued'; readonly task: string }
   | { readonly kind: 'interrupted'; readonly task: string; readonly cause: string }
+  /** The run could not reach a merge result once too often; the task waits for the owner. */
+  | { readonly kind: 'blocked'; readonly task: string; readonly cause: string; readonly attempts: number }
   | { readonly kind: 'dropped'; readonly reason: string };
+
+/**
+ * How many times a run of one head may end without reaching a merge result.
+ *
+ * A failure to fetch, check out or merge is not a verdict about the change, so the run is tried
+ * again — but the same head failing the same way forever is a folder the owner has to look at,
+ * not something to retry on every poll cycle. Past this many the run ends undecided and its task
+ * is blocked for the owner instead of being queued once more.
+ */
+export const MAX_UNREACHED_ATTEMPTS = 5;
 
 /**
  * Settles one running run: evidence, outcome, run row and task state, in one transaction.
@@ -451,6 +501,13 @@ function settle(db: DatabaseSync, input: FinishInput): FinishResult {
   }
 
   if (input.result.failure !== null) {
+    // A run that never reached a merge result decided nothing, so its task goes back to where it
+    // came from — until the same head has failed that way too often to be worth another try.
+    const attempts = unreachedAttempts(db, run) + 1;
+    if (attempts >= MAX_UNREACHED_ATTEMPTS) {
+      block(db, run, task, pr, input.result.failure, attempts, input.now);
+      return { kind: 'blocked', task: key, cause: input.result.failure, attempts };
+    }
     interrupt(db, run, task, pr, input.result.failure, input.now);
     return { kind: 'interrupted', task: key, cause: input.result.failure };
   }
@@ -463,12 +520,17 @@ function settle(db: DatabaseSync, input: FinishInput): FinishResult {
   // `movedSince` answered null only with a task that still waits for this run.
   const waiting = task as TaskRow;
 
-  const { rows, verdicts } = gateResults(input.result, input.blobs, criteriaOf(db, pr.repo_id, run, waiting));
-  const outcome = outcomeOf(verdicts, input.owner_review);
+  // What the gates came to, as the reader sees it: a gate a live waiver names reads as WAIVED,
+  // and its evidence row keeps the failure it recorded.
+  const judged = gateResults(input.result, input.blobs, criteriaOf(db, pr.repo_id, run, waiting));
+  const waived = waivedGates(db, { task_id: waiting.id, pr_id: pr.id }, input.now);
+  const verdicts = waivedVerdicts(judged.verdicts, waived);
+  const rows = judged.rows;
+  const outcome = outcomeOf(verdicts, input.owner_review, waiting.failures);
 
   // The judged columns are written before the evidence that freezes them, and the state and
   // outcome after it, so the row never holds a verdict its own evidence cannot explain.
-  const judged = db
+  const judgedRun = db
     .prepare(
       "UPDATE runs SET target_tip = ?, merge_result = ?, merge_tree = ? WHERE id = ? AND state = 'running'",
     )
@@ -478,7 +540,7 @@ function settle(db: DatabaseSync, input: FinishInput): FinishResult {
       mergeTreeOf(input.result.merge),
       run.id,
     );
-  if (Number(judged.changes) !== 1) return { kind: 'dropped', reason: 'the run moved while it was being settled' };
+  if (Number(judgedRun.changes) !== 1) return { kind: 'dropped', reason: 'the run moved while it was being settled' };
 
   const insert = db.prepare(
     `INSERT INTO evidence (id, run_id, gate, check_name, command, exit_code, result, findings_json,
@@ -513,7 +575,19 @@ function settle(db: DatabaseSync, input: FinishInput): FinishResult {
     actor: 'service',
     route: 'service',
     now: input.now,
-    data: { run: run.id, outcome: outcome.word, gates: verdicts.map((verdict) => ({ gate: verdict.gate, result: verdict.result })) },
+    data: {
+      run: run.id,
+      outcome: outcome.word,
+      failures: outcome.counted ? waiting.failures + 1 : waiting.failures,
+      gates: verdicts.map((verdict) => ({ gate: verdict.gate, result: verdict.result })),
+    },
+    // A failed verification is one of the task's three; NEEDS_APPROVAL is the owner's to answer
+    // and uses none of them (FR-205.1).
+    apply: outcome.counted
+      ? (inner, current) => {
+          inner.prepare('UPDATE tasks SET failures = ? WHERE id = ?').run(current.failures + 1, current.id);
+        }
+      : undefined,
   });
 
   return { kind: 'done', task: waiting.key, outcome: outcome.word };
@@ -592,6 +666,53 @@ function interrupt(
   });
 }
 
+/**
+ * How many runs of this pull request at this head already ended without a merge result.
+ *
+ * A run that reached nothing wrote no evidence, so a head whose interrupted runs hold none is a
+ * head that has never been judged: that is what the retry cap counts, and a new head starts over.
+ */
+function unreachedAttempts(db: DatabaseSync, run: RunRow): number {
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS count FROM runs r
+        WHERE r.pr_id = ? AND r.head = ? AND r.state = 'interrupted'
+          AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.run_id = r.id)`,
+    )
+    .get(run.pr_id, run.head) as Record<string, unknown> | undefined;
+  return Number(row?.['count'] ?? 0);
+}
+
+/**
+ * Ends a run that could not reach a merge result once too often, and blocks its task.
+ *
+ * Nothing was decided about the change, so no evidence is written and no retry is used; the task
+ * waits for the owner to look, which is where a folder that cannot be checked out belongs. The
+ * cause is kept on the event, so the owner sees what failed rather than that something did.
+ */
+function block(
+  db: DatabaseSync,
+  run: RunRow,
+  task: TaskRow | undefined,
+  pr: ManagedPrRow,
+  cause: string,
+  attempts: number,
+  now: Date,
+): void {
+  db.prepare("UPDATE runs SET state = 'interrupted' WHERE id = ? AND state = 'running'").run(run.id);
+  if (task === undefined || task.state !== 'VERIFYING') return;
+  db.prepare("UPDATE managed_prs SET state = 'failed' WHERE id = ?").run(pr.id);
+  transition(db, {
+    key: task.key,
+    to: 'BLOCKED',
+    by: 'service',
+    actor: 'service',
+    route: 'service',
+    now,
+    data: { reason: `the run reached no merge result in ${String(attempts)} attempts: ${cause}`, run: run.id, attempts },
+  });
+}
+
 export interface AbandonInput {
   readonly run_id: string;
   /** Why the service could not finish the run, kept as one line. */
@@ -625,7 +746,7 @@ export function abandonRun(db: DatabaseSync, input: AbandonInput): boolean {
 /** One gate of a task's last failed run, as the task status and the package report it. */
 export interface FailureGate {
   readonly gate: string;
-  readonly result: EvidenceResult;
+  readonly result: ViewResult;
   readonly summary: string;
 }
 
@@ -643,7 +764,7 @@ interface EvidenceStored {
   readonly findings: readonly EvidenceFinding[];
 }
 
-const FAILURE_OUTCOMES = new Set(['changes_requested', 'needs_approval', 'failed']);
+const FAILURE_OUTCOMES = new Set(['changes_requested', 'blocked', 'needs_approval', 'failed']);
 
 /**
  * The last run of one task that failed, with one entry per failing gate.
@@ -651,10 +772,10 @@ const FAILURE_OUTCOMES = new Set(['changes_requested', 'needs_approval', 'failed
  * It is read from the stored evidence, never from a package or a claim: the summary an agent
  * sees is the one the service recorded when it judged the commit.
  */
-export function lastFailureOf(db: DatabaseSync, taskId: string): LastFailure | null {
+export function lastFailureOf(db: DatabaseSync, taskId: string, now: Date = new Date()): LastFailure | null {
   const rows = db
     .prepare(
-      `SELECT r.id AS id, r.outcome AS outcome FROM runs r JOIN managed_prs p ON p.id = r.pr_id
+      `SELECT r.id AS id, r.outcome AS outcome, r.pr_id AS pr_id FROM runs r JOIN managed_prs p ON p.id = r.pr_id
         WHERE p.task_id = ? AND r.state = 'done' AND r.outcome IS NOT NULL
         ORDER BY r.created_at DESC, r.rowid DESC`,
     )
@@ -669,7 +790,12 @@ export function lastFailureOf(db: DatabaseSync, taskId: string): LastFailure | n
     const failing = stored
       .map((entry) => evidenceOf(entry))
       .filter((entry): entry is EvidenceStored => entry !== null && entry.result !== 'PASS');
-    if (failing.length > 0) return { run_id: runId, gates: gatesOf(failing) };
+    if (failing.length === 0) continue;
+    // A gate a live waiver names reads as WAIVED here too, without touching the rows: the
+    // status an agent reads says the owner accepted it, not that it passed (FR-409.2).
+    const prId = candidate['pr_id'] === null || candidate['pr_id'] === undefined ? null : String(candidate['pr_id']);
+    const waived = waivedGates(db, { task_id: taskId, pr_id: prId }, now);
+    return { run_id: runId, gates: gatesOf(failing, waived) };
   }
   return null;
 }
@@ -694,7 +820,7 @@ function evidenceOf(row: Record<string, unknown>): EvidenceStored | null {
 }
 
 /** One summary per failing gate, in the order the gates ran. */
-function gatesOf(failing: readonly EvidenceStored[]): FailureGate[] {
+function gatesOf(failing: readonly EvidenceStored[], waived: ReadonlySet<string> = new Set()): FailureGate[] {
   const byGate = new Map<string, EvidenceStored[]>();
   for (const entry of failing) {
     const group = byGate.get(entry.gate) ?? [];
@@ -718,7 +844,7 @@ function gatesOf(failing: readonly EvidenceStored[]): FailureGate[] {
     });
     gates.push({
       gate,
-      result: worst(entries.map((entry) => entry.result)),
+      result: waived.has(gate) ? 'WAIVED' : worst(entries.map((entry) => entry.result)),
       summary: bounded(parts.join('; ')),
     });
   }
