@@ -67,3 +67,44 @@ test('NFR-09.2 a header that is not a number of seconds falls back to the minute
   assert.equal(limiter.noteResponse(429, 'later'), MIN_PAUSE_MS);
   assert.equal(limiter.noteResponse(429, ''), MIN_PAUSE_MS * 2);
 });
+
+test('NFR-09.2 a wait ends at once when the service or the run stops, instead of running to its end', async () => {
+  let at = 1_000_000;
+  const started: number[] = [];
+  // A clock whose waits only end when somebody aborts them, which is what a minute-long pause
+  // looks like from the worker that is waiting on it.
+  const clock: LimiterClock = {
+    now: () => at,
+    sleep: (ms: number, signal?: AbortSignal) =>
+      new Promise<void>((resolve) => {
+        started.push(ms);
+        if (signal?.aborted === true) {
+          resolve();
+          return;
+        }
+        signal?.addEventListener('abort', () => resolve(), { once: true });
+      }),
+  };
+  const limiter = createLimiter(clock);
+  await limiter.beforeCreate();
+
+  const controller = new AbortController();
+  const waiting = limiter.beforeCreate(controller.signal);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(started, [1000], 'the second write waits its turn');
+  controller.abort();
+  await waiting;
+
+  // A signal that is already aborted takes no slot and waits for nothing.
+  const before = started.length;
+  await limiter.beforeCreate(AbortSignal.abort());
+  assert.equal(started.length, before);
+
+  // The pause a refusal asked for is cut short the same way.
+  const paused = new AbortController();
+  assert.equal(limiter.noteResponse(429, '600'), 600_000);
+  const second = limiter.beforeCreate(paused.signal);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  paused.abort();
+  await second;
+});

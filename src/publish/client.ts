@@ -85,6 +85,11 @@ export interface GitHubApiOptions {
   readonly limiter?: GitHubLimiter | undefined;
   readonly clock?: LimiterClock | undefined;
   readonly signal?: AbortSignal | undefined;
+  /**
+   * The instant, on the same clock, this call may not wait past: a step that would spend longer
+   * than this waiting gives up instead, and the caller decides whether the call is late or lost.
+   */
+  readonly deadlineAt?: number | undefined;
   readonly maxAttempts?: number | undefined;
 }
 
@@ -209,9 +214,32 @@ interface Call {
 export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
   const clock = options.clock ?? systemClock;
   const limiter = options.limiter ?? createLimiter(clock);
+  const signal = options.signal;
+  const deadlineAt = options.deadlineAt;
   const key = `${options.repo.owner}/${options.repo.name}`;
   const prefix = `/repos/${encodeURIComponent(options.repo.owner)}/${encodeURIComponent(options.repo.name)}`;
   const maxAttempts = Math.max(1, options.maxAttempts ?? MAX_ATTEMPTS);
+
+  /**
+   * Waits inside one call, and answers whether the call may go on.
+   *
+   * A wait that would outlast the deadline the step has, or one the service or the run stopped,
+   * is not spent: the call gives up now and the step it belongs to is over, so a shutdown never
+   * sits out a pause and a run is never held by one.
+   */
+  async function waitInside(ms: number): Promise<boolean> {
+    if (signal?.aborted === true) return false;
+    if (deadlineAt !== undefined && clock.now() + ms > deadlineAt) return false;
+    if (ms > 0) await clock.sleep(ms, signal);
+    return true;
+  }
+
+  /** What a call answers when it stopped waiting rather than waiting out its turn. */
+  function gaveUp(call: Call, what: string): GitHubFailure {
+    return signal?.aborted === true
+      ? { ok: false, kind: 'unreachable', status: 0, cause: `the wait for ${what} was stopped: ${call.what} was not read` }
+      : { ok: false, kind: 'rate-limited', status: 0, cause: `${what} would outlast the time this step has, so ${call.what} was not read` };
+  }
 
   async function request<T>(call: Call, read: (body: unknown) => T | null): Promise<GitHubAnswer<T>> {
     const endpoint = apiEndpoint(options.env);
@@ -225,10 +253,11 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
     return serialize(key, async () => {
       let refetched = false;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        if (signal?.aborted === true) return gaveUp(call, 'the call');
         const token = await options.accounts.token(options.account);
         if (!token.ok) return { ok: false, kind: 'unauthenticated', status: 0, cause: token.cause };
 
-        if (call.creates) await limiter.beforeCreate();
+        if (call.creates && !(await limiter.beforeCreate(signal, deadlineAt))) return gaveUp(call, 'the turn of a write');
 
         const timeout = AbortSignal.timeout(TIMEOUT_MS);
         let response: Response;
@@ -245,7 +274,7 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
               ...(call.etag === undefined ? {} : { 'if-none-match': call.etag }),
             },
             ...(call.body === undefined ? {} : { body: JSON.stringify(call.body) }),
-            signal: options.signal === undefined ? timeout : AbortSignal.any([timeout, options.signal]),
+            signal: signal === undefined ? timeout : AbortSignal.any([timeout, signal]),
           });
         } catch (error) {
           const cause = error instanceof Error ? firstLine(error.message) : 'the request failed';
@@ -253,7 +282,8 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
           if (attempt + 1 >= maxAttempts) {
             return { ok: false, kind: 'unreachable', status: 0, cause: `the GitHub API could not be reached: ${cause}` };
           }
-          await clock.sleep(RETRY_WAITS_MS[Math.min(attempt, RETRY_WAITS_MS.length - 1)] as number);
+          const backoff = RETRY_WAITS_MS[Math.min(attempt, RETRY_WAITS_MS.length - 1)] as number;
+          if (!(await waitInside(backoff))) return gaveUp(call, cause);
           continue;
         }
 
@@ -279,7 +309,7 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
           if (attempt + 1 >= maxAttempts) {
             return { ok: false, kind: 'rate-limited', status: response.status, cause: refusal('rate-limited', response.status, call.what, text).cause };
           }
-          if (pause > 0) await clock.sleep(pause);
+          if (pause > 0 && !(await waitInside(pause))) return gaveUp(call, 'the pause GitHub asked for');
           continue;
         }
 
@@ -287,7 +317,8 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
           if (attempt + 1 >= maxAttempts) {
             return { ok: false, kind: 'unreachable', status: response.status, cause: refusal('unreachable', response.status, call.what, text).cause };
           }
-          await clock.sleep(RETRY_WAITS_MS[Math.min(attempt, RETRY_WAITS_MS.length - 1)] as number);
+          const backoff = RETRY_WAITS_MS[Math.min(attempt, RETRY_WAITS_MS.length - 1)] as number;
+          if (!(await waitInside(backoff))) return gaveUp(call, 'the wait before the retry');
           continue;
         }
 

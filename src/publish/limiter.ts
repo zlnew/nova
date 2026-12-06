@@ -20,21 +20,46 @@ export const MIN_PAUSE_MS = 60_000;
 /** The longest wait the limiter ever asks for. */
 export const MAX_PAUSE_MS = 300_000;
 
-/** A clock the limiter reads and sleeps on. A test supplies one it controls. */
+/**
+ * A clock the limiter reads and sleeps on. A test supplies one it controls.
+ *
+ * A sleep ends early when the signal it is given ends, because a wait this build asked for is
+ * never longer than the service that is waiting: a shutdown or a finished run must not sit out a
+ * minute that nothing is left to spend.
+ */
 export interface LimiterClock {
   now(): number;
-  sleep(ms: number): Promise<void>;
+  sleep(ms: number, signal?: AbortSignal): Promise<void>;
 }
 
 /** The real clock, for a service that spends its own time. */
 export const systemClock: LimiterClock = {
   now: () => Date.now(),
-  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms))),
+  sleep: (ms, signal) => {
+    const wait = Math.max(0, ms);
+    if (signal === undefined) return new Promise((resolve) => setTimeout(resolve, wait));
+    if (signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = (): void => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, wait);
+      signal.addEventListener('abort', done, { once: true });
+    });
+  },
 };
 
 export interface GitHubLimiter {
-  /** Waits until a content-creating request may start, and takes its slot. */
-  beforeCreate(): Promise<void>;
+  /**
+   * Waits until a content-creating request may start, and takes its slot.
+   *
+   * The answer is false when the wait was not spent — the signal ended, or the wait would outlast
+   * the deadline the step has — and then no slot is taken and no request may be made: a request
+   * made without its slot is the one that makes a secondary limit longer.
+   */
+  beforeCreate(signal?: AbortSignal, deadlineAt?: number): Promise<boolean>;
   /**
    * Records one answer and answers how long a retry after it has to wait.
    *
@@ -53,16 +78,27 @@ function secondsOf(retryAfter: string | null): number | null {
   return Number.isSafeInteger(seconds) ? seconds : null;
 }
 
+/** Whether the wait is over: a signal that ended ends the waiting with it. */
+function aborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
 export function createLimiter(clock: LimiterClock = systemClock): GitHubLimiter {
   let nextCreateAt = 0;
   let pausedUntil = 0;
   let refusals = 0;
 
   return {
-    beforeCreate: async () => {
+    beforeCreate: async (signal, deadlineAt) => {
+      if (aborted(signal)) return false;
       const wait = Math.max(nextCreateAt - clock.now(), pausedUntil - clock.now());
-      if (wait > 0) await clock.sleep(wait);
+      if (deadlineAt !== undefined && clock.now() + wait > deadlineAt) return false;
+      if (wait > 0) {
+        await clock.sleep(wait, signal);
+        if (aborted(signal)) return false;
+      }
       nextCreateAt = clock.now() + CONTENT_INTERVAL_MS;
+      return true;
     },
     noteResponse: (status, retryAfter) => {
       if (status >= 200 && status < 300) {

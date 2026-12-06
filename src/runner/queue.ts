@@ -37,7 +37,7 @@ import { runVerification, type GateInputs, type RunResult, type RunnerRepo } fro
 import { abandonRun, finishRun, type FinishResult } from './evidence.ts';
 import type { CheckLimits } from './check.ts';
 import { WAIVABLE_GATES, waiverOf, waiverStateOf } from '../waivers/live.ts';
-import { publishOutcome, publishSubmission, publishVerifying, type PublishDeps, type RunSubject } from '../publish/publish.ts';
+import { publishOutcome, publishSubmission, publishVerifying, PUBLISH_DEADLINE_MS, type PublishDeps, type RunSubject } from '../publish/publish.ts';
 
 /** Every state a run row can hold. */
 export type RunState = 'queued' | 'running' | 'done' | 'interrupted' | 'cancelled';
@@ -727,9 +727,17 @@ function subjectOf(claimed: ClaimedRun): RunSubject {
  * a call that cannot land is logged, and the verification goes ahead on what is already in the
  * clone: a GitHub action that could not happen says nothing about the change (FR-702.5).
  */
-async function publishBeforeRun(options: RunPoolOptions, claimed: ClaimedRun): Promise<RunSubject | null> {
-  const deps = options.publish;
-  if (deps === undefined) return null;
+async function publishBeforeRun(options: RunPoolOptions, claimed: ClaimedRun, abort: AbortSignal): Promise<RunSubject | null> {
+  const publish = options.publish;
+  if (publish === undefined) return null;
+  // The step before a run has a deadline of its own, and it ends when the pool does: a pause
+  // GitHub asked for must not hold a worker slot, and a shutdown must not wait it out. What it
+  // did not get to is disclosed by the next cycle instead, which is why every step is idempotent.
+  const deps = {
+    ...publish,
+    deadlineMs: PUBLISH_DEADLINE_MS,
+    signal: publish.signal === undefined ? abort : AbortSignal.any([publish.signal, abort]),
+  } satisfies PublishDeps;
   const subject = subjectOf(claimed);
   try {
     const published = await publishSubmission(deps, subject);
@@ -810,7 +818,7 @@ async function executeRun(
   abort: AbortSignal,
   claimed: ClaimedRun,
 ): Promise<void> {
-  const published = options.publish === undefined ? null : await publishBeforeRun(options, claimed);
+  const published = options.publish === undefined ? null : await publishBeforeRun(options, claimed, abort);
   let result: RunResult | null = null;
   try {
     result = await runVerification(

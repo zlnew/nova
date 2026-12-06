@@ -35,6 +35,12 @@ import { ensurePull, closePull } from './pr.ts';
 import { pushCommit } from './push.ts';
 import { postVerifyStatus, type StatusResult } from './status.ts';
 
+/**
+ * The longest a publishing step — the one before a run in particular — may spend waiting on
+ * GitHub, so a minute-long pause is never longer than the run waiting behind it (NFR-09.2).
+ */
+export const PUBLISH_DEADLINE_MS = 20_000;
+
 /** Everything publishing needs: the store, the fakes or the real world, and the clock. */
 export interface PublishDeps {
   readonly db: DatabaseSync;
@@ -47,6 +53,13 @@ export interface PublishDeps {
   readonly blobs?: BlobStore | undefined;
   readonly log?: ServiceLogger | undefined;
   readonly signal?: AbortSignal | undefined;
+  /**
+   * The longest one publishing step may spend waiting on GitHub before it gives up on it.
+   *
+   * The step before a run sets it, so a pause GitHub asked for is never longer than the run that
+   * is waiting behind it: the verification goes on and the next cycle finishes the disclosure.
+   */
+  readonly deadlineMs?: number | undefined;
   readonly timeoutMs?: number | undefined;
   readonly now?: (() => Date) | undefined;
 }
@@ -197,6 +210,7 @@ function apiFor(deps: PublishDeps, repo: RepoRowForPublish): { readonly api: Git
       repo: { owner: repo.gh_owner, name: repo.gh_name },
       limiter: deps.limiter,
       clock,
+      ...(deps.deadlineMs === undefined ? {} : { deadlineAt: clock.now() + deps.deadlineMs }),
       ...(deps.signal === undefined ? {} : { signal: deps.signal }),
     }),
   };
