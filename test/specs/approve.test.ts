@@ -223,6 +223,29 @@ test('FR-101.2 an id another file of the project already declares is refused, na
   }
 });
 
+test('FR-101.2 an AC id declared twice is refused even when one of them writes no pointer', () => {
+  const box = specSandbox();
+  try {
+    approveConfig(box);
+    box.write(
+      SPEC_PATH,
+      `### FR-101 Read requirements · product
+- FR-101.1 WHEN Nova reads a file, it SHALL list it. Verify: auto
+- FR-101.1 Nova SHALL not appear twice.
+`,
+    );
+    assert.throws(
+      () => prepareSpec(box, SPEC_PATH),
+      (error: unknown) =>
+        isRefused(error) &&
+        /line 3: AC id FR-101\.1 is already declared at line 2/.test(String((error as Error).message)),
+    );
+    assert.equal(versionsOf(box.db, box.repoId).length, 0, 'a refused approval records nothing');
+  } finally {
+    box.close();
+  }
+});
+
 test('FR-101.3 an AC with no Verify pointer, or an empty one, is approved and stored with none', () => {
   const box = specSandbox();
   try {
