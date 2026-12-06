@@ -86,7 +86,16 @@ function decodeReference(body: string): string | null {
   return String.fromCodePoint(code);
 }
 
-/** The five predefined entities and numeric references decoded; every other `&` kept as it is. */
+/** The longest text an entity or a character reference can take between `&` and `;`. */
+const MAX_REFERENCE_CHARS = 12;
+
+/**
+ * The five predefined entities and numeric references decoded; every other `&` kept as it is.
+ *
+ * The `;` that ends a reference is looked for only within the longest legal reference, so a text
+ * full of `&` costs the same per character as one without: the scan never walks to the end of
+ * the value to find that an entity is not there.
+ */
 export function decodeEntities(text: string): string {
   let amp = text.indexOf('&');
   if (amp < 0) return text;
@@ -94,23 +103,16 @@ export function decodeEntities(text: string): string {
   let index = 0;
   while (amp >= 0) {
     out += text.slice(index, amp);
-    const semi = text.indexOf(';', amp + 1);
-    // A reference is short: a `&` that is not one is kept, and the scan moves past it alone.
-    if (semi < 0 || semi - amp > 12) {
-      out += '&';
-      index = amp + 1;
-      amp = text.indexOf('&', index);
-      continue;
-    }
-    const decoded = decodeReference(text.slice(amp + 1, semi));
+    const window = text.slice(amp + 1, amp + 1 + MAX_REFERENCE_CHARS);
+    const semi = window.indexOf(';');
+    const decoded = semi < 0 ? null : decodeReference(window.slice(0, semi));
     if (decoded === null) {
       out += '&';
       index = amp + 1;
-      amp = text.indexOf('&', index);
-      continue;
+    } else {
+      out += decoded;
+      index = amp + 1 + semi + 1;
     }
-    out += decoded;
-    index = semi + 1;
     amp = text.indexOf('&', index);
   }
   return out + text.slice(index);

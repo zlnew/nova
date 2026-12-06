@@ -167,6 +167,15 @@ test('a hostile report of unclosed tags is refused in one pass, not by retrying 
   assert.ok(took < 2_000, `reading the report took ${String(took)} ms`);
 });
 
+test('a value full of ampersands that never end an entity is decoded in one pass', () => {
+  const report = `<testsuite name="s"><testcase name="${'&a'.repeat(500_000)}"/></testsuite>`;
+  const started = Date.now();
+  const parsed = parseJunit(Buffer.from(report, 'utf8'));
+  const took = Date.now() - started;
+  assert.equal(parsed.tests.length, 1, 'the case is still read');
+  assert.ok(took < 1_500, `reading ${String(report.length)} bytes took ${String(took)} ms`);
+});
+
 test('a report over the byte limit is refused before it is decoded', () => {
   const overLimit = Buffer.alloc(8 * 1024 * 1024 + 1, 0x3c);
   const parsed = parseJunit(overLimit);
