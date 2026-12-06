@@ -49,6 +49,11 @@ import {
 export interface FakeGitHubOptions {
   /** The clock every recorded time comes from. */
   clock?: () => Date;
+  /**
+   * Runs before each request is answered, for a test that keeps this fake's branches and commits
+   * in step with a git remote the service pushes to (see `git-bridge.ts`).
+   */
+  bridge?: (() => void | Promise<void>) | undefined;
 }
 
 /** One request that reached the server: the method and the path with its query. */
@@ -119,8 +124,11 @@ export async function startFakeGitHub(options: FakeGitHubOptions = {}): Promise<
   let delayMs = 0;
   let closed = false;
   const server: Server = createServer((request, response) => {
-    const started = delayMs > 0 ? new Promise((resolve) => setTimeout(resolve, delayMs)) : Promise.resolve();
-    void started.then(() => handle(state, usage, requests, faults, request, response));
+    const delay = delayMs > 0 ? new Promise((resolve) => setTimeout(resolve, delayMs)) : Promise.resolve();
+    const bridged = delay.then(() => options.bridge?.());
+    void bridged
+      .catch(() => undefined)
+      .then(() => handle(state, usage, requests, faults, request, response));
   });
 
   await new Promise<void>((resolve, reject) => {

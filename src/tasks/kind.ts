@@ -124,7 +124,14 @@ export function cancelFacts(db: DatabaseSync, key: string, _input: DecisionValue
   };
 }
 
-/** Moves the task to CANCELLED through the state table, which records the transition. */
+/**
+ * Moves the task to CANCELLED through the state table, and ends whatever lease it held.
+ *
+ * A cancel is the owner's, so it is not the holder's to keep: the lease goes with it, and the
+ * agent holding it is refused by the usual check the next time it calls about the task. The
+ * pull request is closed outside this transaction — a decision may not reach the network — by
+ * the step that closes what a cancelled task left open.
+ */
 export function applyTaskCancel(db: DatabaseSync, decision: CommittedDecision, _env: DecisionEnv): void {
   transition(db, {
     key: decision.subject,
@@ -134,6 +141,14 @@ export function applyTaskCancel(db: DatabaseSync, decision: CommittedDecision, _
     route: decision.route,
     now: decision.at,
   });
+  const task = loadTask(db, decision.subject);
+  if (task.lease_id === null) return;
+  // A lease that a sweep or a release already ended is ended, so this clears what is there and
+  // never turns a race into a refused cancel.
+  db.prepare(
+    `UPDATE tasks SET prior_state = NULL, lease_id = NULL, lease_holder = NULL, lease_expires_at = NULL
+      WHERE id = ?`,
+  ).run(task.id);
 }
 
 /** Everything the owner is shown before unblocking a task. */

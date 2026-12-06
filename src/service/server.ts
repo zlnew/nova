@@ -42,6 +42,8 @@ import {
   type RunPool,
 } from '../runner/queue.ts';
 import type { DecisionEnv } from '../decisions/kinds.ts';
+import { createLimiter } from '../publish/limiter.ts';
+import { closeCancelledPullRequests, resumePublishing, type PublishDeps } from '../publish/publish.ts';
 
 export interface StartServiceOptions {
   /** Defaults to the layout resolved from `env`. */
@@ -151,6 +153,18 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       settings,
     };
 
+    // One token store and one limiter for the whole process: a token is read once per account,
+    // and the one-a-second rule is one budget whatever asks for a request (NFR-09.2).
+    const accounts = new GitHubAccounts({ env });
+    const limiter = createLimiter(options.now === undefined ? undefined : clockOf(options.now));
+    const publish: PublishDeps = {
+      db,
+      layout,
+      env,
+      accounts,
+      limiter,
+      ...(options.now === undefined ? {} : { now: options.now }),
+    };
     const pool = createRunPool({
       db,
       log,
@@ -159,6 +173,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       env,
       parallel: settings.parallel,
       decisions,
+      publish,
       ...(options.now === undefined ? {} : { now: options.now }),
     });
     runs = pool;
@@ -217,7 +232,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       // rather than queued, so a slow host cannot pile checks up.
       if (inFlight || recheck.signal.aborted) return sweep;
       inFlight = true;
-      sweep = cycleRepos(store, log, env, recheck.signal, readNow, decisions, pool).finally(() => {
+      sweep = cycleRepos(store, log, env, recheck.signal, readNow, decisions, pool, publish).finally(() => {
         inFlight = false;
       });
       return sweep;
@@ -333,12 +348,75 @@ async function cycleRepos(
   now: () => Date,
   decisions: DecisionEnv,
   runs: RunPool,
+  publish: PublishDeps,
 ): Promise<void> {
   if (signal.aborted) return;
   sweepLeases(db, log, now());
   queueMissingRuns(db, log, now(), decisions, runs);
   resumeApprovedTasks(db, log, now(), decisions, runs);
+  await closeCancelled(log, signal, publish);
+  await retryPublishing(log, signal, publish);
   await recheckRepos(db, log, env, signal);
+}
+
+/**
+ * Closes what an owner's cancel left open: the pull request of every cancelled task.
+ *
+ * The decision that cancelled a task cannot reach GitHub, so this is the step that does, once per
+ * cycle. It is idempotent, it merges nothing, and a repository whose access is paused leaves its
+ * pull request for the cycle that comes after the pause is lifted (FR-202.3, O8).
+ */
+async function closeCancelled(
+  log: ServiceLogger,
+  signal: AbortSignal,
+  publish: PublishDeps,
+): Promise<void> {
+  if (signal.aborted) return;
+  try {
+    const closed = await closeCancelledPullRequests({ ...publish, signal, log });
+    for (const entry of closed) {
+      log.write({ level: entry.kind === 'closed' ? 'info' : 'warn', event: 'pr.cancel_close', task: entry.key, number: entry.number, kind: entry.kind, cause: entry.cause ?? '' });
+    }
+  } catch (error) {
+    if (signal.aborted) return;
+    log.write({ level: 'error', event: 'pr.cancel_close_failed', cause: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+/**
+ * Tries the GitHub side of a pull request again, for one that never got it.
+ *
+ * A repository whose access was paused, a rate limit, a host that was down: the push, the pull
+ * request or the status is late, not lost. The step is a local read until something is actually
+ * missing, and posting is deduplicated, so a cycle with nothing to retry makes no request.
+ */
+async function retryPublishing(log: ServiceLogger, signal: AbortSignal, publish: PublishDeps): Promise<void> {
+  if (signal.aborted) return;
+  try {
+    for (const outcome of await resumePublishing({ ...publish, signal, log })) {
+      if (outcome.kind === 'published' || outcome.kind === 'status') {
+        log.write({ level: 'info', event: 'pr.resumed', kind: outcome.kind });
+        continue;
+      }
+      log.write({
+        level: outcome.kind === 'paused' || outcome.kind === 'unauthenticated' ? 'info' : 'warn',
+        event: 'pr.resume_failed',
+        kind: outcome.kind,
+        cause: 'cause' in outcome ? outcome.cause : '',
+      });
+    }
+  } catch (error) {
+    if (signal.aborted) return;
+    log.write({ level: 'error', event: 'pr.resume_failed', cause: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+/** The limiter's clock, when the service was given one: a test's clock, not the wall's. */
+function clockOf(now: () => Date): { now(): number; sleep(ms: number): Promise<void> } {
+  return {
+    now: () => now().getTime(),
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms))),
+  };
 }
 
 /**

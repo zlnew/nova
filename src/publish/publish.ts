@@ -1,0 +1,575 @@
+/**
+ * What Nova does on GitHub while a task is verified: push the submission, keep its pull request,
+ * and post `nova/verify` there.
+ *
+ * The steps are the lifecycle the specs fix, in order. Before a run judges anything the
+ * submission is pushed to the task's branch (FR-601.1) and the pull request is opened or found
+ * (FR-602.1), with a body from the task record. As the run moves, the status on its head follows:
+ * `queued`, then `verifying`, then whatever the gates came to (FR-603.1). After every run the
+ * marked section of the body carries the gate results. When the owner cancels a task its pull
+ * request is closed and never merged (FR-202.3).
+ *
+ * Nothing here can change a verdict. A repository whose GitHub access has failed is not called at
+ * all — its actions are paused and it is listed for the owner (FR-702.5) — and a call that fails
+ * leaves the run's outcome alone, to be tried again on the next cycle. Local work always goes on.
+ */
+import type { DatabaseSync } from 'node:sqlite';
+import { approvedConfig } from '../config/approved.ts';
+import { createBlobStore, type BlobStore } from '../store/blobs.ts';
+import type { DecisionEnv } from '../decisions/kinds.ts';
+import { githubPaused } from '../github/access.ts';
+import type { GitHubAccounts } from '../github/accounts.ts';
+import type { TrustLevel } from '../github/protection.ts';
+import type { RepoRow } from '../registry/types.ts';
+import type { StateLayout } from '../service/home.ts';
+import type { ServiceLogger } from '../service/log.ts';
+import { bareClonePath } from '../runner/paths.ts';
+import { findManagedPr, findRun, type ManagedPrRow, type RunRow } from '../runner/queue.ts';
+import { findTaskById, type TaskRow } from '../tasks/store.ts';
+import { approvedRequirements } from '../specs/approved.ts';
+import { WAIVABLE_GATES, waivedGates } from '../waivers/live.ts';
+import { composeBody, novaSection, type BodyFacts, type BodyGate, type BodyRule } from './body.ts';
+import { createGitHubApi, serialize, type GitHubApi, type GitHubFailure } from './client.ts';
+import { systemClock, type GitHubLimiter, type LimiterClock } from './limiter.ts';
+import { ensurePull, closePull } from './pr.ts';
+import { pushCommit } from './push.ts';
+import { postVerifyStatus, type StatusResult } from './status.ts';
+
+/**
+ * The longest a publishing step — the one before a run in particular — may spend waiting on
+ * GitHub, so a minute-long pause is never longer than the run waiting behind it (NFR-09.2).
+ */
+export const PUBLISH_DEADLINE_MS = 20_000;
+
+/**
+ * How long one retry of a disclosure may wait on GitHub's limits before it leaves the rest to the
+ * next cycle. The retry holds the repo's request chain while it waits, so a minute-long pause it
+ * sat out would keep every other pull request of the repo, and the run that is about to start,
+ * waiting behind it.
+ */
+export const RETRY_DEADLINE_MS = 20_000;
+
+/** Everything publishing needs: the store, the fakes or the real world, and the clock. */
+export interface PublishDeps {
+  readonly db: DatabaseSync;
+  readonly layout: StateLayout;
+  readonly env: NodeJS.ProcessEnv;
+  readonly accounts: GitHubAccounts;
+  /** The process-wide limiter; one limiter is one budget (NFR-09.2). */
+  readonly limiter: GitHubLimiter;
+  readonly clock?: LimiterClock | undefined;
+  readonly blobs?: BlobStore | undefined;
+  readonly log?: ServiceLogger | undefined;
+  readonly signal?: AbortSignal | undefined;
+  /**
+   * The longest one publishing step may spend waiting on GitHub before it gives up on it.
+   *
+   * The step before a run sets it, so a pause GitHub asked for is never longer than the run that
+   * is waiting behind it: the verification goes on and the next cycle finishes the disclosure.
+   */
+  readonly deadlineMs?: number | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly now?: (() => Date) | undefined;
+}
+
+/** What one publish step came to. */
+export type PublishOutcome =
+  | { readonly kind: 'published'; readonly number: number; readonly created: boolean; readonly head: string }
+  | { readonly kind: 'status'; readonly result: StatusResult }
+  /** The repo's GitHub actions are paused: nothing was pushed, opened or posted. */
+  | { readonly kind: 'paused'; readonly cause: string }
+  /** No token could be read for the repo's account: the same pause, from the other half. */
+  | { readonly kind: 'unauthenticated'; readonly cause: string }
+  | { readonly kind: 'push-failed'; readonly cause: string }
+  | { readonly kind: 'failed'; readonly cause: string }
+  | { readonly kind: 'skipped'; readonly cause: string };
+
+/** One run as the publish steps need it. */
+export interface RunSubject {
+  readonly run: RunRow;
+  readonly pr: ManagedPrRow;
+  readonly task: TaskRow;
+}
+
+interface RepoRowForPublish {
+  readonly id: string;
+  readonly local_path: string;
+  readonly gh_owner: string;
+  readonly gh_name: string;
+  readonly account: string;
+  readonly access: RepoRow['access'];
+  readonly access_cause: string | null;
+}
+
+function repoOf(db: DatabaseSync, repoId: string): RepoRowForPublish | undefined {
+  const row = db
+    .prepare('SELECT id, local_path, gh_owner, gh_name, account, access, access_cause FROM repos WHERE id = ?')
+    .get(repoId) as Record<string, unknown> | undefined;
+  if (row === undefined) return undefined;
+  return {
+    id: String(row['id']),
+    local_path: String(row['local_path']),
+    gh_owner: String(row['gh_owner']),
+    gh_name: String(row['gh_name']),
+    account: String(row['account']),
+    access: String(row['access']) as RepoRow['access'],
+    access_cause: row['access_cause'] === null || row['access_cause'] === undefined ? null : String(row['access_cause']),
+  };
+}
+
+/** The trust level stored for one target; a target nothing was read about is L0. */
+export function trustOf(db: DatabaseSync, repoId: string, branch: string): { readonly level: TrustLevel; readonly reason: string } {
+  const row = db.prepare('SELECT trust, reason FROM targets WHERE repo_id = ? AND branch = ?').get(repoId, branch) as
+    | Record<string, unknown>
+    | undefined;
+  if (row === undefined) return { level: 'L0', reason: 'the target has not been read' };
+  return {
+    level: String(row['trust']) === 'L1' ? 'L1' : 'L0',
+    reason: row['reason'] === null || row['reason'] === undefined ? 'not protected' : String(row['reason']),
+  };
+}
+
+/** The rule that governs one pull request, as the body states it. */
+function ruleOf(db: DatabaseSync, deps: PublishDeps, pr: ManagedPrRow): BodyRule {
+  const approved = approvedConfig(db, { blobs: deps.blobs ?? createBlobStore(deps.layout.blobs) } satisfies DecisionEnv, pr.repo_id);
+  const rule = approved?.config.rules[pr.rule_index];
+  return {
+    index: pr.rule_index,
+    source: rule === undefined ? [] : [...rule.source],
+    target: rule === undefined ? [] : [...rule.target],
+    merger: rule?.merger ?? pr.merger,
+    profile: rule?.profile ?? pr.profile,
+    method: rule?.method ?? (pr.method === '' ? null : pr.method),
+  };
+}
+
+/** Everything the generated half of a pull request body is built from. */
+function factsOf(db: DatabaseSync, deps: PublishDeps, pr: ManagedPrRow, task: TaskRow): BodyFacts {
+  const requirements = approvedRequirements(db, pr.repo_id, task.req_ids).map((requirement) => ({
+    id: requirement.id,
+    title: requirement.title,
+  }));
+  return {
+    key: task.key,
+    objective: task.objective,
+    maintenance_reason: task.maintenance_reason,
+    requirements,
+    rule: ruleOf(db, deps, pr),
+    profile: pr.profile,
+    target: pr.target,
+    trust: trustOf(db, pr.repo_id, pr.target),
+  };
+}
+
+/** How many gates a live waiver showed as WAIVED when a run was settled, for `(N waived)`. */
+function waivedCount(db: DatabaseSync, scope: { readonly task_id: string; readonly pr_id: string }, runId: string, now: Date): number {
+  const row = db
+    .prepare("SELECT data_json FROM events WHERE type = 'task.transition' AND json_extract(data_json, '$.run') = ? ORDER BY seq DESC LIMIT 1")
+    .get(runId) as Record<string, unknown> | undefined;
+  let settled: number | null = null;
+  if (row !== undefined) {
+    try {
+      const data: unknown = JSON.parse(String(row['data_json']));
+      const gates = typeof data === 'object' && data !== null ? (data as Record<string, unknown>)['gates'] : undefined;
+      if (Array.isArray(gates)) settled = gates.filter((gate) => gate !== null && typeof gate === 'object' && (gate as Record<string, unknown>)['result'] === 'WAIVED').length;
+    } catch {
+      settled = null;
+    }
+  }
+
+  // A waiver granted after the run is still a waiver this pull request passed on, so the live
+  // view is what the status shows; the settled count keeps a revoked one from being recounted.
+  const live = waivedGates(db, scope, now);
+  const failing = new Set(
+    (db.prepare("SELECT DISTINCT gate FROM evidence WHERE run_id = ? AND result != 'PASS'").all(runId) as Array<Record<string, unknown>>).map(
+      (entry) => String(entry['gate']),
+    ),
+  );
+  const counted = [...live].filter((gate) => WAIVABLE_GATES.includes(gate) && failing.has(gate)).length;
+  return Math.max(settled ?? 0, counted);
+}
+
+/** The gate rows a run wrote, with the live waivers shown as WAIVED (FR-409.2). */
+function gatesOf(db: DatabaseSync, scope: { readonly task_id: string; readonly pr_id: string }, runId: string, now: Date): BodyGate[] {
+  const waived = waivedGates(db, scope, now);
+  const rows = db.prepare('SELECT gate, check_name, result FROM evidence WHERE run_id = ? ORDER BY rowid').all(runId) as Array<
+    Record<string, unknown>
+  >;
+  return rows.map((row) => {
+    const gate = String(row['gate']);
+    const result = String(row['result']);
+    return {
+      gate,
+      check: row['check_name'] === null || row['check_name'] === undefined ? null : String(row['check_name']),
+      result: result !== 'PASS' && waived.has(gate) ? 'WAIVED' : result,
+    };
+  });
+}
+
+/** The api one publish step uses, or the reason the repository's actions are paused. */
+function apiFor(deps: PublishDeps, repo: RepoRowForPublish): { readonly api: GitHubApi } | { readonly paused: string } {
+  if (githubPaused({ access: repo.access })) return { paused: repo.access_cause ?? `the repo's GitHub access is ${repo.access}` };
+  const clock = deps.clock ?? systemClock;
+  return {
+    api: createGitHubApi({
+      env: deps.env,
+      accounts: deps.accounts,
+      account: repo.account,
+      repo: { owner: repo.gh_owner, name: repo.gh_name },
+      limiter: deps.limiter,
+      clock,
+      ...(deps.deadlineMs === undefined ? {} : { deadlineAt: clock.now() + deps.deadlineMs }),
+      ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+    }),
+  };
+}
+
+function failureOf(failure: GitHubFailure): PublishOutcome {
+  return failure.kind === 'unauthenticated'
+    ? { kind: 'unauthenticated', cause: failure.cause }
+    : { kind: 'failed', cause: failure.cause };
+}
+
+function note(deps: PublishDeps, event: string, detail: Record<string, unknown>): void {
+  deps.log?.write({ level: 'info', event, ...detail });
+}
+
+/**
+ * The pull request a step is about as the store holds it now, or why the step has nothing to do.
+ *
+ * The owner's cancel moves a task and its pull request without waiting for a step already in
+ * flight, so every step asks again, inside its turn, whether there is still anything to disclose.
+ * A task in CANCELLED is never pushed, opened or posted for again, and a pull request the cancel
+ * already closed is left as it is.
+ */
+function liveRow(
+  deps: PublishDeps,
+  subject: RunSubject,
+): { readonly pr: ManagedPrRow; readonly task: TaskRow } | { readonly skipped: string } {
+  const pr = findManagedPr(deps.db, subject.pr.id);
+  if (pr === undefined) return { skipped: 'the pull request is not there any more' };
+  const task = pr.task_id === null ? undefined : findTaskById(deps.db, pr.task_id);
+  if (task === undefined) return { skipped: 'the task the pull request belongs to is not there any more' };
+  if (task.state === 'CANCELLED') return { skipped: 'the task was cancelled' };
+  if (pr.state === 'closed') return { skipped: 'the pull request is closed' };
+  return { pr, task };
+}
+
+/**
+ * Step 0 of a run: push the submission, open or find the pull request, and say it is queued.
+ *
+ * A repository whose access is paused is not called at all, and neither is one whose token could
+ * not be read: a GitHub action that cannot authenticate waits for the next cycle rather than
+ * guessing, and the run goes on locally either way.
+ */
+export function publishSubmission(deps: PublishDeps, subject: RunSubject): Promise<PublishOutcome> {
+  return exclusively(subject.pr.id, () => submission(deps, subject));
+}
+
+async function submission(deps: PublishDeps, subject: RunSubject): Promise<PublishOutcome> {
+  const now = deps.now?.() ?? new Date();
+  const repo = repoOf(deps.db, subject.pr.repo_id);
+  if (repo === undefined) return { kind: 'failed', cause: 'the pull request points at a repo that does not exist' };
+  const live = liveRow(deps, subject);
+  if ('skipped' in live) return { kind: 'skipped', cause: live.skipped };
+
+  const ready = apiFor(deps, repo);
+  if ('paused' in ready) return { kind: 'paused', cause: ready.paused };
+
+  const pushed = await pushCommit({
+    db: deps.db,
+    clone: bareClonePath(deps.layout.clones, repo.id),
+    localPath: repo.local_path,
+    repoId: repo.id,
+    branch: live.pr.source,
+    commit: subject.run.head,
+    now,
+    env: deps.env,
+    ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+    ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
+  });
+  if (pushed.kind === 'failed') {
+    note(deps, 'pr.push_failed', { branch: live.pr.source, cause: pushed.cause });
+    return { kind: 'push-failed', cause: pushed.cause };
+  }
+
+  // The row is read again: a submission or an adoption may have moved the pull request since the
+  // run was claimed, and what is written has to describe the row as it stands.
+  const again = liveRow(deps, subject);
+  if ('skipped' in again) return { kind: 'skipped', cause: again.skipped };
+  const pr = again.pr;
+  const task = again.task;
+  const facts = factsOf(deps.db, deps, pr, task);
+  const section = novaSection({
+    outcome: 'queued',
+    run: subject.run.id,
+    head: subject.run.head,
+    target_tip: subject.run.target_tip ?? '',
+    gates: [],
+  });
+  const ensured = await ensurePull({
+    db: deps.db,
+    api: ready.api,
+    pr,
+    body: composeBody(facts, section),
+    section,
+    title: `${task.key}: ${task.objective}`,
+  });
+  if (!ensured.ok) return failureOf(ensured);
+
+  const status = await postVerifyStatus({
+    db: deps.db,
+    api: ready.api,
+    repoId: repo.id,
+    sha: subject.run.head,
+    state: 'queued',
+    trust: facts.trust.level,
+    now,
+  });
+  note(deps, 'pr.published', { repo: repo.id, number: ensured.number, created: ensured.created, branch: pr.source });
+
+  if (status.kind === 'failed') return { kind: 'status', result: status };
+  return { kind: 'published', number: ensured.number, created: ensured.created, head: subject.run.head };
+}
+
+/** The run has started: the status on the head says so. */
+export function publishVerifying(deps: PublishDeps, subject: RunSubject): Promise<PublishOutcome> {
+  return exclusively(subject.pr.id, () => verifying(deps, subject));
+}
+
+async function verifying(deps: PublishDeps, subject: RunSubject): Promise<PublishOutcome> {
+  const now = deps.now?.() ?? new Date();
+  const repo = repoOf(deps.db, subject.pr.repo_id);
+  if (repo === undefined) return { kind: 'failed', cause: 'the pull request points at a repo that does not exist' };
+  const ready = apiFor(deps, repo);
+  if ('paused' in ready) return { kind: 'paused', cause: ready.paused };
+
+  const live = liveRow(deps, subject);
+  if ('skipped' in live) return { kind: 'skipped', cause: live.skipped };
+  const pr = live.pr;
+  if (pr.number === null) return { kind: 'skipped', cause: 'the pull request has no number yet' };
+
+  const status = await postVerifyStatus({
+    db: deps.db,
+    api: ready.api,
+    repoId: repo.id,
+    sha: subject.run.head,
+    state: 'verifying',
+    trust: trustOf(deps.db, repo.id, pr.target).level,
+    now,
+  });
+  return { kind: 'status', result: status };
+}
+
+/**
+ * The run is settled: the marked section carries its gates, and the status says what it came to.
+ *
+ * The gates are read from the evidence rows the run wrote, so a waived gate reads WAIVED and
+ * never PASS. A run that was interrupted or dropped left its pull request where it was, and
+ * nothing is rewritten for it beyond what its own state already says.
+ */
+export function publishOutcome(deps: PublishDeps, subject: RunSubject): Promise<PublishOutcome> {
+  return exclusively(subject.pr.id, () => settled(deps, subject));
+}
+
+async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishOutcome> {
+  const now = deps.now?.() ?? new Date();
+  const repo = repoOf(deps.db, subject.pr.repo_id);
+  if (repo === undefined) return { kind: 'failed', cause: 'the pull request points at a repo that does not exist' };
+  const live = liveRow(deps, subject);
+  if ('skipped' in live) return { kind: 'skipped', cause: live.skipped };
+  const ready = apiFor(deps, repo);
+  if ('paused' in ready) return { kind: 'paused', cause: ready.paused };
+
+  const run = findRun(deps.db, subject.run.id) ?? subject.run;
+  const pr = live.pr;
+  const task = live.task;
+  if (pr.number === null) return { kind: 'skipped', cause: 'the pull request has no number yet' };
+
+  const scope = { task_id: task.id, pr_id: pr.id };
+  const outcome = run.outcome ?? pr.state;
+  const section = novaSection({
+    outcome,
+    run: run.id,
+    head: run.head,
+    target_tip: run.target_tip ?? '',
+    gates: gatesOf(deps.db, scope, run.id, now),
+  });
+
+  const facts = factsOf(deps.db, deps, pr, task);
+  const ensured = await ensurePull({
+    db: deps.db,
+    api: ready.api,
+    pr,
+    body: composeBody(facts, section),
+    section,
+    title: `${task.key}: ${task.objective}`,
+  });
+  if (!ensured.ok) return failureOf(ensured);
+
+  const status = await postVerifyStatus({
+    db: deps.db,
+    api: ready.api,
+    repoId: repo.id,
+    sha: run.published ?? run.head,
+    state: run.outcome ?? pr.state,
+    trust: facts.trust.level,
+    waived: waivedCount(deps.db, scope, run.id, now),
+    now,
+  });
+  note(deps, 'pr.settled', { repo: repo.id, number: ensured.number, outcome });
+  return { kind: 'status', result: status };
+}
+
+/**
+ * What a cycle retries: the pull requests whose GitHub side never happened.
+ *
+ * A push, a pull request or a status that could not land — a paused repository, a rate limit, a
+ * host that was down — is tried again on the next cycle, so a GitHub action that failed is late
+ * rather than lost. The condition is local and cheap: a pull request with no number yet, or one
+ * whose current head carries no posted status. Posting is deduplicated by `postVerifyStatus`, so
+ * a cycle that runs this and finds nothing to do makes no request at all.
+ */
+export async function resumePublishing(given: PublishDeps): Promise<PublishOutcome[]> {
+  const deps: PublishDeps = { ...given, deadlineMs: given.deadlineMs ?? RETRY_DEADLINE_MS };
+  const rows = deps.db.prepare(`${PENDING_PUBLISH} ORDER BY p.created_at, p.rowid`).all() as Array<Record<string, unknown>>;
+
+  const outcomes: PublishOutcome[] = [];
+  for (const row of rows) {
+    // The worker may be publishing this very pull request, and what it has done by the time the
+    // turn comes is what counts: the question is asked again inside it.
+    const done = await exclusively(String(row['id']), async (): Promise<PublishOutcome[]> => {
+      const still = deps.db.prepare(`${PENDING_PUBLISH} AND p.id = ?`).get(String(row['id']));
+      if (still === undefined) return [];
+      const pr = findManagedPr(deps.db, String(row['id']));
+      const task = pr?.task_id === null || pr?.task_id === undefined ? undefined : findTaskById(deps.db, pr.task_id);
+      if (pr === undefined || task === undefined) return [];
+      const run = newestRun(deps.db, pr.id);
+      if (run === undefined) return [];
+
+      const subject: RunSubject = { run, pr, task };
+      if (pr.number !== null) {
+        // The body's marked section and the status travel together, so a cycle that restores one
+        // never leaves the other behind.
+        return [await settled(deps, subject)];
+      }
+      // The pull request never got opened: the whole step is done again, and the status that
+      // follows it says what the run it belongs to came to.
+      const published = await submission(deps, subject);
+      return published.kind === 'published' ? [published, await settled(deps, subject)] : [published];
+    });
+    outcomes.push(...done);
+  }
+  return outcomes;
+}
+
+/** The pull requests whose GitHub side has not happened yet, as one query that more can be added to. */
+const PENDING_PUBLISH = `SELECT p.id AS id, p.repo_id AS repo_id, p.number AS number, p.head_sha AS head_sha, p.state AS state,
+              t.id AS task_id
+         FROM managed_prs p JOIN tasks t ON t.id = p.task_id
+        WHERE p.head_sha IS NOT NULL AND p.state != 'closed'
+          AND t.state NOT IN ('PROPOSED', 'READY', 'IN_PROGRESS', 'CANCELLED')
+          AND (p.number IS NULL
+               OR NOT EXISTS (SELECT 1 FROM statuses s
+                               WHERE s.repo_id = p.repo_id AND s.sha = p.head_sha AND s.outcome = 'posted'))`;
+
+/**
+ * Runs one step of publishing a pull request while no other step of it runs.
+ *
+ * The worker that verifies a task and the poll cycle that retries what GitHub did not get both
+ * publish the same pull request; without turns, a cycle that found it half done could post the
+ * queued status again after the run had started.
+ */
+function exclusively<T>(prId: string, work: () => Promise<T>): Promise<T> {
+  return serialize(`publish:${prId}`, work);
+}
+
+/** The newest run of one pull request, whatever state it came to. */
+function newestRun(db: DatabaseSync, prId: string): RunRow | undefined {
+  const row = db
+    .prepare('SELECT id FROM runs WHERE pr_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
+    .get(prId) as Record<string, unknown> | undefined;
+  return row === undefined ? undefined : findRun(db, String(row['id']));
+}
+
+/** One pull request the owner's cancel has to close. */
+export interface CancelledClose {
+  readonly key: string;
+  readonly number: number | null;
+  readonly kind: 'closed' | 'already-closed' | 'paused' | 'failed' | 'unauthenticated';
+  readonly cause?: string;
+}
+
+/**
+ * Closes the pull request of every cancelled task, and merges none of them (FR-202.3, O8).
+ *
+ * A task can be cancelled in any state, including one whose run is going: the run drops its own
+ * outcome because the task moved, and this closes what the push opened. The step is idempotent —
+ * a pull request already closed, or one GitHub no longer has, is left as it is — so every cycle
+ * may run it and a restart may run it again.
+ */
+export async function closeCancelledPullRequests(given: PublishDeps): Promise<CancelledClose[]> {
+  const deps: PublishDeps = { ...given, deadlineMs: given.deadlineMs ?? RETRY_DEADLINE_MS };
+  const now = deps.now?.() ?? new Date();
+  const rows = deps.db
+    .prepare(
+      `SELECT p.id AS id, p.repo_id AS repo_id, p.number AS number, p.state AS state, t.key AS key
+         FROM managed_prs p JOIN tasks t ON t.id = p.task_id
+        WHERE t.state = 'CANCELLED' AND p.number IS NOT NULL AND p.state != 'closed'
+        ORDER BY p.created_at, p.rowid`,
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const closed: CancelledClose[] = [];
+  for (const row of rows) {
+    const id = String(row['id']);
+    const number = row['number'] === null || row['number'] === undefined ? null : Number(row['number']);
+    if (number === null) continue;
+    // The close is one step of this pull request like any other: the worker that is disclosing
+    // the run this cancel interrupted waits for it, and finds the row closed when its turn comes.
+    const done = await exclusively(id, () => closeCancelled(deps, id, number, now));
+    if (done !== null) closed.push(done);
+  }
+  return closed;
+}
+
+/** Closes the pull request of one cancelled task, as its row stands inside the turn. */
+async function closeCancelled(
+  deps: PublishDeps,
+  id: string,
+  number: number,
+  now: Date,
+): Promise<CancelledClose | null> {
+  const row = deps.db
+    .prepare(
+      `SELECT p.repo_id AS repo_id, p.state AS state, t.key AS key, t.state AS task_state
+         FROM managed_prs p JOIN tasks t ON t.id = p.task_id
+        WHERE p.id = ?`,
+    )
+    .get(id) as Record<string, unknown> | undefined;
+  // Nothing is left to do for a row another step has already moved: a pull request the cycle
+  // closed is not closed twice, and one whose task came back is not closed at all.
+  if (row === undefined) return null;
+  const key = String(row['key']);
+  if (String(row['task_state']) !== 'CANCELLED' || String(row['state']) === 'closed') return null;
+
+  const repo = repoOf(deps.db, String(row['repo_id']));
+  if (repo === undefined) {
+    return { key, number, kind: 'failed', cause: 'the repo the pull request belongs to is gone' };
+  }
+  const ready = apiFor(deps, repo);
+  if ('paused' in ready) return { key, number, kind: 'paused', cause: ready.paused };
+
+  const result = await closePull(ready.api, number);
+  if (!result.ok) {
+    return {
+      key,
+      number,
+      kind: result.kind === 'unauthenticated' ? 'unauthenticated' : 'failed',
+      cause: result.cause,
+    };
+  }
+  deps.db.prepare("UPDATE managed_prs SET state = 'closed' WHERE id = ?").run(id);
+  note(deps, 'pr.closed', { repo: repo.id, number, task: key, now: now.toISOString() });
+  return { key, number, kind: result.closed ? 'closed' : 'already-closed' };
+}
