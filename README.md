@@ -344,11 +344,15 @@ nothing half-made behind.
 Verification happens afterwards in the service's workers: as many as `--parallel`, one run per
 pull request at a time, with a newer head cancelling a run that has not started yet. Taking a
 run moves the task to VERIFYING and records the approved config it will use; the checks and
-their commands come from the approved `nova.yaml` only, never from the working copy. A check
-that fails, times out or cannot start fails the checks gate, and a merge that conflicts fails
-with its paths; so does a commit that shares no history with the target. Either sends the task back to CHANGES_REQUESTED; a run where every gate passed
-is VERIFIED, or REVIEW when the profile asks for the owner's review. A profile with no checks
-records NOT_RUN and cannot verify anything.
+their commands come from the approved `nova.yaml` only, never from the working copy. A queued
+run whose approved config cannot be read at all — a damaged blob, a repo row that is gone — is
+cancelled and logged instead of stopping the worker that took it, so one damaged pull request
+never keeps the others from being judged. A check that fails, times out or cannot start fails
+the checks gate, and a merge that conflicts fails with its paths; so does a commit that shares
+no history with the target. Either sends the task
+back to CHANGES_REQUESTED; a run where every gate passed is VERIFIED, or REVIEW when the
+profile asks for the owner's review. A profile with no checks records NOT_RUN and cannot verify
+anything.
 
 The evidence of a run is written once, by the service: one row per gate and per check, holding
 the command, its exit code, the artifacts it left with their sha256, and the head, target tip,

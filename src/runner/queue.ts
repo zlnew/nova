@@ -220,6 +220,8 @@ export interface ClaimedRun {
 export interface ClaimOptions {
   readonly now: Date;
   readonly env: DecisionEnv;
+  /** Called for a queued run that cannot be read at all, and is settled instead of claimed. */
+  readonly onProblem?: ((message: string) => void) | undefined;
 }
 
 function cancelQueued(db: DatabaseSync, runId: string): void {
@@ -234,6 +236,10 @@ function cancelQueued(db: DatabaseSync, runId: string): void {
  * longer describes its pull request is cancelled and the next one is looked at, rather than
  * judged against something it was not queued for. The task moves to VERIFYING, the approved
  * config that binds now is recorded, and the run becomes running, all in one transaction.
+ *
+ * A run whose own rows cannot be read — a damaged approved config, a repo row that is gone —
+ * is cancelled rather than thrown out of here: it is the row every worker would pick first,
+ * so letting that one error escape would keep every other pull request from being judged.
  */
 export function claimRun(db: DatabaseSync, options: ClaimOptions): ClaimedRun | null {
   return withTx(db, (tx) => {
@@ -249,65 +255,79 @@ export function claimRun(db: DatabaseSync, options: ClaimOptions): ClaimedRun | 
       if (row === undefined) return null;
 
       const run = runOf(row as Record<string, unknown>);
-      const pr = findManagedPr(tx, run.pr_id);
-      if (pr === undefined) {
+      let claimed: ClaimedRun | null;
+      try {
+        // One savepoint per run, so a run that throws half way leaves nothing behind.
+        claimed = withTx(tx, (inner) => claimOne(inner, run, options));
+      } catch (error) {
         cancelQueued(tx, run.id);
-        continue;
+        options.onProblem?.(`run ${run.id} cannot be read: ${causeOf(error)}`);
+        claimed = null;
       }
-      const task = pr.task_id === null ? undefined : findTaskById(tx, pr.task_id);
-      if (task === undefined || task.state !== 'SUBMITTED' || pr.head_sha !== run.head) {
-        cancelQueued(tx, run.id);
-        continue;
-      }
-      const approved = approvedConfig(tx, options.env, pr.repo_id);
-      if (approved === undefined) {
-        cancelQueued(tx, run.id);
-        continue;
-      }
-      const rule = matchRule(approved.config, pr.source, pr.target);
-      const profile = approved.config.profiles[rule.profile];
-      if (profile === undefined) {
-        cancelQueued(tx, run.id);
-        continue;
-      }
-      const checks: ConfigCheck[] = [];
-      for (const name of profile.checks) {
-        const check = approved.config.checks[name];
-        if (check !== undefined) checks.push(check);
-      }
-      const digests = specDigests(tx, pr.repo_id);
-      const repo = runnerRepo(tx, pr.repo_id);
-
-      const written = tx
-        .prepare("UPDATE runs SET state = 'running', config_digest = ?, spec_digests_json = ? WHERE id = ? AND state = 'queued'")
-        .run(approved.version.digest, JSON.stringify(digests), run.id);
-      if (Number(written.changes) !== 1) continue;
-
-      tx.prepare("UPDATE managed_prs SET state = 'verifying', profile = ? WHERE id = ?").run(rule.profile, pr.id);
-      transition(tx, {
-        key: task.key,
-        to: 'VERIFYING',
-        by: 'service',
-        actor: 'service',
-        route: 'service',
-        now: options.now,
-        data: { run: run.id },
-      });
-
-      return {
-        run: { ...(findRun(tx, run.id) as RunRow) },
-        pr,
-        task,
-        repo,
-        config: approved.config,
-        config_digest: approved.version.digest,
-        rule,
-        profile,
-        checks,
-        spec_digests: digests,
-      };
+      if (claimed !== null) return claimed;
     }
   });
+}
+
+/** Takes one queued run, or cancels it when there is nothing to judge. */
+function claimOne(db: DatabaseSync, run: RunRow, options: ClaimOptions): ClaimedRun | null {
+  const pr = findManagedPr(db, run.pr_id);
+  if (pr === undefined) {
+    cancelQueued(db, run.id);
+    return null;
+  }
+  const task = pr.task_id === null ? undefined : findTaskById(db, pr.task_id);
+  if (task === undefined || task.state !== 'SUBMITTED' || pr.head_sha !== run.head) {
+    cancelQueued(db, run.id);
+    return null;
+  }
+  const approved = approvedConfig(db, options.env, pr.repo_id);
+  if (approved === undefined) {
+    cancelQueued(db, run.id);
+    return null;
+  }
+  const rule = matchRule(approved.config, pr.source, pr.target);
+  const profile = approved.config.profiles[rule.profile];
+  if (profile === undefined) {
+    cancelQueued(db, run.id);
+    return null;
+  }
+  const checks: ConfigCheck[] = [];
+  for (const name of profile.checks) {
+    const check = approved.config.checks[name];
+    if (check !== undefined) checks.push(check);
+  }
+  const digests = specDigests(db, pr.repo_id);
+  const repo = runnerRepo(db, pr.repo_id);
+
+  const written = db
+    .prepare("UPDATE runs SET state = 'running', config_digest = ?, spec_digests_json = ? WHERE id = ? AND state = 'queued'")
+    .run(approved.version.digest, JSON.stringify(digests), run.id);
+  if (Number(written.changes) !== 1) return null;
+
+  db.prepare("UPDATE managed_prs SET state = 'verifying', profile = ? WHERE id = ?").run(rule.profile, pr.id);
+  transition(db, {
+    key: task.key,
+    to: 'VERIFYING',
+    by: 'service',
+    actor: 'service',
+    route: 'service',
+    now: options.now,
+    data: { run: run.id },
+  });
+
+  return {
+    run: { ...(findRun(db, run.id) as RunRow) },
+    pr,
+    task,
+    repo,
+    config: approved.config,
+    config_digest: approved.version.digest,
+    rule,
+    profile,
+    checks,
+    spec_digests: digests,
+  };
 }
 
 export interface RunRecoveryOptions {
@@ -485,7 +505,11 @@ export function createRunPool(options: RunPoolOptions): RunPool {
     while (!controller.signal.aborted) {
       let claimed: ClaimedRun | null = null;
       try {
-        claimed = claimRun(options.db, { now: readNow(), env: options.decisions });
+        claimed = claimRun(options.db, {
+          now: readNow(),
+          env: options.decisions,
+          onProblem: (cause) => options.log.write({ level: 'error', event: 'run.claim_failed', cause }),
+        });
       } catch (error) {
         options.log.write({ level: 'error', event: 'run.claim_failed', cause: causeOf(error) });
         await signal.wait(IDLE_WAIT_MS);
