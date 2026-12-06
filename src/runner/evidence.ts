@@ -710,7 +710,8 @@ function gatesOf(failing: readonly EvidenceStored[]): FailureGate[] {
         const said = entry.findings.map((finding) => finding.text).filter((text) => text !== '');
         return said.length > 0 ? said.join('; ') : 'the merge could not be made';
       }
-      const name = entry.check ?? 'checks';
+      // A check is named by itself; a gate that is not the checks gate names itself.
+      const name = entry.check ?? entry.gate;
       const code = entry.exit_code === null ? '' : ` (exit code ${String(entry.exit_code)})`;
       return `${name} ${resultWord(entry.result)}${code}`;
     });

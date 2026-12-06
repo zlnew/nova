@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import type { ConfigCheck } from '../../src/config/model.ts';
 import type { CloneLocks } from '../../src/runner/lock.ts';
 import type { RunDeps, RunEvidence, RunResult, RunnerRepo } from '../../src/runner/run.ts';
-import { runVerification } from '../../src/runner/run.ts';
+import { runVerification, type GateInputs } from '../../src/runner/run.ts';
 import { resolveStateLayout, type StateLayout } from '../../src/service/home.ts';
 import { createBlobStore, type BlobStore } from '../../src/store/blobs.ts';
 import { ulid } from '../../src/store/id.ts';
@@ -28,6 +28,8 @@ export interface Fixture {
   readonly upstream: string;
   /** The owner's clone; the bare clone's remote `local`. */
   readonly owner: string;
+  /** The folder every commit is made in, so a test can shape a history git would not fake. */
+  readonly seed: string;
   readonly repo: RunnerRepo;
   /** Evidence every run of this fixture stored, in order. */
   readonly stored: RunEvidence[];
@@ -55,6 +57,8 @@ export interface RunOptions {
   readonly head: string;
   readonly targetTip: string;
   readonly checks?: readonly ConfigCheck[] | undefined;
+  /** The static gates the run decides, when a test judges them too. */
+  readonly gates?: GateInputs | undefined;
   readonly deps?: DepsOverrides | undefined;
 }
 
@@ -106,6 +110,7 @@ export function fixture(): Fixture {
     },
     upstream,
     owner,
+    seed,
     repo,
     stored,
     bare: (repoId) => join(layout.clones, `${repoId ?? repo.id}.git`),
@@ -142,6 +147,7 @@ export function fixture(): Fixture {
           head: options.head,
           target_tip: options.targetTip,
           checks: options.checks ?? [],
+          ...(options.gates === undefined ? {} : { gates: options.gates }),
         },
         built.deps(options.deps ?? {}),
       ),
