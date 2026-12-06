@@ -87,9 +87,14 @@ test('a stop aborts a running run, which re-queues with no evidence and finishes
       assert.equal(run['state'], 'done');
       assert.equal(run['outcome'], 'verified');
       const evidence = settled.prepare('SELECT * FROM evidence WHERE run_id = ?').all(runId) as Array<Record<string, unknown>>;
+      // One row per gate and per check, in the order they ran (C§11).
       assert.deepEqual(
         evidence.map((row) => [row['gate'], row['check_name'], row['result']]),
-        [['checks', 'unit', 'PASS']],
+        [
+          ['allowed-paths', null, 'PASS'],
+          ['config-change', null, 'PASS'],
+          ['checks', 'unit', 'PASS'],
+        ],
       );
     } finally {
       settled.close();
@@ -143,7 +148,7 @@ test('a checkout a check will not let go is logged, and the run still settles', 
       >;
       assert.deepEqual(
         evidence.map((row) => row['result']),
-        ['PASS'],
+        ['PASS', 'PASS', 'PASS'],
       );
     } finally {
       settled.close();

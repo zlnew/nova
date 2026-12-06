@@ -17,6 +17,7 @@ import { conflictError, internalError, notFoundError, refusedError } from '../co
 import { isAbsentFile, MAX_TEXT_FILE_BYTES, readRepoFile } from '../core/files.ts';
 import { appendEvent } from '../core/events.ts';
 import type { CommittedDecision, DecisionEnv, DecisionValues } from '../decisions/kinds.ts';
+import { findTaskById, loadTask } from '../tasks/store.ts';
 import { ulid } from '../store/id.ts';
 import { unifiedDiff } from './diff.ts';
 import { CONFIG_FILE, type Config } from './model.ts';
@@ -24,6 +25,9 @@ import { parseConfig } from './parse.ts';
 
 /** Where an approved version came from, as the stored `source` names it. */
 export const SOURCE_WORKING_COPY = 'working copy';
+
+/** One of the two places an approval's bytes are read from, as the facts name it. */
+export const APPROVAL_FROM_MERGE_RESULT = 'merge result';
 
 /** One `config_versions` row. */
 export interface ConfigVersion {
@@ -142,6 +146,154 @@ function readWorkingCopy(repo: ConfigRepo): { text: string; digest: string; byte
   }
 }
 
+/**
+ * What the owner is approving, and where its bytes are read from.
+ *
+ * An approval is either the working copy — the bytes in the owner's clone, which is the
+ * default — or a version a finished run verified, named by the task it belongs to or the pull
+ * request it is on. The version from a run is read from that run's evidence: the bytes the
+ * `config-change` gate read out of the merge result and kept, so what binds afterwards is
+ * exactly what the run judged, not what the clone holds now.
+ */
+interface ApprovalTarget {
+  readonly repo_id: string;
+  readonly kind: 'working copy' | 'merge result';
+  readonly source: string;
+  readonly task: string | null;
+  readonly pr: number | null;
+}
+
+function inputText(input: DecisionValues, key: string): string | undefined {
+  const value = input[key];
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
+}
+
+function inputNumber(input: DecisionValues, key: string): number | undefined {
+  const value = input[key];
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return value;
+  if (typeof value === 'string' && /^[0-9]+$/.test(value.trim())) return Number(value.trim());
+  return undefined;
+}
+
+/** The task a pull request of one repo carries, or null when it carries none. */
+function loadPr(db: DatabaseSync, repoId: string, number: number): { task_id: string | null } {
+  const row = db.prepare('SELECT id, task_id FROM managed_prs WHERE repo_id = ? AND number = ?').get(repoId, number);
+  if (row === undefined) {
+    throw notFoundError(
+      `Pull request ${String(number)} of this repo is not one nova knows.`,
+      'Run "nova pr list" to see the pull requests of this repo.',
+    );
+  }
+  const record = row as Record<string, unknown>;
+  return { task_id: record['task_id'] === null || record['task_id'] === undefined ? null : String(record['task_id']) };
+}
+
+/**
+ * What one approval is about: the working copy of a repo, or the version of a finished run.
+ *
+ * The kind reads its two flags out of the decision's input, so a run is named the way the owner
+ * named it — `--task APP-1` or `--pr 34` — and every other approval is the working copy of the
+ * repo its subject names.
+ */
+function targetOf(db: DatabaseSync, subject: string, input: DecisionValues): ApprovalTarget {
+  const task = inputText(input, 'task');
+  if (task !== undefined) {
+    const row = loadTask(db, task);
+    return { repo_id: row.repo_id, kind: 'merge result', source: `merge result of ${row.key}`, task: row.key, pr: null };
+  }
+  const pr = inputNumber(input, 'pr');
+  if (pr !== undefined) {
+    const repoId = inputText(input, 'repo');
+    if (repoId === undefined) {
+      throw refusedError(
+        'A config approval named by pull request needs the repo that pull request is on.',
+        'Run it in the repo\'s own folder, or name the repo with --repo.',
+      );
+    }
+    const repo = loadRepo(db, repoId);
+    const found = loadPr(db, repo.id, pr);
+    if (found.task_id === null) {
+      throw refusedError(
+        `Pull request ${String(pr)} is not a task, so it holds no run to approve a version from.`,
+        'Approve the working copy instead, or name the task with --task.',
+      );
+    }
+    const row = findTaskById(db, found.task_id);
+    return { repo_id: repo.id, kind: 'merge result', source: `merge result of PR ${String(pr)}`, task: row?.key ?? null, pr };
+  }
+  return { repo_id: subject, kind: 'working copy', source: SOURCE_WORKING_COPY, task: null, pr: null };
+}
+
+/** One version's bytes, where they came from, and the run that judged them. */
+interface VersionBytes {
+  readonly text: string;
+  readonly digest: string;
+  readonly source: string;
+  readonly run: string | null;
+  readonly merge_result: string | null;
+}
+
+/**
+ * The config a finished run of a task actually verified.
+ *
+ * The run's `config-change` gate read `nova.yaml` out of the merge result by its sha and kept
+ * the bytes as an artifact, so the version is read back from the evidence rather than from the
+ * clone, whose working copy may have moved since. Only a run that changed the config kept the
+ * bytes; a run that did not change it holds no version to approve.
+ */
+function mergeResultVersion(db: DatabaseSync, env: DecisionEnv, target: ApprovalTarget): VersionBytes {
+  const run =
+    target.task === null
+      ? undefined
+      : (db
+          .prepare(
+            `SELECT r.id AS id, r.merge_result AS merge_result FROM runs r
+               JOIN managed_prs p ON p.id = r.pr_id
+              WHERE p.task_id = (SELECT id FROM tasks WHERE key = ?)
+                AND r.state = 'done' AND r.merge_result IS NOT NULL
+              ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1`,
+          )
+          .get(target.task) as Record<string, unknown> | undefined);
+  if (run === undefined) {
+    throw refusedError(
+      `${target.task ?? `PR ${String(target.pr ?? '')}`} has no finished run to approve a version from.`,
+      'Submit the work, let its run finish, and approve the version it verified.',
+    );
+  }
+  const runId = String(run['id']);
+  const row = db.prepare("SELECT artifacts_json FROM evidence WHERE run_id = ? AND gate = 'config-change' ORDER BY rowid DESC LIMIT 1").get(runId) as
+    | Record<string, unknown>
+    | undefined;
+  const digest = digestOfArtifact(row === undefined ? '[]' : String(row['artifacts_json']));
+  if (digest === null) {
+    throw refusedError(
+      `The run of ${target.task ?? `PR ${String(target.pr ?? '')}`} did not change ${CONFIG_FILE}, so it holds no version to approve.`,
+      'Nothing needs approving for that run; the approved version is the one it verified with.',
+    );
+  }
+  const bytes = Buffer.from(blobsOf(env).get(digest));
+  return { text: bytes.toString('utf8'), digest, source: target.source, run: runId, merge_result: String(run['merge_result']) };
+}
+
+/** The digest of the artifact one evidence row kept under the config's name, or null. */
+function digestOfArtifact(artifactsJson: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(artifactsJson);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) return null;
+  for (const entry of parsed) {
+    if (entry === null || typeof entry !== 'object') continue;
+    const record = entry as Record<string, unknown>;
+    if (record['name'] !== CONFIG_FILE) continue;
+    const sha = record['sha256'];
+    if (typeof sha === 'string' && /^[0-9a-f]{64}$/.test(sha)) return sha;
+  }
+  return null;
+}
+
 function rightsOf(rightsJson: string): Record<string, unknown> {
   try {
     const parsed: unknown = JSON.parse(rightsJson);
@@ -180,29 +332,35 @@ function ruleFacts(config: Config): DecisionValues[] {
 }
 
 /**
- * Everything the owner is shown before approving a working copy: what changes, what rules
- * the file carries in order, whose account and identity the repo runs as, and that the
- * version binds at once.
+ * Everything the owner is shown before approving a version: what changes, what rules the file
+ * carries in order, whose account and identity the repo runs as, and that the version binds at
+ * once. The bytes are the working copy unless the decision named a task or a pull request, whose
+ * finished run then supplies the version it verified.
  */
 export function approvalFacts(
   db: DatabaseSync,
-  repoId: string,
-  _input: DecisionValues | undefined,
+  subject: string,
+  input: DecisionValues | undefined,
   env: DecisionEnv,
 ): DecisionValues {
-  const repo = loadRepo(db, repoId);
-  const working = readWorkingCopy(repo);
+  const target = targetOf(db, subject, input ?? {});
+  const repo = loadRepo(db, target.repo_id);
+  const version = target.kind === 'working copy' ? { ...readWorkingCopy(repo), source: SOURCE_WORKING_COPY, run: null, merge_result: null } : mergeResultVersion(db, env, target);
   const name = `${repo.gh_owner}/${repo.gh_name}`;
-  const config = parseConfig(working.text, { path: `${name}: ${CONFIG_FILE}` });
-  const previous = approvedVersion(db, repoId);
+  const config = parseConfig(version.text, { path: `${name}: ${CONFIG_FILE}` });
+  const previous = approvedVersion(db, repo.id);
 
   return {
     repo: name,
+    repo_id: repo.id,
     path: repo.local_path,
-    source: SOURCE_WORKING_COPY,
-    new_digest: working.digest,
+    source: version.source,
+    source_kind: target.kind,
+    run: version.run,
+    merge_result: version.merge_result,
+    new_digest: version.digest,
     previous_digest: previous?.digest ?? null,
-    diff: diffBetween(env, previous, working),
+    diff: diffBetween(env, previous, version),
     rules: ruleFacts(config),
     api_account: { login: repo.account, rights: rightsOf(repo.rights_json) },
     git_identity: repo.git_identity,
@@ -219,26 +377,37 @@ function textOf(facts: DecisionValues, key: string): string {
  * Records the approved version: the bytes, the digest, the account and identity that were
  * shown, as one row, and the previous version as superseded. The repo becomes active.
  *
- * The file is read once more: it must still hash to the digest the owner was shown, or the
- * approval is refused and the version that binds stays the one it was.
+ * A working copy is read once more: it must still hash to the digest the owner was shown, or the
+ * approval is refused and the version that binds stays the one it was. An approval from a run
+ * reads the bytes the run kept, under the digest they were filed with, so what binds is exactly
+ * the version that run verified.
  */
 export function applyConfigApproval(db: DatabaseSync, decision: CommittedDecision, env: DecisionEnv): void {
-  const repo = loadRepo(db, decision.subject);
   const blobs = blobsOf(env);
+  const repoId = textOf(decision.facts, 'repo_id');
+  if (repoId === '') throw internalError('the approved config facts name no repo');
+  const repo = loadRepo(db, repoId);
   const digest = textOf(decision.facts, 'new_digest');
   if (!/^[0-9a-f]{64}$/.test(digest)) {
     throw internalError('the approved config facts carry no digest');
   }
 
-  const working = readWorkingCopy(repo);
-  if (working.digest !== digest) {
-    throw conflictError(
-      `${CONFIG_FILE} changed after this approval was shown.`,
-      'Approve the file again, so what binds is what you saw.',
-    );
+  let bytes: Buffer;
+  if (textOf(decision.facts, 'source_kind') === APPROVAL_FROM_MERGE_RESULT) {
+    // The store refuses bytes that do not hash to their name, so this is the version it says.
+    bytes = Buffer.from(blobs.get(digest));
+  } else {
+    const working = readWorkingCopy(repo);
+    if (working.digest !== digest) {
+      throw conflictError(
+        `${CONFIG_FILE} changed after this approval was shown.`,
+        'Approve the file again, so what binds is what you saw.',
+      );
+    }
+    bytes = working.bytes;
   }
   // Bytes first, under their sha256, and only then the row that names them.
-  blobs.put(working.bytes);
+  blobs.put(bytes);
 
   const previous = approvedVersion(db, repo.id);
   const at = decision.at.toISOString();

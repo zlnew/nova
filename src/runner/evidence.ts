@@ -72,6 +72,18 @@ export interface GateVerdict {
   readonly summary: string;
 }
 
+/**
+ * Who can answer a static gate's failure.
+ *
+ * A path nobody allowed is the change's to fix, so it goes back to the agent. A config version
+ * the owner has not approved, or a file a check declares, is the owner's to decide: approve the
+ * version from the run, or waive the gate.
+ */
+const STATIC_GATE_KINDS: Readonly<Record<string, 'code' | 'owner'>> = {
+  'allowed-paths': 'code',
+  'config-change': 'owner',
+};
+
 /** How many conflicting paths one summary names before it says how many are left. */
 const SUMMARY_PATHS = 5;
 
@@ -222,11 +234,31 @@ export function gateResults(
   blobs: BlobStore,
   criteria: readonly ScopedCriterion[] = [],
 ): { rows: EvidenceRow[]; verdicts: GateVerdict[] } {
+  const staticRows: EvidenceRow[] = (result.gates ?? []).map((gate) => ({
+    gate: gate.gate,
+    check: null,
+    command: null,
+    exit_code: null,
+    result: gate.result,
+    findings: gate.findings,
+    tests_blob: null,
+    artifacts: [...gate.artifacts],
+    started_at: gate.started_at,
+    ended_at: gate.ended_at,
+  }));
+  const staticVerdicts: GateVerdict[] = (result.gates ?? []).map((gate) => ({
+    gate: gate.gate,
+    kind: STATIC_GATE_KINDS[gate.gate] ?? 'code',
+    result: gate.result,
+    summary: bounded(gate.summary),
+  }));
+
   if (result.merge !== null && result.merge.kind === 'unrelated') {
     // No path is involved: the finding is about the two histories, so its file is empty.
     const summary = 'the commit shares no history with the target, so nothing it holds would land';
     return {
       rows: [
+        ...staticRows,
         {
           gate: 'merge',
           check: null,
@@ -240,7 +272,7 @@ export function gateResults(
           ended_at: result.ended_at,
         },
       ],
-      verdicts: [{ gate: 'merge', kind: 'code', result: 'FAIL', summary }],
+      verdicts: [...staticVerdicts, { gate: 'merge', kind: 'code', result: 'FAIL', summary }],
     };
   }
 
@@ -256,6 +288,7 @@ export function gateResults(
     const summary = `the merge conflicts in ${pathsText(result.merge.paths)}`;
     return {
       rows: [
+        ...staticRows,
         {
           gate: 'merge',
           check: null,
@@ -269,13 +302,14 @@ export function gateResults(
           ended_at: result.ended_at,
         },
       ],
-      verdicts: [{ gate: 'merge', kind: 'code', result: 'FAIL', summary: bounded(summary) }],
+      verdicts: [...staticVerdicts, { gate: 'merge', kind: 'code', result: 'FAIL', summary: bounded(summary) }],
     };
   }
 
   if (result.checks.length === 0) {
     return {
       rows: [
+        ...staticRows,
         {
           gate: 'checks',
           check: null,
@@ -290,6 +324,7 @@ export function gateResults(
         },
       ],
       verdicts: [
+        ...staticVerdicts,
         {
           gate: 'checks',
           kind: 'code',
@@ -319,8 +354,9 @@ export function gateResults(
       : failed.map((check) => checkSummary(check)).join('; ');
 
   return {
-    rows,
+    rows: [...staticRows, ...rows],
     verdicts: [
+      ...staticVerdicts,
       {
         gate: 'checks',
         kind: 'code',
@@ -674,7 +710,8 @@ function gatesOf(failing: readonly EvidenceStored[]): FailureGate[] {
         const said = entry.findings.map((finding) => finding.text).filter((text) => text !== '');
         return said.length > 0 ? said.join('; ') : 'the merge could not be made';
       }
-      const name = entry.check ?? 'checks';
+      // A check is named by itself; a gate that is not the checks gate names itself.
+      const name = entry.check ?? entry.gate;
       const code = entry.exit_code === null ? '' : ` (exit code ${String(entry.exit_code)})`;
       return `${name} ${resultWord(entry.result)}${code}`;
     });

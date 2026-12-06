@@ -153,8 +153,16 @@ test('FR-401.1 FR-401.2 FR-404.2 claim through MCP, submit, and the run stores i
       assert.deepEqual(Object.keys(digests), ['docs/specs/requirements.md']);
 
       const evidence = all(after, 'SELECT * FROM evidence WHERE run_id = ?', String(run['id']));
-      assert.equal(evidence.length, 1);
-      const row = evidence[0] as Record<string, unknown>;
+      // One row per gate and per check, in the order they ran (C§11).
+      assert.deepEqual(
+        evidence.map((entry) => [entry['gate'], entry['check_name'], entry['result']]),
+        [
+          ['allowed-paths', null, 'PASS'],
+          ['config-change', null, 'PASS'],
+          ['checks', 'unit', 'PASS'],
+        ],
+      );
+      const row = evidence.find((entry) => entry['gate'] === 'checks') as Record<string, unknown>;
       assert.equal(row['gate'], 'checks');
       assert.equal(row['check_name'], 'unit');
       assert.match(String(row['command']), /test -f src\/ok\.txt/);
@@ -221,9 +229,14 @@ test('FR-404.3 a failing check is FAIL evidence, and the next status and package
     const failure = status['last_failure'] as Record<string, unknown>;
     assert.ok(failure !== null, 'the status reports the last failure');
     const gates = failure['gates'] as Array<Record<string, unknown>>;
+    // The planted edit to the working copy changed nova.yaml in the diff, so the config-change
+    // gate failed beside the check: it is not the approved version any more.
     assert.deepEqual(
       gates.map((gate) => [gate['gate'], gate['result']]),
-      [['checks', 'FAIL']],
+      [
+        ['checks', 'FAIL'],
+        ['config-change', 'FAIL'],
+      ],
     );
     assert.match(String(gates[0]?.['summary']), /unit failed \(exit code 1\)/);
     assert.equal(existsSync(planted), false, 'the unapproved check did not run');
@@ -234,8 +247,12 @@ test('FR-404.3 a failing check is FAIL evidence, and the next status and package
       assert.equal(run['outcome'], 'changes_requested');
       const evidence = all(db, 'SELECT * FROM evidence WHERE run_id = ?', String(run['id']));
       assert.deepEqual(
-        evidence.map((row) => [row['check_name'], row['result'], Number(row['exit_code'])]),
-        [['unit', 'FAIL', 1]],
+        evidence.map((row) => [row['gate'], row['check_name'], row['result'], row['exit_code']]),
+        [
+          ['allowed-paths', null, 'PASS', null],
+          ['config-change', null, 'FAIL', null],
+          ['checks', 'unit', 'FAIL', 1],
+        ],
       );
     } finally {
       db.close();

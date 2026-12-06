@@ -4,9 +4,10 @@
  * A run is given a repository, the commit to verify, the target tip it would land on, and the
  * checks of the profile that has been approved for it. It refreshes the bare clone, makes a
  * fresh checkout, builds the merge result, runs the checks in the order the profile declares
- * and hands back what each of them came to. It decides nothing: no outcome, no gate, no status,
- * no record — the caller stores the evidence and turns it into a verdict, and the checks of the
- * caller's own gates are not run here.
+ * and hands back what each of them came to. Its static gates are the caller's own: it decides
+ * `allowed-paths` and `config-change` on the merge result when it is given them, and it never
+ * decides an outcome, a status or a record — the caller stores the evidence and turns it into a
+ * verdict, and the checks of the caller's own gates are not run here.
  *
  * The checkout is gone when the run returns, and it is never the place to read the result from:
  * a check may have changed the worktree and its HEAD while it ran. What was judged is the merge
@@ -30,12 +31,14 @@ import { DEFAULT_LIMITS, runCheck, type CheckLimits } from './check.ts';
 import { ensureBareClone, branchTip, refreshClone, restoreClone, type CloneRestoreOptions } from './clone.ts';
 import { removeRun } from './cleanup.ts';
 import { checkEnvironment } from './env.ts';
+import { runStaticGates, type GateInputs } from './gates.ts';
 import { cloneLocks, type CloneLocks } from './lock.ts';
 import { checkoutAndMerge, type CheckoutResult } from './merge.ts';
 import { bareClonePath, checkName, commitId, pathId, runPaths } from './paths.ts';
-import type { CheckEvidence, MergeOutcome, RunEvidence, RunResult } from './types.ts';
+import type { CheckEvidence, GateEvidence, MergeOutcome, RunEvidence, RunResult } from './types.ts';
 
-export type { Artifact, CheckEvidence, CheckResult, MergeOutcome, RunEvidence, RunResult } from './types.ts';
+export type { Artifact, CheckEvidence, CheckResult, GateEvidence, MergeOutcome, RunEvidence, RunResult } from './types.ts';
+export type { GateInputs } from './gates.ts';
 export type { CheckLimits } from './check.ts';
 export { DEFAULT_LIMITS } from './check.ts';
 
@@ -66,6 +69,11 @@ export interface RunRequest {
   readonly target?: string | undefined;
   /** The checks of the profile, in the order the approved config declares them. */
   readonly checks: readonly ConfigCheck[];
+  /**
+   * The static gates to decide, after the merge and before any check. A run that is given none
+   * records none, which is what a caller that judges nothing but the checks asks for.
+   */
+  readonly gates?: GateInputs | undefined;
   readonly started_at?: string | undefined;
 }
 
@@ -127,6 +135,7 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
 
   let merge: MergeOutcome | null = null;
   let failure: string | null = null;
+  let gates: readonly GateEvidence[] = [];
   const ran: CheckEvidence[] = [];
   let cleaned = false;
   let cleanupCause: string | null = null;
@@ -208,17 +217,17 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
 
         // Read once, so the closure below sees the tip the fetch settled on.
         const tip = targetTip;
-        const checked: CheckoutResult =
+        const checked: CheckoutResult & { gates?: readonly GateEvidence[] } =
           fetched !== null
             ? { outcome: null, failure: fetched }
             : tip === null
               ? { outcome: null, failure: 'the run names no target tip to verify against' }
-              : await locks.withClone(clonePath, async () => {
+              : await locks.withClone(clonePath, async (): Promise<CheckoutResult & { gates?: readonly GateEvidence[] }> => {
                   if (cancelled()) {
                     return { outcome: null, failure: 'cancelled while waiting for the checkout' } as const;
                   }
                   await restoreClone(identity());
-                  return checkoutAndMerge({
+                  const merged = await checkoutAndMerge({
                     clone: clonePath,
                     worktree: paths.worktree,
                     head,
@@ -228,10 +237,29 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
                     ...(deps.signal === undefined ? {} : { signal: deps.signal }),
                     ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
                   });
+                  // Nothing is judged without a merge result, and the static gates judge the merge
+                  // result itself, by its sha, before any check can touch the worktree.
+                  if (merged.outcome === null || merged.outcome.kind === 'conflict' || merged.outcome.kind === 'unrelated') {
+                    return merged;
+                  }
+                  if (request.gates === undefined) return merged;
+                  const decided = await runStaticGates({
+                    clone: clonePath,
+                    head,
+                    target_tip: tip,
+                    merge: merged.outcome.commit,
+                    inputs: request.gates,
+                    blobs: deps.blobs,
+                    env: deps.env,
+                    ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+                    ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
+                  });
+                  return { ...merged, gates: decided };
                 });
 
         merge = checked.outcome;
         failure = checked.failure;
+        gates = checked.gates ?? [];
 
         // A conflict is a verdict with no merge result to run anything in; a failure is not a
         // verdict at all. Either way no check runs.
@@ -272,6 +300,7 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
       started_at: startedAt,
       ended_at: new Date().toISOString(),
       failure,
+      gates,
       checks: ran,
     };
     // The caller stores the evidence before the cleanup, so a failure to clean still leaves the
@@ -309,6 +338,7 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
       started_at: startedAt,
       ended_at: new Date().toISOString(),
       failure: failure ?? 'the run produced no evidence',
+      gates,
       checks: ran,
       cleaned,
       cleanup_cause: cleanupCause,
