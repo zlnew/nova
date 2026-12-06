@@ -421,10 +421,10 @@ export async function createTask(db: DatabaseSync, input: CreateTaskInput): Prom
   // A branch that is the target of a live task or of a rule is shared: it is where work lands,
   // never where it is made. The store and the approved rules answer without the remote, so a
   // source that can never be a task's own is refused before anything is fetched.
-  refuseTakenSource(db, { repoId: repo.id, branch: source, config: binds?.config });
+  refuseTakenSource(db, { repoId: repo.id, branch: source, config: binds?.config, step: 'create' });
 
   const heads = await remoteHeads(repo, input.git);
-  refuseTakenSource(db, { repoId: repo.id, branch: source, config: binds?.config, defaultBranch: heads.defaultBranch });
+  refuseTakenSource(db, { repoId: repo.id, branch: source, config: binds?.config, defaultBranch: heads.defaultBranch, step: 'create' });
   // The read that reaches the remote is the only wait before the write; a caller that has
   // given up by now must not see a task appear afterwards.
   assertBeforeDeadline(input.deadline);
@@ -440,6 +440,9 @@ export async function createTask(db: DatabaseSync, input: CreateTaskInput): Prom
 
   return withTx(db, (tx) => {
     assertBeforeDeadline(input.deadline);
+    // A create that ran while this one read the remote may have taken the branch since: the store
+    // answers again here, in the same turn as the insert, so two tasks cannot both take it.
+    refuseTakenSource(tx, { repoId: repo.id, branch: source, config: binds?.config, defaultBranch: heads.defaultBranch, step: 'create' });
     const key = nextKey(tx, project);
     const at = now.toISOString();
     const id = ulid(now.getTime());

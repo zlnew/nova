@@ -5,6 +5,7 @@ import { bareClonePath } from '../../src/runner/paths.ts';
 import { pushCommit } from '../../src/publish/push.ts';
 import { publishSubmission } from '../../src/publish/publish.ts';
 import type { ServiceLogEntry } from '../../src/service/log.ts';
+import { loadTask } from '../../src/tasks/store.ts';
 import { publishBox, type PublishBox, type SubmittedWork } from './helpers.ts';
 
 /**
@@ -31,6 +32,7 @@ function pushOf(box: PublishBox, work: SubmittedWork, branch: string, config = f
     branch,
     commit: work.commit,
     now: new Date(box.clock.now()),
+    taskId: work.task.id,
     // The approved rules are read only where the caller has the store they live in.
     ...(config ? { decisions: { blobs: box.blobs } } : {}),
     env: box.env,
@@ -104,7 +106,10 @@ test('a commit is never pushed to the branch of another live task\'s open pull r
   const box = await publishBox();
   try {
     const first = await box.box.create({ source: 'feature/shared', objective: 'task A' });
-    const second = await box.box.create({ source: 'feature/shared', objective: 'task B' });
+    // A second live task on that branch is refused at create, so it is written into the store.
+    const made = await box.box.create({ source: 'feature/other', objective: 'task B' });
+    box.db.prepare('UPDATE tasks SET source = ? WHERE id = ?').run('feature/shared', made.id);
+    const second = loadTask(box.db, made.key);
     const one = await box.work({ task: first });
     assert.equal((await publishSubmission(box.deps(), one.claimed)).kind, 'published');
 
@@ -113,7 +118,7 @@ test('a commit is never pushed to the branch of another live task\'s open pull r
     const two = await box.work({ task: second, from: 'target' });
     const outcome = await publishSubmission(box.deps(), two.claimed);
     assert.equal(outcome.kind, 'push-failed', JSON.stringify(outcome));
-    assert.match(outcome.cause, /feature\/shared carries the open pull request 1 of the live task/);
+    assert.match(outcome.cause, /feature\/shared is the source branch of the live task APP-1, which has its pull request 1/);
     assert.equal(remoteTip(box, 'feature/shared'), one.commit, 'the live task keeps the branch');
     const numbers = (box.db.prepare('SELECT number FROM managed_prs WHERE number IS NOT NULL').all() as Array<Record<string, unknown>>).map((row) => Number(row['number']));
     assert.deepEqual(numbers, [1], 'the second task took no pull request of its own');
@@ -137,6 +142,36 @@ test('a second attempt on the branch of a finished task is pushed, as it was bef
     const outcome = await publishSubmission(box.deps(), two.claimed);
     assert.equal(outcome.kind, 'published', JSON.stringify(outcome));
     assert.equal(remoteTip(box, 'feature/retry'), two.commit);
+  } finally {
+    await box.close();
+  }
+});
+
+test('a branch a live task pushed to stays whole when its pull request never got a number', async () => {
+  const box = await publishBox();
+  try {
+    const first = await box.box.create({ source: 'feature/shared', objective: 'task A' });
+    // A second live task on that branch is refused at create, so it is written into the store.
+    const made = await box.box.create({ source: 'feature/other', objective: 'task B' });
+    box.db.prepare('UPDATE tasks SET source = ? WHERE id = ?').run('feature/shared', made.id);
+    const second = loadTask(box.db, made.key);
+
+    const one = await box.work({ task: first });
+    assert.equal((await publishSubmission(box.deps(), one.claimed)).kind, 'published');
+    // GitHub refused to open the pull request after the push landed: the row keeps no number,
+    // and the push row is still the whole story of what the branch holds.
+    box.db.prepare('UPDATE managed_prs SET number = NULL WHERE task_id = ?').run(one.task.id);
+
+    const two = await box.work({ task: second, from: 'target' });
+    const outcome = await publishSubmission(box.deps(), two.claimed);
+    assert.equal(outcome.kind, 'push-failed', JSON.stringify(outcome));
+    assert.match(outcome.cause, /feature\/shared is the source branch of the live task/);
+    assert.equal(remoteTip(box, 'feature/shared'), one.commit, 'the live task keeps what it pushed');
+    assert.equal(
+      (box.db.prepare('SELECT COUNT(*) AS n FROM pushes WHERE branch = ?').get('feature/shared') as Record<string, unknown>)['n'],
+      1,
+      'the second task recorded no attempt at the branch',
+    );
   } finally {
     await box.close();
   }

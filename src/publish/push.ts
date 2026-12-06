@@ -294,6 +294,7 @@ export async function pushCommit(request: PushRequest): Promise<PushOutcome> {
     defaultBranch: remote.defaultBranch,
     ...(binds === undefined ? {} : { config: binds.config }),
     exceptTaskId: request.taskId ?? null,
+    step: 'push',
   });
   if (taken !== null) {
     return { kind: 'failed', cause: `the push of ${commit} to ${branch} was refused: ${branch} ${taken.cause}, so nothing was pushed` };

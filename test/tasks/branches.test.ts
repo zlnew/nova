@@ -14,15 +14,6 @@ function taskCount(box: ReturnType<typeof taskSandbox>): number {
   return Number(row?.['n'] ?? 0);
 }
 
-function managedPr(box: ReturnType<typeof taskSandbox>, taskId: string, source: string, state: string, number: number | null): void {
-  box.db
-    .prepare(
-      `INSERT INTO managed_prs (id, repo_id, number, source, target, task_id, rule_index, merger, profile, method, state, head_sha, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
-    )
-    .run(`PR${String(number ?? 0)}${taskId.slice(-6)}`, box.repoId, number, source, 'main', taskId, 2, 'owner', 'standard', 'squash', state, box.now.toISOString());
-}
-
 test('a source branch that is the branch the remote reads from is refused at create', async () => {
   const box = taskSandbox();
   try {
@@ -71,13 +62,12 @@ test('a source branch that a live task merges into is refused, and free once tha
   }
 });
 
-test('a source branch a live task has published is refused at create, and free once it is cancelled', async () => {
+test('a source branch a live task already works on is refused at create, and free once it is cancelled', async () => {
   const box = taskSandbox();
   try {
     const first = await box.create({ source: 'feature/three', target: 'main' });
-    managedPr(box, first.id, 'feature/three', 'verifying', 1);
     await assert.rejects(box.create({ source: 'feature/three', target: 'main' }), (error: Error) => {
-      assert.match(error.message, /carries the open pull request 1 of the live task APP-1\./);
+      assert.match(error.message, new RegExp(`--source feature/three is the source branch of the live task ${first.key}\\.`));
       return true;
     });
     assert.equal(taskCount(box), 1, 'only the first task exists');
@@ -85,6 +75,21 @@ test('a source branch a live task has published is refused at create, and free o
     box.db.prepare("UPDATE tasks SET state = 'CANCELLED' WHERE key = ?").run(first.key);
     const second = await box.create({ source: 'feature/three', target: 'main' });
     assert.equal(second.source, 'feature/three');
+  } finally {
+    box.close();
+  }
+});
+
+test('two creates of one source branch at once cannot both take it', async () => {
+  const box = taskSandbox();
+  try {
+    const at = { source: 'feature/two', target: 'main' };
+    const settled = await Promise.allSettled([box.create(at), box.create(at)]);
+    const taken = settled.filter((result) => result.status === 'fulfilled');
+    assert.equal(taken.length, 1, `creates that passed: ${JSON.stringify(settled.map((result) => (result.status === 'fulfilled' ? result.value.key : String(result.reason))))}`);
+    assert.equal(taskCount(box), 1, 'one task row, so the branch was taken once');
+    const refused = settled.find((result) => result.status === 'rejected');
+    assert.match(String((refused as PromiseRejectedResult).reason), /--source feature\/two is the source branch of the live task/);
   } finally {
     box.close();
   }

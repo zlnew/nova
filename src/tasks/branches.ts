@@ -8,11 +8,15 @@
  * approved `nova.yaml`. The default branch is not recorded in the store; it is known once the
  * remote has been read, so it is checked wherever that read happens.
  *
- * A branch another live task has already published is that task's own too. Its open pull request
- * is on it, and the verification the owner is reading is about the head that pull request holds:
- * a second task writing there would change what is being verified, and would end up sharing the
- * pull request of the first. While that task is live — not COMPLETED, not CANCELLED — the branch
- * is taken. Once it is done, the branch is free again for a second attempt.
+ * A branch a live task works on belongs to that task. Its open pull request is on it, and the
+ * verification the owner is reading is about the head that pull request holds: a second task
+ * writing there would change what is being verified, end up sharing the pull request of the
+ * first, and could overwrite a commit the first task already pushed. While that task is live —
+ * not COMPLETED, not CANCELLED — the branch is taken. A create refuses it on the strength of the
+ * task alone, so a second task cannot start on it at all; a push asks whether that task has
+ * already used the branch, which it has as soon as a push is recorded or a pull request row
+ * exists, because a create is not the only way a row comes to exist, and two workers can meet.
+ * Once the task is done, the branch is free again for a second attempt.
  */
 import type { DatabaseSync } from 'node:sqlite';
 import type { Config } from '../config/model.ts';
@@ -36,13 +40,15 @@ export interface BranchCheck {
   readonly config?: Config | undefined;
   /** The task whose own open pull request is not another owner: the task asking. */
   readonly exceptTaskId?: string | null;
+  /**
+   * The step asking. A create refuses a branch another live task merely names as its source; a
+   * push refuses one another live task has already pushed to or opened a pull request for.
+   */
+  readonly step: 'create' | 'push';
 }
 
 /** The states a task is no longer live in: it is done, or the owner gave up on it. */
 const DEAD_STATES = "('COMPLETED', 'CANCELLED')";
-
-/** The pull request states a live pull request is not in. */
-const DEAD_PULL_STATES = "('closed', 'merged', 'cancelled')";
 
 /** The live task of this repo whose target is this branch, if there is one. */
 function liveTaskTargeting(db: DatabaseSync, repoId: string, branch: string): string | null {
@@ -54,18 +60,60 @@ function liveTaskTargeting(db: DatabaseSync, repoId: string, branch: string): st
   return row === undefined ? null : String(row['key']);
 }
 
-/** The live task whose open pull request is on this branch, if there is one. */
-function liveTaskPublishing(db: DatabaseSync, repoId: string, branch: string, exceptTaskId: string | null): { key: string; number: number } | null {
+/** Another live task of this repo whose source branch is this one, and what it has done there. */
+interface BranchUser {
+  readonly key: string;
+  /** A push Nova attempted for the branch, whatever became of it. */
+  readonly pushed: boolean;
+  /** A pull request row of that task, whether or not it ever got a number. */
+  readonly pulled: boolean;
+  /** The pull request's number, when it has one. */
+  readonly number: number | null;
+}
+
+/**
+ * The other live task that works on this branch, with what it has already done there.
+ *
+ * A pull request row exists from the moment a run is claimed, before GitHub has answered for it,
+ * and a push row exists from the moment a push is attempted, whatever its answer: either one says
+ * the task has taken the branch. A number is only worth reporting, never the test, because a
+ * pull request GitHub refused to open leaves the row without one.
+ */
+function liveTaskOn(db: DatabaseSync, repoId: string, branch: string, exceptTaskId: string | null): BranchUser | null {
   const row = db
     .prepare(
-      `SELECT t.key AS key, p.number AS number
-         FROM managed_prs p JOIN tasks t ON t.id = p.task_id
-        WHERE p.repo_id = ? AND p.source = ? AND p.number IS NOT NULL AND p.state NOT IN ${DEAD_PULL_STATES}
-          AND t.state NOT IN ${DEAD_STATES} AND t.id != ?
-        ORDER BY p.number LIMIT 1`,
+      `SELECT t.key AS key,
+              (SELECT MAX(p.number) FROM managed_prs p WHERE p.task_id = t.id) AS number,
+              EXISTS (SELECT 1 FROM managed_prs p WHERE p.task_id = t.id) AS pulled,
+              EXISTS (SELECT 1 FROM pushes u WHERE u.repo_id = t.repo_id AND u.branch = t.source) AS pushed
+         FROM tasks t
+        WHERE t.repo_id = ? AND t.source = ? AND t.state NOT IN ${DEAD_STATES} AND t.id != ?
+        ORDER BY t.created_at, t.rowid LIMIT 1`,
     )
     .get(repoId, branch, exceptTaskId ?? '') as Record<string, unknown> | undefined;
-  return row === undefined ? null : { key: String(row['key']), number: Number(row['number']) };
+  if (row === undefined) return null;
+  return {
+    key: String(row['key']),
+    pushed: Number(row['pushed'] ?? 0) === 1,
+    pulled: Number(row['pulled'] ?? 0) === 1,
+    number: row['number'] === null || row['number'] === undefined ? null : Number(row['number']),
+  };
+}
+
+/** The refusal for a branch another live task works on, saying how far that task has got with it. */
+function branchUserRefusal(user: BranchUser): BranchTaken {
+  const reached =
+    user.number !== null
+      ? `, which has its pull request ${String(user.number)}`
+      : user.pushed
+        ? ', which nova has already pushed to'
+        : user.pulled
+          ? ', which has a pull request of its own'
+          : '';
+  return {
+    cause: `is the source branch of the live task ${user.key}${reached}`,
+    hint: 'A branch belongs to the one live task that works on it; finish or cancel that task, or name a branch of its own.',
+  };
 }
 
 /** The first rule whose target globs match this branch, or -1 when none does. */
@@ -78,9 +126,9 @@ function ruleTargeting(config: Config, branch: string): number {
  *
  * The answer names the first reason found, in the order an owner would fix them: the branch the
  * repo reads from, then the branch a live task merges into, then the branch a rule merges into,
- * then the branch another live task has published. Every one of them is read from the store or
- * the approved config; only the default branch comes from the remote, and only when a caller
- * that has read it says so.
+ * then the branch another live task works on. Every one of them is read from the store or the
+ * approved config; only the default branch comes from the remote, and only when a caller that
+ * has read it says so.
  */
 export function branchTaken(db: DatabaseSync, check: BranchCheck): BranchTaken | null {
   const name = db.prepare('SELECT gh_owner, gh_name FROM repos WHERE id = ?').get(check.repoId) as
@@ -113,13 +161,11 @@ export function branchTaken(db: DatabaseSync, check: BranchCheck): BranchTaken |
     }
   }
 
-  const publishing = liveTaskPublishing(db, check.repoId, check.branch, check.exceptTaskId ?? null);
-  if (publishing !== null) {
-    return {
-      cause: `carries the open pull request ${String(publishing.number)} of the live task ${publishing.key}`,
-      hint: 'A branch belongs to the live task whose pull request is on it; finish or cancel that task, or name a branch of its own.',
-    };
-  }
-
-  return null;
+  const user = liveTaskOn(db, check.repoId, check.branch, check.exceptTaskId ?? null);
+  if (user === null) return null;
+  // A create refuses on the name alone; a push needs the branch to have been used, so a row
+  // written another way can still publish a branch nobody else has touched. Both ask before any
+  // ref moves.
+  if (check.step === 'push' && !user.pushed && !user.pulled) return null;
+  return branchUserRefusal(user);
 }
