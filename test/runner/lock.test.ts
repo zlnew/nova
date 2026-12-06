@@ -50,6 +50,36 @@ test('a call that fails still lets the next one through', async () => {
   assert.equal(await locks.withClone('/clone', () => Promise.resolve('next')), 'next');
 });
 
+test('a call in the clone lane runs while a remote fetch of the same clone is under way', async () => {
+  const locks = createCloneLocks();
+  const events: string[] = [];
+  let release: () => void = () => undefined;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  const fetching = locks.withRemote('/clone', async () => {
+    events.push('fetch-start');
+    await held;
+    events.push('fetch-end');
+  });
+  // What a submission takes the clone for: it does not wait on the fetch, and the fetch does
+  // not wait on it.
+  await locks.withClone('/clone', async () => {
+    events.push('clone-lane-end');
+  });
+  assert.deepEqual(events, ['fetch-start', 'clone-lane-end']);
+
+  // A second fetch of the same clone still takes its turn behind the first.
+  const second = locks.withRemote('/clone', () => {
+    events.push('second-fetch-end');
+    return Promise.resolve();
+  });
+  release();
+  await Promise.all([fetching, second]);
+  assert.deepEqual(events, ['fetch-start', 'clone-lane-end', 'fetch-end', 'second-fetch-end']);
+});
+
 test('two runs of the same repository make their own checkouts and both finish', async () => {
   const f = fixture();
   try {

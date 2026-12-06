@@ -301,21 +301,25 @@ its command in one timeout. A check gets its declared variables, `PATH`, `HOME`,
 `TMPDIR` and the `NOVA_*` names — not the service's environment, so no token is passed on — and
 `NOVA_REPORT` names the file it may write. Output is kept bounded, and every non-empty declared
 value is replaced by `***` before a byte is stored, even when a value was written in two parts.
-Exit 0 is PASS and any other exit is FAIL; a timeout, a command that cannot start and a
-cancellation are INCONCLUSIVE, never a pass. Either way the stop reaches the check's whole
-process group, SIGTERM first and SIGKILL ten seconds later, and nothing a check started in
-that group outlives it. A process a check puts in a session of its own — `setsid` — is not
-reached by that signal: it can outlive the run, and the run then reports the folder it could
-not remove instead of leaving it silently; the next start's recovery removes it once the
-process is gone.
+Exit 0 is PASS and any other exit is FAIL; a timeout, a command that cannot start — a missing
+program included — and a cancellation are INCONCLUSIVE, never a pass. Either way the stop
+reaches the check's whole process group, SIGTERM first and SIGKILL ten seconds later, and
+nothing a check started in that group outlives it. A process a check puts in a session of its
+own — `setsid` — is not reached by that signal: it can outlive the run, and the run then
+reports the folder it could not remove instead of leaving it silently; the next start's
+recovery removes it once the process is gone. The group itself is written down in the run's
+folder when the check starts, so a service that is killed outright — which runs no cleanup at
+all — ends that group at the next start, before any run is queued again; a record whose process
+is gone, or whose pid now names another process, is dropped without a signal.
 
 Logs and reports are stored as blobs, the evidence is handed over before the cleanup, and the
 worktree and `runs/<run-id>` are removed afterwards, whatever happened. What was verified is
 read back from the merge commit by its sha — `git -C <clone> show <merge>:nova.yaml` — never
 from the checkout, which a check may have changed. A folder a check made read-only is made
 writable to empty it, and a link it made is removed without being followed. A stopping service
-cancels the run it was on; a crash leaves one folder per run, which the next start removes
-after pruning the clone's worktrees.
+cancels the run it was on and ends the check's group; a crash leaves one folder per run, which
+the next start removes — after ending the check groups still recorded there — once it has
+pruned the clone's worktrees.
 
 Git calls made over a checkout read no user or system config and run no hook, no signing key
 and no configured filter, because a repository's content must not decide what Nova's own
@@ -353,10 +357,15 @@ refused with the task and the lease exactly as they were.
 A working copy that is a shallow clone is refused the same way, because its missing history
 cannot be compared with the target; complete it with `git fetch --unshallow` and submit again.
 
+A submission takes the repo's clone for one short turn: the local fetch from your working copy
+and the rows written after it. A run of the same repo takes its own turns there for the
+checkout, while its fetch of `origin` is a turn of its own, so a slow or unreachable remote
+delays the runs queued behind it and never a submission.
+
 The lease is proven once before the fetch and again inside the transaction that records the
-submission, because a release or a fresh claim can happen while the fetch runs. A submission
-that names a lease its caller no longer holds writes nothing: no submission, no run, no state
-change. The write itself is one transaction — the pull request row, the submission, the end of
+submission, because a release, a fresh claim — or the lease running out — can happen while the
+fetch runs; the transaction reads the clock again for that last one. A submission that names a
+lease its caller no longer holds writes nothing: no submission, no run, no state change. The write itself is one transaction — the pull request row, the submission, the end of
 the lease, the task's move to SUBMITTED and the run queued for it — and the call returns as
 soon as it commits. A caller that gave up before then, measured by the deadline it sent, leaves
 nothing half-made behind.

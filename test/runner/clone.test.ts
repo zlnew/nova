@@ -206,6 +206,7 @@ test('a run aborted while it waits for the clone deletes nothing', async () => {
         await held;
         return work();
       },
+      withRemote: async <T>(_clone: string, work: () => Promise<T>): Promise<T> => work(),
     };
     const control = new AbortController();
     const pending = f.run({ head, targetTip: tip, deps: { locks: blocking, signal: control.signal } });

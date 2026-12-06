@@ -340,6 +340,40 @@ test('a lease released or re-claimed while the fetch runs submits nothing and ke
   }
 });
 
+test('a lease that runs out while the fetch runs is refused by the clock the transaction reads', async () => {
+  const box = taskSandbox();
+  try {
+    const { task, claimed } = await claimedKey(box);
+    const commit = commitIn(box, { 'src/a.ts': 'export const a = 1;\n' });
+    const expires = Date.parse(claimed.expires_at);
+
+    // The lease is live when the call starts and gone by the time the fetch is over.
+    const reads: Date[] = [new Date(expires - 3_600_000), new Date(expires + 1_000)];
+    const clock = (): Date => reads.shift() ?? new Date(expires + 2_000);
+
+    await assert.rejects(
+      submitTask(box.db, {
+        key: task.key,
+        lease_id: claimed.lease_id,
+        commit,
+        route: 'mcp',
+        env: box.env,
+        layout: layoutOfBox(box),
+        git: box.git,
+        clock,
+      }),
+      /ran out/i,
+    );
+
+    assert.equal(rowsOf(box).submissions(task.key).length, 0);
+    assert.equal(rowsOf(box).runs().length, 0);
+    assert.equal(rowsOf(box).prs().length, 0);
+    assert.equal(loadTask(box.db, task.key).state, 'IN_PROGRESS');
+  } finally {
+    box.close();
+  }
+});
+
 test('a newer head cancels the run that had not started', async () => {
   const box = taskSandbox();
   try {

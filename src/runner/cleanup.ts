@@ -13,13 +13,14 @@
  * link, removes the entry itself rather than what it names, and makes a folder writable before
  * emptying it, so nothing outside the run's folder is ever deleted.
  *
- * A crash cannot run any of that, so the same thing is done by name at start: a folder under
- * `runs/` whose run is not running is removed, and each clone is told to prune the worktrees
- * it no longer has.
+ * A crash cannot run any of that, so the same thing is done by name at start: a check group the
+ * dead service left recorded is ended, a folder under `runs/` whose run is not running is
+ * removed, and each clone is told to prune the worktrees it no longer has.
  */
 import { chmodSync, existsSync, lstatSync, readdirSync, rmdirSync, unlinkSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
 import { GIT_TIMEOUT_MS, localGitEnv, runGit } from './git.ts';
+import { killRecordedGroups } from './groups.ts';
 import { isUlid } from '../store/id.ts';
 
 /**
@@ -146,6 +147,8 @@ export interface RecoveryOptions {
   readonly timeoutMs?: number | undefined;
   /** Called for each folder that could not be removed; the folders after it are still removed. */
   readonly onFailure?: ((runId: string, cause: string) => void) | undefined;
+  /** Called for each run whose still-running check groups were ended before its folder went. */
+  readonly onGroupsEnded?: ((runId: string, groups: readonly number[]) => void) | undefined;
 }
 
 /**
@@ -172,6 +175,10 @@ export async function recoverRuns(options: RecoveryOptions): Promise<readonly st
     if (!isUlid(entry.name)) continue;
     const path = join(options.runsDir, entry.name);
     try {
+      // A crash runs no cleanup, so a check of this run may still be going; it is ended before
+      // the folder that records it is taken away, and before any run is queued again.
+      const groups = await killRecordedGroups(path);
+      if (groups.length > 0) options.onGroupsEnded?.(entry.name, groups);
       removeTree(path);
     } catch (error) {
       options.onFailure?.(entry.name, error instanceof Error ? error.message : String(error));
