@@ -51,6 +51,8 @@ export interface PushRequest extends PushDeps {
   readonly branch: string;
   readonly commit: string;
   readonly now: Date;
+  /** The pull request's task, whose own open pull request is not another task's. */
+  readonly taskId?: string | null | undefined;
   /** Where the approved config is read from, so the rules can say which branches are shared. */
   readonly decisions?: DecisionEnv | undefined;
 }
@@ -283,13 +285,15 @@ export async function pushCommit(request: PushRequest): Promise<PushOutcome> {
   const remote = await remoteRefs({ ...request, branch });
   if (!remote.ok) return { kind: 'failed', cause: remote.cause };
   // A branch that is shared is never pushed to: the work reaches it through a pull request, and
-  // the default branch is the one branch the remote itself says it reads from.
+  // the default branch is the one branch the remote itself says it reads from. The row this run
+  // belongs to is not another task's, so its own open pull request does not close the branch.
   const binds = request.decisions === undefined ? undefined : approvedConfig(request.db, request.decisions, request.repoId);
   const taken = branchTaken(request.db, {
     repoId: request.repoId,
     branch,
     defaultBranch: remote.defaultBranch,
     ...(binds === undefined ? {} : { config: binds.config }),
+    exceptTaskId: request.taskId ?? null,
   });
   if (taken !== null) {
     return { kind: 'failed', cause: `the push of ${commit} to ${branch} was refused: ${branch} ${taken.cause}, so nothing was pushed` };

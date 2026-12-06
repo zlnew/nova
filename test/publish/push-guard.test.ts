@@ -9,8 +9,9 @@ import { publishBox, type PublishBox, type SubmittedWork } from './helpers.ts';
 
 /**
  * A push goes to a branch that is the task's own and nowhere else: not the branch the remote reads
- * from, and not a branch a live task or a rule merges into. A refusal is decided before git is
- * asked to move a ref, so it leaves the remote as it was and records no attempt of its own.
+ * from, not a branch a live task or a rule merges into, and not a branch another live task's open
+ * pull request is on. A refusal is decided before git is asked to move a ref, so it leaves the
+ * remote as it was and records no attempt of its own.
  */
 
 /** The tip one branch holds on the bare remote, as git sees it. */
@@ -94,6 +95,48 @@ test('a commit is never pushed to a branch a live task merges into', async () =>
     assert.match(outcome.kind === 'failed' ? outcome.cause : '', new RegExp(`feature/one is the target of the live task ${live.key}`));
     assert.equal(remoteTip(box, 'feature/one'), box.box.feature, 'the target of that task still holds what it held');
     assert.deepEqual(pushRows(box), [], 'a refused push is not recorded as an attempt');
+  } finally {
+    await box.close();
+  }
+});
+
+test('a commit is never pushed to the branch of another live task\'s open pull request', async () => {
+  const box = await publishBox();
+  try {
+    const first = await box.box.create({ source: 'feature/shared', objective: 'task A' });
+    const second = await box.box.create({ source: 'feature/shared', objective: 'task B' });
+    const one = await box.work({ task: first });
+    assert.equal((await publishSubmission(box.deps(), one.claimed)).kind, 'published');
+
+    // A second task whose commit does not descend from what the branch holds would rewrite the
+    // head the first task's verification is about, and take over its pull request.
+    const two = await box.work({ task: second, from: 'target' });
+    const outcome = await publishSubmission(box.deps(), two.claimed);
+    assert.equal(outcome.kind, 'push-failed', JSON.stringify(outcome));
+    assert.match(outcome.cause, /feature\/shared carries the open pull request 1 of the live task/);
+    assert.equal(remoteTip(box, 'feature/shared'), one.commit, 'the live task keeps the branch');
+    const numbers = (box.db.prepare('SELECT number FROM managed_prs WHERE number IS NOT NULL').all() as Array<Record<string, unknown>>).map((row) => Number(row['number']));
+    assert.deepEqual(numbers, [1], 'the second task took no pull request of its own');
+  } finally {
+    await box.close();
+  }
+});
+
+test('a second attempt on the branch of a finished task is pushed, as it was before', async () => {
+  const box = await publishBox();
+  try {
+    const first = await box.box.create({ source: 'feature/retry' });
+    const one = await box.work({ task: first });
+    assert.equal((await publishSubmission(box.deps(), one.claimed)).kind, 'published');
+
+    // The owner gave up on the first task: the branch is free again, and a second attempt on it
+    // may rewrite the head nova pushed there, with a lease.
+    box.db.prepare("UPDATE tasks SET state = 'CANCELLED' WHERE id = ?").run(one.task.id);
+    const second = await box.box.create({ source: 'feature/retry' });
+    const two = await box.work({ task: second, from: 'target' });
+    const outcome = await publishSubmission(box.deps(), two.claimed);
+    assert.equal(outcome.kind, 'published', JSON.stringify(outcome));
+    assert.equal(remoteTip(box, 'feature/retry'), two.commit);
   } finally {
     await box.close();
   }
