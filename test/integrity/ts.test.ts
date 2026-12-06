@@ -256,3 +256,21 @@ test('FR-405.1 test-integrity is the third gate, and failing alone sends the cha
     f.dispose();
   }
 });
+
+test('FR-405.1 a ts test file at the repository root is judged too', async () => {
+  const f = fixture();
+  try {
+    // `**/*.test.*` names a test at the root as well as one under `test/`.
+    const base = baseWith(f, { 'root.test.ts': BASE });
+    const edited = commitChange(f, 'feature/root', base, 'edit the assertion at the root', (seed) => {
+      write(seed, 'root.test.ts', BASE.replace('assert.equal(add(1, 2), 3);', 'assert.equal(add(1, 2), 4);'));
+    });
+
+    const changed = await integrity(f, edited, base);
+    assert.equal(changed.result, 'FAIL');
+    assert.deepEqual(pairs(changed), [['root.test.ts', 'assertion_removed']]);
+    assert.deepEqual(lines(changed), [[5, 'assertion_removed']]);
+  } finally {
+    f.dispose();
+  }
+});

@@ -106,3 +106,21 @@ test('FR-405.3 the default php row judges when no pattern is declared, and a dec
     f.dispose();
   }
 });
+
+test('FR-405.1 a php test file at the repository root is judged too', async () => {
+  const f = fixture();
+  try {
+    // `**/*Test.php` names a test at the root as well as one under `tests/`.
+    const base = baseWith(f, { 'RootTest.php': BASE });
+    const edited = commitChange(f, 'feature/root', base, 'edit the assertion at the root', (seed) => {
+      write(seed, 'RootTest.php', BASE.replace('$this->assertSame(3,', '$this->assertSame(4,'));
+    });
+
+    const changed = await integrity(f, edited, base);
+    assert.equal(changed.result, 'FAIL');
+    assert.deepEqual(pairs(changed), [['RootTest.php', 'assertion_removed']]);
+    assert.deepEqual(lines(changed), [[7, 'assertion_removed']]);
+  } finally {
+    f.dispose();
+  }
+});

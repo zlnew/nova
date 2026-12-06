@@ -107,3 +107,21 @@ test('FR-405.3 the default go row judges when no pattern is declared, and a decl
     f.dispose();
   }
 });
+
+test('FR-405.1 a go test file at the repository root is judged too', async () => {
+  const f = fixture();
+  try {
+    // `**/*_test.go` names a test at the root as well as one in a folder of its own.
+    const base = baseWith(f, { 'root_test.go': BASE });
+    const edited = commitChange(f, 'feature/root', base, 'edit the assertion at the root', (seed) => {
+      write(seed, 'root_test.go', BASE.replace('want 3', 'want 4'));
+    });
+
+    const changed = await integrity(f, edited, base);
+    assert.equal(changed.result, 'FAIL');
+    assert.deepEqual(pairs(changed), [['root_test.go', 'assertion_removed']]);
+    assert.deepEqual(lines(changed), [[8, 'assertion_removed']]);
+  } finally {
+    f.dispose();
+  }
+});

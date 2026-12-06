@@ -159,9 +159,30 @@ export function testPatternTable(overrides: Readonly<Record<string, unknown>> = 
   return { rows, snapshots: rowOf(DEFAULT_TEST_PATTERNS.all, overrides['all']) };
 }
 
+/** The leading double star and slash a glob may carry, which a path at the root asks to drop. */
+const ROOT_PREFIX = '**/';
+
+/**
+ * Whether any of `globs` names `path`, a pattern written to start at any depth included.
+ *
+ * The shared matcher lets a double star cross a slash but not stand for nothing before one, so
+ * a pattern that begins with one and a slash names `a/b.test.ts` and never `b.test.ts`. Every
+ * table here is written that way because its files live at any depth, so each such pattern is
+ * tried a second time without the prefix and a test or a snapshot at the top of the repository
+ * is judged too. A pattern that would be left with nothing to match keeps its prefix.
+ */
+function matchesAnyPattern(globs: readonly string[], path: string): boolean {
+  return globs.some((glob) => {
+    if (anyPathMatches([glob], path)) return true;
+    if (!glob.startsWith(ROOT_PREFIX)) return false;
+    const atRoot = glob.slice(ROOT_PREFIX.length);
+    return atRoot !== '' && anyPathMatches([atRoot], path);
+  });
+}
+
 /** The patterns one or more paths are judged by: every row that names one, taken as one. */
 function patternsFor(table: TestPatternTable, paths: readonly string[]): TestPatterns | null {
-  const matched = table.rows.filter((row) => paths.some((path) => anyPathMatches(row.files, path)));
+  const matched = table.rows.filter((row) => paths.some((path) => matchesAnyPattern(row.files, path)));
   if (matched.length === 0) return null;
   const union = (field: 'assert' | 'expected' | 'disable'): string[] => {
     const all: string[] = [];
@@ -589,8 +610,8 @@ export async function runTestIntegrityGate(options: TestIntegrityOptions): Promi
   let judged = 0;
 
   for (const change of read.changes) {
-    const oldIsSnapshot = change.from !== '' && anyPathMatches(table.snapshots.files, change.from);
-    const newIsSnapshot = change.to !== '' && anyPathMatches(table.snapshots.files, change.to);
+    const oldIsSnapshot = change.from !== '' && matchesAnyPattern(table.snapshots.files, change.from);
+    const newIsSnapshot = change.to !== '' && matchesAnyPattern(table.snapshots.files, change.to);
 
     if (oldIsSnapshot || newIsSnapshot) {
       judged += 1;

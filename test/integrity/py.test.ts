@@ -114,3 +114,21 @@ test('FR-405.3 the default py row judges when no pattern is declared, and a decl
     f.dispose();
   }
 });
+
+test('FR-405.1 a py test file at the repository root is judged too', async () => {
+  const f = fixture();
+  try {
+    // `**/test_*.py` names a test at the root as well as one under a folder.
+    const base = baseWith(f, { 'test_root.py': BASE });
+    const edited = commitChange(f, 'feature/root', base, 'edit the assertion at the root', (seed) => {
+      write(seed, 'test_root.py', BASE.replace('assert add(1, 2) == 3', 'assert add(1, 2) == 4'));
+    });
+
+    const changed = await integrity(f, edited, base);
+    assert.equal(changed.result, 'FAIL');
+    assert.deepEqual(pairs(changed), [['test_root.py', 'assertion_removed']]);
+    assert.deepEqual(lines(changed), [[5, 'assertion_removed']]);
+  } finally {
+    f.dispose();
+  }
+});

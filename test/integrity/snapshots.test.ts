@@ -70,3 +70,24 @@ test('FR-405.3 a profile replaces the snapshot row too', async () => {
     f.dispose();
   }
 });
+
+test('FR-405.1 a snapshot at the repository root is judged too', async () => {
+  const f = fixture();
+  try {
+    // `**/*.snap` and `**/__snapshots__/**` name a file at the root as well as one in a folder.
+    const base = baseWith(f, { 'view.snap': SNAP, '__snapshots__/render.snap': SNAP });
+    const changed = commitChange(f, 'feature/root', base, 'change the snapshots at the root', (seed) => {
+      write(seed, 'view.snap', 'other output\n');
+      write(seed, '__snapshots__/render.snap', 'other output\n');
+    });
+
+    const gate = await integrity(f, changed, base);
+    assert.equal(gate.result, 'FAIL');
+    assert.deepEqual(pairs(gate).sort(), [
+      ['__snapshots__/render.snap', 'snapshot_changed'],
+      ['view.snap', 'snapshot_changed'],
+    ]);
+  } finally {
+    f.dispose();
+  }
+});
