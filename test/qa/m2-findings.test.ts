@@ -17,7 +17,7 @@ const count = (text: string, needle: string): number => text.split(needle).lengt
 
 /** An agent proposes a task through MCP, as `nova_propose` allows, and it starts READY by itself. */
 async function propose(r: M2Rig, fields: Record<string, unknown>): Promise<string> {
-  const result = await r.mcp.call('nova_propose', { repo: r.fixture.repoId, req_ids: ['FR-101'], source: 'feature/one', target: 'main', ...fields });
+  const result = await r.mcp.call('nova_propose', { repo: r.fixture.repoId, req_ids: ['FR-101'], source: 'feature/proposed', target: 'main', ...fields });
   assert.notEqual(result.isError, true, JSON.stringify(result.content));
   return String(dataOf(result)['key']);
 }
@@ -31,7 +31,7 @@ test('F1 a task objective with the Nova markers cannot add or move a marked sect
     await r.settled(key, ['VERIFIED', 'CHANGES_REQUESTED']);
     await waitFor(() => r.statuses(commit).length >= 2, 20_000, 'statuses');
     await r.posted();
-    const body = r.pulls('feature/one')[0]?.body ?? '';
+    const body = r.pulls('feature/proposed')[0]?.body ?? '';
     assert.equal(count(body, NOVA_START), 1, `start markers in ${JSON.stringify(body)}`);
     assert.equal(count(body, NOVA_END), 1, `end markers in ${JSON.stringify(body)}`);
   } finally {
@@ -44,8 +44,8 @@ test('F2 the pull request title is one line of at most 256 characters, whatever 
   try {
     const key = await propose(r, { objective: `${'long objective '.repeat(30)}\nsecond line` });
     await r.work(key);
-    await waitFor(() => r.pulls('feature/one').length === 1, 20_000, 'the pull request');
-    const title = r.pulls('feature/one')[0]?.title ?? '';
+    await waitFor(() => r.pulls('feature/proposed').length === 1, 20_000, 'the pull request');
+    const title = r.pulls('feature/proposed')[0]?.title ?? '';
     assert.ok(title.length <= 256, `title of ${String(title.length)} characters (GitHub refuses more than 256)`);
     assert.equal(/[\r\n]/.test(title), false, 'title with a line break');
   } finally {
