@@ -520,3 +520,54 @@ test('a declared value straddling the name bound is masked before the name is cu
     f.dispose();
   }
 });
+
+test('a declared value cut by the bound inside a suite name leaves no prefix in the stored name', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+    const command = [
+      '{',
+      `  printf '%s' '<testsuite name="${'y'.repeat(385)}'`,
+      `  printf '%s' "$GH_TOKEN"`,
+      `  printf '%s' '"><testcase name="ok"/></testsuite>'`,
+      '} > "$NOVA_REPORT"',
+    ].join('\n');
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [check('unit', command, { report: 'junit', env: ['GH_TOKEN'] })],
+    });
+
+    const entry = result.checks[0]?.tests?.tests[0];
+    assert.equal((entry?.name ?? '').includes(PLANTED_TOKEN.slice(0, 5)), false, 'no prefix of the value is stored');
+  } finally {
+    f.dispose();
+  }
+});
+
+test('a declared value that masking shrinks away is not left as a prefix at the raw cut', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+    const copies = Math.floor(1024 / PLANTED_TOKEN.length);
+    const command = [
+      '{',
+      `  printf '%s' '<testsuite name="s"><testcase name="'`,
+      `  for i in $(seq 1 ${String(copies + 1)}); do printf '%s' "$GH_TOKEN"; done`,
+      `  printf '%s' '"/></testsuite>'`,
+      '} > "$NOVA_REPORT"',
+    ].join('\n');
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [check('unit', command, { report: 'junit', env: ['GH_TOKEN'] })],
+    });
+
+    const name = result.checks[0]?.tests?.tests[0]?.name ?? '';
+    assert.equal(name.includes(PLANTED_TOKEN.slice(0, 5)), false, `a prefix of the value is stored: ${name.slice(-60)}`);
+  } finally {
+    f.dispose();
+  }
+});

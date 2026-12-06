@@ -219,3 +219,33 @@ test('a report over the byte limit is refused before it is decoded', () => {
   assert.deepEqual(parsed.tests, []);
   assert.match(parsed.problem ?? '', /over the 8388608/);
 });
+
+test('FR-403.3 a report cut while a case was still open reads as incomplete, and that case did not pass', () => {
+  const parsed = parse(
+    '<testsuites><testsuite name="s"><testcase name="FR-101.1 ok"/><testcase name="FR-101.1 bad"><system-out>partial out',
+  );
+  assert.match(parsed.problem ?? '', /cut short|before/);
+  assert.deepEqual(
+    parsed.tests.map((entry) => [entry.name, entry.outcome]),
+    [
+      ['s > FR-101.1 ok', 'passed'],
+      ['s > FR-101.1 bad', 'skipped'],
+    ],
+  );
+});
+
+test('FR-403.3 a report that stops cleanly after a tag but never closes its suites is incomplete', () => {
+  const parsed = parse('<testsuites><testsuite name="s"><testcase name="FR-101.1 ok"/>');
+  assert.match(parsed.problem ?? '', /cut short|before/);
+  assert.equal(parsed.tests.length, 1);
+});
+
+test('FR-403.3 a suite name cut at the bound marks the test cut, so a cut id links nothing', () => {
+  const suite = `${'x'.repeat(MAX_RAW_NAME - 11)} FR-101.10 more`;
+  const parsed = parse(`<testsuite name="${suite}"><testcase name="ok"/></testsuite>`);
+  const entry = parsed.tests[0];
+  assert.equal(entry?.truncated, true);
+  assert.equal(entry !== undefined && /\.\.\./.test(entry.name), false, 'no ellipsis is made up inside the name');
+  const linked = linkTests(parsed.tests, [{ id: 'FR-101.1', test_ids: [] }]);
+  assert.deepEqual(linked[0]?.acs, []);
+});

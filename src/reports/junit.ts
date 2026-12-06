@@ -18,7 +18,6 @@
  * marks it not run, and a case with neither passed.
  */
 import {
-  clampedName,
   MAX_DEPTH,
   MAX_REPORT_BYTES,
   MAX_TESTS,
@@ -194,12 +193,15 @@ interface OpenElement {
   readonly tag: string;
   /** The suite name the element contributes, or null when it is not a named suite. */
   readonly suite: string | null;
+  /** Whether that name was cut at the reader's bound. */
+  readonly cut: boolean;
 }
 
 /** The named value of an attribute, or null when the attribute is absent or empty. */
-function nameOrNull(value: string | undefined, keep: (name: string) => string): string | null {
-  if (value === undefined || value === '') return null;
-  return keep(value);
+function suiteOf(value: string | undefined): { name: string | null; cut: boolean } {
+  if (value === undefined || value === '') return { name: null, cut: false };
+  const kept = rawName(value);
+  return { name: kept.name, cut: kept.truncated };
 }
 
 /** The result of a read that stopped because of the document rather than its own bounds. */
@@ -231,11 +233,22 @@ export function parseJunit(bytes: Buffer): ParsedTests {
     return true;
   };
 
-  /** The enclosing suite names, outermost first. Bounded by the nesting bound. */
-  const suiteNames = (): string[] => stack.map((entry) => entry.suite).filter((name): name is string => name !== null);
-
-  const fullName = (name: string): { name: string; truncated: boolean } =>
-    rawName([...suiteNames(), name].filter((part) => part !== '').join(' > '));
+  /**
+   * The name of a case with its enclosing suites, outermost first. A suite name that was cut at
+   * the bound ends the name there: what follows a cut would sit beside a half-read name, where
+   * an id abutting the cut could be read as whole and a declared value cut in two would not be
+   * masked. The name is then flagged cut, as one cut at its own end is.
+   */
+  const fullName = (name: string): { name: string; truncated: boolean } => {
+    const parts: string[] = [];
+    for (const entry of stack) {
+      if (entry.suite === null) continue;
+      parts.push(entry.suite);
+      if (entry.cut) return { name: rawName(parts.join(' > ')).name, truncated: true };
+    }
+    if (name !== '') parts.push(name);
+    return rawName(parts.join(' > '));
+  };
 
   while (index < text.length) {
     const lt = text.indexOf('<', index);
@@ -289,8 +302,8 @@ export function parseJunit(bytes: Buffer): ParsedTests {
       if (stack.length >= MAX_DEPTH) {
         return cut(`the report nests deeper than ${String(MAX_DEPTH)} elements, so it was not read`, tests);
       }
-      const suite = tag.name === 'testsuite' ? nameOrNull(tag.attributes['name'], clampedName) : null;
-      stack.push({ tag: tag.name, suite });
+      const suite = tag.name === 'testsuite' ? suiteOf(tag.attributes['name']) : { name: null, cut: false };
+      stack.push({ tag: tag.name, suite: suite.name, cut: suite.cut });
     }
 
     if (tag.name === 'testcase') {
@@ -318,9 +331,11 @@ export function parseJunit(bytes: Buffer): ParsedTests {
   }
 
   if (open !== null) {
-    const kept = keep({ name: open.name, outcome: open.outcome, truncated: open.truncated });
+    // A case still open when the text ended never finished: it is kept as not run, never as a pass.
+    const kept = keep({ name: open.name, outcome: 'skipped', truncated: open.truncated });
     if (!kept) return cut(`the report names more than ${String(MAX_TESTS)} tests; the rest was not read`, tests);
   }
+  if (stack.length > 0) return cut('the report ends before its elements were closed, so it was cut short', tests);
   if (tests.length === 0) return cut('the report holds no test result', tests);
   return { tests, failed_packages: [], problem: null };
 }

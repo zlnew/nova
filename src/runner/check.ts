@@ -285,15 +285,18 @@ function readTests(input: CheckInput, report: ReportRead, notes: string[]): Chec
   }
 
   const parsed = parseTests(format, report.bytes);
-  if (parsed.problem !== null) notes.push(`the report is incomplete and was not read whole: ${mask(parsed.problem)}`);
+  // Bytes read only in part (the file changed under the read) are not the whole report, whatever
+  // the part parses to.
+  const problem = parsed.problem ?? report.note;
+  if (problem !== null) notes.push(`the report is incomplete and was not read whole: ${mask(problem)}`);
   if (parsed.failed_packages.length > 0) {
     notes.push(`the report names packages that did not build: ${mask(parsed.failed_packages.join(', '))}`);
   }
   return {
     format,
-    tests: parsed.tests.map((entry) => storedTest(entry, mask)),
+    tests: parsed.tests.map((entry) => storedTest(entry, mask, input.secrets)),
     failed_packages: parsed.failed_packages.map((name) => clampedName(mask(name))),
-    problem: parsed.problem === null ? null : mask(parsed.problem),
+    problem: problem === null ? null : mask(problem),
   };
 }
 
@@ -304,8 +307,16 @@ function readTests(input: CheckInput, report: ReportRead, notes: string[]): Chec
  * that straddles the cut would otherwise leave its prefix in the evidence; cutting afterwards
  * can cut a `***` but never a value.
  */
-function storedTest(entry: ReportedTest, mask: (text: string) => string): ReportedTest {
-  const clamped = clampName(mask(entry.name));
+function storedTest(entry: ReportedTest, mask: (text: string) => string, secrets: readonly string[]): ReportedTest {
+  let masked = mask(entry.name);
+  if (entry.truncated === true) {
+    // The reader cut this name, and a declared value may have been cut with it: its prefix is
+    // all that is left, and the mask only knows whole values. Masking shortens the name, so the
+    // prefix can sit well inside the stored bound. The longest value is taken off the end.
+    const longest = secrets.reduce((most, value) => Math.max(most, value.length), 0);
+    masked = masked.slice(0, Math.max(0, masked.length - longest));
+  }
+  const clamped = clampName(masked);
   return {
     name: clamped.name,
     outcome: entry.outcome,
