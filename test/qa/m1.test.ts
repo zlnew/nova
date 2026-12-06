@@ -65,7 +65,11 @@ test('killing the service after claim, with a run queued and with a run going lo
     assert.equal((await r.settled(first))['state'], 'VERIFIED');
     assert.equal((await r.settled(second))['state'], 'VERIFIED');
     assert.equal(count(r, 'submissions'), 2);
-    assert.equal(count(r, 'evidence'), 2, 'one evidence set per task');
+    assert.equal(
+      Number(r.rows('SELECT COUNT(DISTINCT run_id) AS n FROM evidence')[0]?.['n']),
+      2,
+      'one evidence set per task, however many gates and checks it holds',
+    );
     assert.equal(r.rows("SELECT * FROM runs WHERE state = 'done'").length, 2);
     assert.equal(r.rows("SELECT * FROM runs WHERE state IN ('queued', 'running')").length, 0);
     assert.deepEqual(readdirSync(join(r.fixture.home, 'runs')), []);
@@ -172,6 +176,8 @@ test('each check is recorded as it ran: pass, fail, timeout and a signal', async
     assert.deepEqual(
       rows.map((row) => [row['check_name'], row['result'], row['exit_code']]),
       [
+        [null, 'PASS', null],
+        [null, 'PASS', null],
         ['good', 'PASS', 0],
         ['bad', 'FAIL', 7],
         ['slow', 'INCONCLUSIVE', null],
@@ -253,7 +259,7 @@ test('NFR-04.2 NFR-02.2 NFR-02.3 stored evidence refuses change, and holds no to
     accepted(await r.submit(lease, r.fixture.commit({ add: { 'src/ok.txt': 'ok\n' } })));
     assert.equal((await r.settled())['state'], 'VERIFIED');
 
-    const artifacts = JSON.parse(String(r.rows('SELECT artifacts_json FROM evidence')[0]?.['artifacts_json'])) as Array<{
+    const artifacts = JSON.parse(String(r.rows("SELECT artifacts_json FROM evidence WHERE gate = 'checks'")[0]?.['artifacts_json'])) as Array<{
       name: string;
       sha256: string;
     }>;

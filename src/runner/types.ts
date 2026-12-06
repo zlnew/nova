@@ -57,6 +57,35 @@ export interface CheckEvidence {
   readonly tests: CheckTests | null;
 }
 
+/** One finding of a static gate: a path, the line it is about, and what was wrong with it. */
+export interface GateFinding {
+  readonly file: string;
+  /** The line in the judged content, when the finding is about one. */
+  readonly line: number | null;
+  readonly kind: string;
+  readonly text: string;
+}
+
+/**
+ * One static gate, decided before any check runs.
+ *
+ * The gates judge the merge result by its commit, so what they read is the same content a
+ * checkout would hold and not whatever a check later left in the working tree. A gate that
+ * cannot be decided is `INCONCLUSIVE`, which is not a pass.
+ */
+export interface GateEvidence {
+  /** `allowed-paths` or `config-change`. */
+  readonly gate: string;
+  readonly result: CheckResult;
+  readonly findings: readonly GateFinding[];
+  /** One line saying what the gate read and came to, for the record and the report. */
+  readonly summary: string;
+  readonly started_at: string;
+  readonly ended_at: string;
+  /** Bytes the gate kept for a later decision, such as the merge result's own `nova.yaml`. */
+  readonly artifacts: readonly Artifact[];
+}
+
 /** The merge result a run built, or the conflicts that stopped it. */
 export type MergeOutcome =
   | {
@@ -99,6 +128,8 @@ export interface RunEvidence {
   readonly ended_at: string;
   /** Why the run has no merge result and no checks: a clone, a fetch, a checkout that failed. */
   readonly failure: string | null;
+  /** The static gates that ran, in the order they ran; empty when the run was given none. */
+  readonly gates?: readonly GateEvidence[] | undefined;
   readonly checks: readonly CheckEvidence[];
 }
 

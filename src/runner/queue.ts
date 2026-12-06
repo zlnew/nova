@@ -33,7 +33,7 @@ import type { StateLayout } from '../service/home.ts';
 import type { ServiceLogger } from '../service/log.ts';
 import { transition } from '../tasks/states.ts';
 import { findTaskById, type TaskRow } from '../tasks/store.ts';
-import { runVerification, type RunResult, type RunnerRepo } from './run.ts';
+import { runVerification, type GateInputs, type RunResult, type RunnerRepo } from './run.ts';
 import { abandonRun, finishRun, type FinishResult } from './evidence.ts';
 import type { CheckLimits } from './check.ts';
 
@@ -214,6 +214,8 @@ export interface ClaimedRun {
   readonly rule: RuleSelection;
   readonly profile: ConfigProfile;
   readonly checks: readonly ConfigCheck[];
+  /** What the run's static gates judge: the profile's paths, the task's, and the declared files. */
+  readonly gates: GateInputs;
   readonly spec_digests: Readonly<Record<string, string>>;
 }
 
@@ -297,6 +299,18 @@ function claimOne(db: DatabaseSync, run: RunRow, options: ClaimOptions): Claimed
     const check = approved.config.checks[name];
     if (check !== undefined) checks.push(check);
   }
+  // The gates of this run are read from the approved config the run records, so a config
+  // approved after it was queued cannot change what it judges.
+  const files: string[] = [];
+  for (const check of checks) {
+    for (const file of check.files) if (!files.includes(file)) files.push(file);
+  }
+  const gates: GateInputs = {
+    config_digest: approved.version.digest,
+    allowed_paths: profile.allowed_paths === null ? [] : [...profile.allowed_paths],
+    task_allowed_paths: [...task.allowed_paths],
+    check_files: files,
+  };
   const digests = specDigests(db, pr.repo_id);
   const repo = runnerRepo(db, pr.repo_id);
 
@@ -326,6 +340,7 @@ function claimOne(db: DatabaseSync, run: RunRow, options: ClaimOptions): Claimed
     rule,
     profile,
     checks,
+    gates,
     spec_digests: digests,
   };
 }
@@ -586,6 +601,7 @@ async function executeRun(
         head: claimed.run.head,
         target: claimed.pr.target,
         checks: claimed.checks,
+        gates: claimed.gates,
       },
       {
         layout: options.layout,
