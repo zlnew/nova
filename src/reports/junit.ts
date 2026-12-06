@@ -189,6 +189,19 @@ interface OpenCase {
   outcome: ReportedOutcome;
 }
 
+/** One element the scan is inside, so a close can be matched to the open it ends. */
+interface OpenElement {
+  readonly tag: string;
+  /** The suite name the element contributes, or null when it is not a named suite. */
+  readonly suite: string | null;
+}
+
+/** The named value of an attribute, or null when the attribute is absent or empty. */
+function nameOrNull(value: string | undefined, keep: (name: string) => string): string | null {
+  if (value === undefined || value === '') return null;
+  return keep(value);
+}
+
 /** The result of a read that stopped because of the document rather than its own bounds. */
 function cut(reason: string, tests: readonly ReportedTest[]): ParsedTests {
   return { tests, failed_packages: [], problem: reason };
@@ -207,9 +220,9 @@ export function parseJunit(bytes: Buffer): ParsedTests {
   }
   const text = bytes.toString('utf8');
   const tests: ReportedTest[] = [];
-  const suites: string[] = [];
+  /** The elements the scan is inside, innermost last. Its length is the depth. */
+  const stack: OpenElement[] = [];
   let open: OpenCase | null = null;
-  let depth = 0;
   let index = 0;
 
   const keep = (test: ReportedTest): boolean => {
@@ -218,8 +231,11 @@ export function parseJunit(bytes: Buffer): ParsedTests {
     return true;
   };
 
+  /** The enclosing suite names, outermost first. Bounded by the nesting bound. */
+  const suiteNames = (): string[] => stack.map((entry) => entry.suite).filter((name): name is string => name !== null);
+
   const fullName = (name: string): { name: string; truncated: boolean } =>
-    rawName([...suites, name].filter((part) => part !== '').join(' > '));
+    rawName([...suiteNames(), name].filter((part) => part !== '').join(' > '));
 
   while (index < text.length) {
     const lt = text.indexOf('<', index);
@@ -256,24 +272,25 @@ export function parseJunit(bytes: Buffer): ParsedTests {
     index = tag.end;
 
     if (tag.closing) {
-      if (tag.name === 'testcase') {
-        if (open !== null) {
-          const kept = keep({ name: open.name, outcome: open.outcome, truncated: open.truncated });
-          open = null;
-          if (!kept) return cut(`the report names more than ${String(MAX_TESTS)} tests; the rest was not read`, tests);
-        }
-      } else if (tag.name === 'testsuite') {
-        if (suites.length > 0) suites.pop();
+      // A close ends the innermost open only when it names it. A report that closes something it
+      // never opened therefore cannot end the suite around it.
+      const innermost = stack[stack.length - 1];
+      if (innermost === undefined || innermost.tag !== tag.name) continue;
+      stack.pop();
+      if (tag.name === 'testcase' && open !== null) {
+        const kept = keep({ name: open.name, outcome: open.outcome, truncated: open.truncated });
+        open = null;
+        if (!kept) return cut(`the report names more than ${String(MAX_TESTS)} tests; the rest was not read`, tests);
       }
-      if (depth > 0) depth -= 1;
       continue;
     }
 
     if (!tag.selfClosing) {
-      depth += 1;
-      if (depth > MAX_DEPTH) {
+      if (stack.length >= MAX_DEPTH) {
         return cut(`the report nests deeper than ${String(MAX_DEPTH)} elements, so it was not read`, tests);
       }
+      const suite = tag.name === 'testsuite' ? nameOrNull(tag.attributes['name'], clampedName) : null;
+      stack.push({ tag: tag.name, suite });
     }
 
     if (tag.name === 'testcase') {
@@ -292,11 +309,8 @@ export function parseJunit(bytes: Buffer): ParsedTests {
       }
       continue;
     }
-    if (tag.name === 'testsuite') {
-      const named = tag.attributes['name'] ?? '';
-      if (!tag.selfClosing && named !== '') suites.push(clampedName(named));
-      continue;
-    }
+    // A suite contributes its name through the stack entry pushed above.
+    if (tag.name === 'testsuite') continue;
     if (open !== null && (tag.name === 'failure' || tag.name === 'error' || tag.name === 'skipped')) {
       const outcome: ReportedOutcome = tag.name === 'skipped' ? 'skipped' : 'failed';
       if (OUTCOME_RANK[outcome] > OUTCOME_RANK[open.outcome]) open.outcome = outcome;

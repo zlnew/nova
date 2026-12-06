@@ -176,6 +176,28 @@ test('a value full of ampersands that never end an entity is decoded in one pass
   assert.ok(took < 1_500, `reading ${String(report.length)} bytes took ${String(took)} ms`);
 });
 
+test('suites that are never closed cannot grow the suite stack with every case', () => {
+  const report = '<testsuite name="a"></x>'.repeat(3_000) + '<testcase name="t"/>'.repeat(3_000);
+  const started = Date.now();
+  const parsed = parseJunit(Buffer.from(report, 'utf8'));
+  const took = Date.now() - started;
+  assert.ok(took < 1_500, `reading ${String(report.length)} bytes took ${String(took)} ms`);
+  assert.equal(parsed.tests.length, 0, 'nothing is read past the nesting bound');
+  assert.match(parsed.problem ?? '', new RegExp(`deeper than ${String(MAX_DEPTH)}`));
+});
+
+test('closing a suite that was never opened does not end the suite around it', () => {
+  const parsed = parse(`
+    <testsuite name="FR-101.1 the reader">
+      <testsuite></testsuite>
+      <testcase name="fails"><failure/></testcase>
+    </testsuite>`);
+  assert.deepEqual(
+    parsed.tests.map((entry) => [entry.name, entry.outcome]),
+    [['FR-101.1 the reader > fails', 'failed']],
+  );
+});
+
 test('a report over the byte limit is refused before it is decoded', () => {
   const overLimit = Buffer.alloc(8 * 1024 * 1024 + 1, 0x3c);
   const parsed = parseJunit(overLimit);
