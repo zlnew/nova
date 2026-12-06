@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { test } from 'node:test';
+import { bareClonePath } from '../../src/runner/paths.ts';
+import { pushCommit, remoteBranchTip } from '../../src/publish/push.ts';
+import { publishSubmission } from '../../src/publish/publish.ts';
+import { publishBox, type PublishBox, type SubmittedWork } from './helpers.ts';
+
+/** The tip one branch holds on the bare remote, as git sees it. */
+function remoteTip(box: PublishBox, branch: string): string {
+  const out = execFileSync('git', ['-C', `${box.box.remotes}/app.git`, 'rev-parse', `refs/heads/${branch}`], {
+    encoding: 'utf8',
+    env: box.box.git.env,
+  }).trim();
+  return out;
+}
+
+function remoteHas(box: PublishBox, branch: string): boolean {
+  try {
+    return remoteTip(box, branch) !== '';
+  } catch {
+    return false;
+  }
+}
+
+function pushOf(box: PublishBox, work: SubmittedWork) {
+  return pushCommit({
+    db: box.db,
+    clone: bareClonePath(box.layout.clones, box.box.repoId),
+    localPath: box.box.clone,
+    repoId: box.box.repoId,
+    branch: work.task.source,
+    commit: work.commit,
+    now: new Date(box.clock.now()),
+    env: box.env,
+  });
+}
+
+test('FR-601.1 a queued run pushes the submitted commit to the task source branch', async () => {
+  const box = await publishBox();
+  try {
+    const task = await box.box.create({ source: 'feature/new' });
+    const work = await box.work({ task });
+    assert.equal(remoteHas(box, 'feature/new'), false, 'the branch does not exist before the push');
+
+    const published = await publishSubmission(box.deps(), work.claimed);
+    assert.equal(published.kind, 'published', JSON.stringify(published));
+    assert.equal(remoteTip(box, 'feature/new'), work.commit);
+
+    const rows = box.db.prepare('SELECT * FROM pushes ORDER BY rowid').all() as Array<Record<string, unknown>>;
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]?.['state'], 'done');
+    assert.equal(rows[0]?.['branch'], 'feature/new');
+    assert.equal(rows[0]?.['sha'], work.commit);
+    assert.equal(Number(rows[0]?.['created_branch']), 1, 'nova made this branch, and the row says so');
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-601.1 a resubmitted head that moves the branch forward is a plain push', async () => {
+  const box = await publishBox();
+  try {
+    const first = await box.work();
+    assert.equal((await pushOf(box, first)).kind, 'pushed');
+    const firstTip = remoteTip(box, 'feature/one');
+
+    const second = await box.work();
+    const outcome = await pushOf(box, second);
+    assert.deepEqual(outcome, { kind: 'pushed', created: false, forced: false });
+    assert.equal(remoteTip(box, 'feature/one'), second.commit);
+    assert.notEqual(remoteTip(box, 'feature/one'), firstTip);
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-601.1 a rewritten head is force-pushed, with a lease, only on a branch nova created', async () => {
+  const box = await publishBox();
+  try {
+    const first = await box.box.create({ source: 'feature/owned' });
+    const one = await box.work({ task: first });
+    const created = await pushOf(box, one);
+    assert.deepEqual(created, { kind: 'pushed', created: true, forced: false });
+    const tipAfterFirst = remoteTip(box, 'feature/owned');
+    assert.equal(tipAfterFirst, one.commit);
+
+    // A second attempt on the same task branches from the target again, so its commit is not a
+    // descendant of what is on the branch: a plain push cannot land it.
+    const second = await box.box.create({ source: 'feature/owned' });
+    const two = await box.work({ task: second, from: 'target' });
+    const forced = await pushOf(box, two);
+    assert.deepEqual(forced, { kind: 'pushed', created: true, forced: true }, 'a branch nova made may be rewritten');
+    assert.equal(remoteTip(box, 'feature/owned'), two.commit);
+
+    const rows = box.db.prepare('SELECT state, created_branch FROM pushes ORDER BY rowid').all() as Array<
+      Record<string, unknown>
+    >;
+    assert.deepEqual(
+      rows.map((row) => [row['state'], Number(row['created_branch'])]),
+      [
+        ['done', 1],
+        ['done', 1],
+      ],
+    );
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-601.1 a branch nova did not create is never force-pushed: the push fails and is listed', async () => {
+  const box = await publishBox();
+  try {
+    // Somebody else put this branch on the remote, with work that is not nova's.
+    box.git(['checkout', '--quiet', '-B', 'feature/theirs', 'main']);
+    box.box.write('theirs.txt', 'their work\n');
+    box.git(['add', '-A']);
+    box.git(['-c', 'user.name=Them', '-c', 'user.email=them@example.test', 'commit', '--quiet', '--message', 'theirs']);
+    const theirs = box.git(['rev-parse', 'HEAD']);
+    box.git(['push', '--quiet', 'origin', 'feature/theirs']);
+    box.git(['checkout', '--quiet', 'main']);
+
+    const task = await box.box.create({ source: 'feature/theirs' });
+    const work = await box.work({ task, from: 'target' });
+    assert.notEqual(work.commit, theirs);
+
+    const outcome = await pushOf(box, work);
+    assert.equal(outcome.kind, 'failed');
+    assert.match(outcome.kind === 'failed' ? outcome.cause : '', /not created by nova/);
+    assert.equal(remoteTip(box, 'feature/theirs'), theirs, 'the branch still holds what its owner put there');
+
+    const rows = box.db.prepare('SELECT state, created_branch FROM pushes ORDER BY rowid').all() as Array<
+      Record<string, unknown>
+    >;
+    assert.equal(rows.at(-1)?.['state'], 'failed');
+    assert.equal(Number(rows.at(-1)?.['created_branch']), 0);
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-601.1 the remote tip is read before a push, so a lease knows what it is protecting', async () => {
+  const box = await publishBox();
+  try {
+    const before = await remoteBranchTip({
+      clone: bareClonePath(box.layout.clones, box.box.repoId),
+      localPath: box.box.clone,
+      branch: 'feature/one',
+      env: box.env,
+    });
+    assert.equal(before.ok, false, 'nothing has fetched the bare clone for this repo yet, or it has no branch');
+
+    const work = await box.work();
+    assert.equal((await pushOf(box, work)).kind, 'pushed');
+    const after = await remoteBranchTip({
+      clone: bareClonePath(box.layout.clones, box.box.repoId),
+      localPath: box.box.clone,
+      branch: 'feature/one',
+      env: box.env,
+    });
+    assert.deepEqual(after, { ok: true, tip: work.commit });
+  } finally {
+    await box.close();
+  }
+});
