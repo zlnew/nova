@@ -31,7 +31,7 @@ function renderHeading(file: SpecListing['files'][number]): string {
   return `${file.path} (${approved}${file.changed ? ', draft changes' : ''})`;
 }
 
-function renderListing(listing: SpecListing): string {
+export function renderListing(listing: SpecListing): string {
   if (listing.files.length === 0) return 'the approved nova.yaml lists no spec file\n';
   const lines: string[] = [];
   for (const file of listing.files) {
@@ -40,7 +40,9 @@ function renderListing(listing: SpecListing): string {
     for (const requirement of file.requirements) {
       lines.push(`  ${requirement.id}  phase ${requirement.phase}  ${requirement.domain ?? '-'}  ${requirement.title}`);
       for (const ac of requirement.acs) {
-        lines.push(`    ${ac.id}  ${ac.verify.join('; ')}  ${ac.text}`);
+        // A criterion with no pointer is proven by nothing, and a blank column does not say so.
+        const proves = ac.verify.length === 0 ? 'no test' : ac.verify.join('; ');
+        lines.push(`    ${ac.id}  ${proves}  ${ac.text}`);
       }
     }
   }
