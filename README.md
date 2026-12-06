@@ -353,6 +353,11 @@ refused with the task and the lease exactly as they were.
 A working copy that is a shallow clone is refused the same way, because its missing history
 cannot be compared with the target; complete it with `git fetch --unshallow` and submit again.
 
+A submission takes the repo's clone for one short turn: the local fetch from your working copy
+and the rows written after it. A run of the same repo takes its own turns there for the
+checkout, while its fetch of `origin` is a turn of its own, so a slow or unreachable remote
+delays the runs queued behind it and never a submission.
+
 The lease is proven once before the fetch and again inside the transaction that records the
 submission, because a release or a fresh claim can happen while the fetch runs. A submission
 that names a lease its caller no longer holds writes nothing: no submission, no run, no state

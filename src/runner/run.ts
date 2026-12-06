@@ -31,7 +31,7 @@ import { ensureBareClone, branchTip, refreshClone, restoreClone, type CloneResto
 import { removeRun } from './cleanup.ts';
 import { checkEnvironment } from './env.ts';
 import { cloneLocks, type CloneLocks } from './lock.ts';
-import { checkoutAndMerge } from './merge.ts';
+import { checkoutAndMerge, type CheckoutResult } from './merge.ts';
 import { bareClonePath, checkName, commitId, pathId, runPaths } from './paths.ts';
 import type { CheckEvidence, MergeOutcome, RunEvidence, RunResult } from './types.ts';
 
@@ -148,15 +148,18 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
       if (cancelled()) {
         failure = 'cancelled before it started';
       } else {
-        // The git steps of one clone take turns with every other run of the same repository;
-        // the checks then run beside each other in their own worktrees.
-        const checked = await locks.withClone(clonePath, async () => {
+        // The clone is taken in three phases, one lane after another and never one inside the
+        // other. The clone lane is what a submission needs, so the fetch of `origin` — the one
+        // call here that takes as long as a host does — runs in the remote lane instead, and a
+        // run waiting on a slow remote no longer makes another task's submission wait
+        // (NFR-06.3). The clone is put back before the fetch, because a check of an earlier run
+        // can write its config and the fetch must not read what it wrote; and the checkout,
+        // with the object proof and the reset before it, takes the clone lane again.
+        const healed: string | null = await locks.withClone(clonePath, async () => {
           // The stop may have arrived while this run waited for the clone: nothing is touched.
-          if (cancelled()) {
-            return { outcome: null, failure: 'cancelled while waiting for the clone' } as const;
-          }
+          if (cancelled()) return 'cancelled while waiting for the clone';
 
-          const clone = await ensureBareClone({
+          await ensureBareClone({
             clonesDir: deps.layout.clones,
             repoId,
             remoteUrl: request.repo.remote_url,
@@ -166,46 +169,66 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
             ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
           });
 
-          // A check of an earlier run can write the clone's config; fetch and merge must not
-          // read what it wrote.
           await restoreClone(identity());
-          await refreshClone({
-            clone,
-            localPath: request.repo.clone_path,
-            head,
-            ...(requestedTip === null ? {} : { targetTip: requestedTip }),
-            env: deps.env,
-            ...(deps.signal === undefined ? {} : { signal: deps.signal }),
-            ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
-          });
-
-          // The fetch above is what makes a branch's tip readable, so a run queued before the
-          // target existed, or before it moved, still verifies against the tip it sees now.
-          if (targetTip === null) {
-            if (targetBranch === null) {
-              return { outcome: null, failure: 'the run names no target branch to read a tip from' } as const;
-            }
-            targetTip = await branchTip({
-              clone,
-              branch: targetBranch,
-              env: deps.env,
-              ...(deps.signal === undefined ? {} : { signal: deps.signal }),
-              ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
-            });
-          }
-
-          await restoreClone(identity());
-          return checkoutAndMerge({
-            clone,
-            worktree: paths.worktree,
-            head,
-            targetTip,
-            localPath: request.repo.clone_path,
-            env: deps.env,
-            ...(deps.signal === undefined ? {} : { signal: deps.signal }),
-            ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
-          });
+          return null;
         });
+
+        const fetched: string | null =
+          healed !== null
+            ? healed
+            : await locks.withRemote(clonePath, async () => {
+                if (cancelled()) return 'cancelled while waiting for the remote';
+
+                await refreshClone({
+                  clone: clonePath,
+                  localPath: request.repo.clone_path,
+                  head,
+                  ...(requestedTip === null ? {} : { targetTip: requestedTip }),
+                  env: deps.env,
+                  ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+                  ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
+                });
+
+                // The fetch above is what makes a branch's tip readable, so a run queued before
+                // the target existed, or before it moved, still verifies against the tip it sees
+                // now.
+                if (targetTip === null) {
+                  if (targetBranch === null) return 'the run names no target branch to read a tip from';
+                  targetTip = await branchTip({
+                    clone: clonePath,
+                    branch: targetBranch,
+                    env: deps.env,
+                    ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+                    ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
+                  });
+                }
+
+                return null;
+              });
+
+        // Read once, so the closure below sees the tip the fetch settled on.
+        const tip = targetTip;
+        const checked: CheckoutResult =
+          fetched !== null
+            ? { outcome: null, failure: fetched }
+            : tip === null
+              ? { outcome: null, failure: 'the run names no target tip to verify against' }
+              : await locks.withClone(clonePath, async () => {
+                  if (cancelled()) {
+                    return { outcome: null, failure: 'cancelled while waiting for the checkout' } as const;
+                  }
+                  await restoreClone(identity());
+                  return checkoutAndMerge({
+                    clone: clonePath,
+                    worktree: paths.worktree,
+                    head,
+                    targetTip: tip,
+                    localPath: request.repo.clone_path,
+                    env: deps.env,
+                    ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+                    ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
+                  });
+                });
 
         merge = checked.outcome;
         failure = checked.failure;

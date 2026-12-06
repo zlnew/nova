@@ -4,8 +4,11 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { test } from 'node:test';
-import { connectMcp, dataOf, payloadOf } from '../mcp/helpers.ts';
+import { connectMcp, dataOf, payloadOf, sshOf } from '../mcp/helpers.ts';
 import { runNova, startService, waitFor } from '../process/helpers.ts';
+import { createTask } from '../../src/tasks/create.ts';
+import { createBlobStore } from '../../src/store/blobs.ts';
+import { openDatabase } from '../../src/store/db.ts';
 import { CHECK_SECONDS, submitFixture } from './fixture.ts';
 
 test('the CLI submits with the lease it holds, and refuses a commit it cannot reach', async () => {
@@ -242,6 +245,80 @@ test('FR-404.3 a failing check is FAIL evidence, and the next status and package
     const again = dataOf(await mcp.call('nova_claim', { task: fixture.taskKey, agent: 'pi' }));
     const core = (again['package'] as Record<string, unknown>)['core'] as Record<string, unknown>;
     assert.deepEqual(core['last_failure'], failure);
+  } finally {
+    await mcp.close();
+    await service.stop();
+    await fixture.dispose();
+  }
+});
+
+test('NFR-06.2 NFR-06.3 a submission does not wait for another run to fetch a slow origin', { timeout: 120_000 }, async () => {
+  const fixture = await submitFixture({ checkRun: 'true' });
+  // A second task of the same repo, made before the service owns the store.
+  const seeding = openDatabase(fixture.database);
+  let secondKey: string;
+  try {
+    const task = await createTask(seeding, {
+      repo: fixture.repoId,
+      cwd: fixture.clone,
+      objective: 'more work while another run fetches',
+      req_ids: ['FR-101'],
+      source: 'feature/one',
+      target: 'main',
+      actor: 'owner',
+      route: 'terminal',
+      now: new Date(),
+      env: { blobs: createBlobStore(join(fixture.home, 'blobs')) },
+      git: { env: fixture.env, timeoutMs: 30_000 },
+    });
+    secondKey = task.key;
+  } finally {
+    seeding.close();
+  }
+
+  const service = await startService(fixture.home, { env: fixture.env });
+  const mcp = await connectMcp(fixture.home, fixture.env);
+
+  try {
+    // The start reaches the fake host once to check access; wait for it, so the hang below
+    // belongs to the run and not to that check.
+    const logPath = join(fixture.home, 'log', 'service.log');
+    await waitFor(
+      () => existsSync(logPath) && readFileSync(logPath, 'utf8').includes('repo.access_checked'),
+      20_000,
+      'the access check of the start',
+    );
+
+    // An origin that answers an upload-pack only after a long wait, once the marker exists.
+    const slow = join(fixture.box.root, 'slow-origin');
+    const hit = join(fixture.box.root, 'slow-origin-hit');
+    const ssh = sshOf(fixture.env);
+    writeFileSync(
+      ssh,
+      readFileSync(ssh, 'utf8').replace(
+        '#!/bin/sh\n',
+        `#!/bin/sh\ncase "$*" in *upload-pack*) if [ -f ${slow} ]; then : > ${hit}; sleep 12; fi;; esac\n`,
+      ),
+    );
+
+    const leaseOf = async (key: string): Promise<string> =>
+      String(dataOf(await mcp.call('nova_claim', { task: key, agent: 'claude' }))['lease_id']);
+    const first = await leaseOf(fixture.taskKey);
+    const second = await leaseOf(secondKey);
+    const commit = fixture.commit({ add: { 'src/ok.txt': 'ok\n' }, message: 'the work' });
+
+    writeFileSync(slow, '');
+    const opening = await mcp.call('nova_submit', { task: fixture.taskKey, lease_id: first, commit });
+    assert.notEqual(opening.isError, true, JSON.stringify(payloadOf(opening)));
+    await waitFor(() => existsSync(hit), 30_000, 'the run of the first task to reach the slow origin');
+
+    const started = Date.now();
+    const submitted = await mcp.call('nova_submit', { task: secondKey, lease_id: second, commit });
+    const elapsed = Date.now() - started;
+
+    assert.notEqual(submitted.isError, true, JSON.stringify(payloadOf(submitted)));
+    assert.deepEqual(dataOf(submitted), { state: 'SUBMITTED' });
+    assert.ok(elapsed < 10_000, `the submission returned in ${elapsed} ms while a run fetched a slow origin`);
   } finally {
     await mcp.close();
     await service.stop();
