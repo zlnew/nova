@@ -14,7 +14,7 @@ export interface SpecAcceptanceCriterion {
   readonly requirement: string;
   /** The criterion's text, without the Verify pointers. */
   readonly text: string;
-  /** The Verify pointers exactly as written. At least one. */
+  /** The Verify pointers exactly as written; empty when the criterion writes none. */
   readonly verify: readonly string[];
   /** Line in the file, so a refusal can name it. */
   readonly line: number;

@@ -8,7 +8,8 @@
  * - `phase:` in the front matter, and a `## Phase <n>` heading, set the phase; the default is 1;
  * - `### <REQ> <title> · <domain>` opens a requirement, the domain being optional prose such as
  *   `business-rule`;
- * - `- <REQ>.<k> <text> Verify: <pointer>(; <pointer>)*` is one AC of the requirement above it.
+ * - `- <REQ>.<k> <text>` is one AC of the requirement above it, with `Verify: <pointer>(; <pointer>)*`
+ *   saying how it is proven; a criterion may write no pointer at all, and then no test proves it.
  *
  * Nothing meant as a declaration is dropped in silence. A file declares the prefixes of its ids
  * (`FR` in `FR-101`); a line that leads with an id of a declared prefix and is not in the one
@@ -425,9 +426,6 @@ export function parseSpec(text: string): ParsedSpec {
       remember(acIds, id, number, 'AC', problems);
       if (requirement !== open.id) {
         problems.push({ line: number, message: `AC ${id} does not start with the requirement id ${open.id}` });
-      }
-      if (pointers.length === 0) {
-        problems.push({ line: number, message: `AC ${id} has no Verify pointer` });
       }
       for (const pointer of pointers) {
         const why = pointerProblem(pointer);
