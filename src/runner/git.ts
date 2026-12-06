@@ -74,6 +74,10 @@ export const GIT_HARDENED_ARGS: readonly string[] = [
   'gc.auto=0',
   '-c',
   'maintenance.auto=false',
+  // The graft file the environment names is read, and git advises against reading one at all:
+  // eight lines of advice that are not an error and would be the first line of one.
+  '-c',
+  'advice.graftFileDeprecated=false',
 ];
 
 /**
@@ -134,16 +138,24 @@ export function runGit(args: readonly string[], options: GitOptions): Promise<Co
   });
 }
 
-/** The first non-empty line of a git failure, for a cause kept to one line. */
+/** Advice git prints about itself, never the reason a call failed. */
+const ADVICE = /^hint:/i;
+
+/**
+ * The first non-empty line of a git failure, for a cause kept to one line.
+ *
+ * A `hint:` line explains a deprecation or how to silence the advice; it says nothing about what
+ * went wrong, so it is never the cause even when git printed it before the line that is.
+ */
 export function gitCause(result: CommandResult): string {
   if (result.failure !== null) return `git could not run: ${result.failure}`;
   for (const line of result.stderr.split('\n')) {
     const trimmed = line.trim();
-    if (trimmed !== '') return trimmed;
+    if (trimmed !== '' && !ADVICE.test(trimmed)) return trimmed;
   }
   for (const line of result.stdout.split('\n')) {
     const trimmed = line.trim();
-    if (trimmed !== '') return trimmed;
+    if (trimmed !== '' && !ADVICE.test(trimmed)) return trimmed;
   }
   return `git exited ${String(result.code)}`;
 }
