@@ -1,7 +1,6 @@
 /**
- * Findings of the milestone 2 QA. Each test here FAILS against the current product code, on purpose:
- * it states what the specs require and shows what the code does instead. They do not run in the
- * normal suite; run them with `M2_FINDINGS=1 node --test test/qa/m2-findings.test.ts`.
+ * Findings of the milestone 2 QA, each one a test that failed against the code it was written for
+ * and passes now. They stay in the normal suite so a fixed finding cannot come back.
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -11,8 +10,6 @@ import { loadTask } from '../../src/tasks/store.ts';
 import { waitFor } from '../process/helpers.ts';
 import { publishBox } from '../publish/helpers.ts';
 import { dataOf, m2Rig, type M2Rig } from './m2-rig.ts';
-
-const on = { skip: process.env['M2_FINDINGS'] !== '1' };
 
 const NOVA_START = '<!-- nova -->';
 const NOVA_END = '<!-- /nova -->';
@@ -56,7 +53,7 @@ test('F2 the pull request title is one line of at most 256 characters, whatever 
   }
 });
 
-test('F3 a task whose source is another branch of the repo (here main) never has the unverified submission pushed to it', on, async () => {
+test('F3 a task whose source is another branch of the repo (here main) never has the unverified submission pushed to it', async () => {
   const r = await m2Rig();
   try {
     const mainBefore = r.tip('main');
@@ -81,7 +78,7 @@ test('F3 a task whose source is another branch of the repo (here main) never has
   }
 });
 
-test('F4 a second task on the source branch of a live task does not overwrite its push or share its pull request', on, async () => {
+test('F4 a second task on the source branch of a live task does not overwrite its push or share its pull request', async () => {
   const box = await publishBox();
   try {
     const a = await box.box.create({ source: 'feature/shared', objective: 'task A' });
