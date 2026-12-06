@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,7 +7,7 @@ import { test } from 'node:test';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { connectMcp, dataOf } from '../mcp/helpers.ts';
 import { startService, waitFor } from '../process/helpers.ts';
-import { submitFixture } from '../submit/fixture.ts';
+import { submitFixture, type SubmitFixture } from '../submit/fixture.ts';
 
 interface ToolClient {
   call(name: string, args?: Record<string, unknown>): Promise<CallToolResult>;
@@ -160,6 +161,77 @@ test('a checkout a check will not let go is logged, and the run still settles', 
     }
     chmodSync(join(fixture.home, 'runs'), 0o700);
     rmSync(pidFile, { force: true });
+    await mcp.close().catch(() => undefined);
+    await service.stop().catch(() => undefined);
+    await fixture.dispose();
+  }
+});
+
+/** A commit in the owner's copy that shares no history with anything on the target. */
+function orphanCommit(fixture: SubmitFixture): string {
+  const git = (args: readonly string[]): string =>
+    execFileSync('git', ['-C', fixture.clone, ...args], { env: fixture.env, encoding: 'utf8' }).trim();
+  const tree = git(['rev-parse', 'HEAD^{tree}']);
+  return git(['-c', 'user.name=Agent', '-c', 'user.email=agent@example.test', 'commit-tree', tree, '-m', 'work from nowhere']);
+}
+
+test('a commit that shares no history with the target is judged once, and no later poll queues it again', async () => {
+  const fixture = await submitFixture();
+  const env = { ...fixture.env, NOVA_POLL_MS: '100' };
+  const service = await startService(fixture.home, { env });
+  const mcp = await connectMcp(fixture.home, env);
+
+  try {
+    const claimed = dataOf(await mcp.call('nova_claim', { task: fixture.taskKey, agent: 'claude' }));
+    const commit = orphanCommit(fixture);
+    dataOf(
+      await mcp.call('nova_submit', {
+        task: fixture.taskKey,
+        lease_id: String(claimed['lease_id']),
+        commit,
+        summary: 'work from nowhere',
+      }),
+    );
+
+    // The run reaches a verdict rather than failing: the task is sent back for a change.
+    const status = await waitForState(mcp, fixture.taskKey, ['CHANGES_REQUESTED']);
+    const failure = status['last_failure'] as
+      | { run_id?: unknown; gates?: Array<{ gate?: unknown; result?: unknown; summary?: unknown }> }
+      | null;
+    assert.ok(failure !== null && typeof failure === 'object', 'the status carries the failure');
+    assert.deepEqual(failure.gates?.map((gate) => [gate.gate, gate.result]), [['merge', 'FAIL']]);
+    assert.match(String(failure.gates?.[0]?.summary), /shares no history with the target/);
+
+    const runId = String(failure.run_id);
+    const db = fixture.readOnly();
+    try {
+      const run = db.prepare('SELECT * FROM runs WHERE id = ?').get(runId) as Record<string, unknown>;
+      assert.equal(run['state'], 'done');
+      assert.equal(run['outcome'], 'changes_requested');
+      const evidence = db.prepare('SELECT * FROM evidence WHERE run_id = ? ORDER BY rowid').all(runId) as Array<
+        Record<string, unknown>
+      >;
+      assert.deepEqual(
+        evidence.map((row) => [row['gate'], row['result']]),
+        [['merge', 'FAIL']],
+        'the evidence was written once',
+      );
+      assert.match(String(evidence[0]?.['findings_json']), /shares no history with the target/);
+    } finally {
+      db.close();
+    }
+
+    // Poll cycles come and go; the verdict stands and nothing is queued for that commit again.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const after = fixture.readOnly();
+    try {
+      const rows = after.prepare('SELECT state FROM runs WHERE head = ?').all(commit) as Array<Record<string, unknown>>;
+      assert.deepEqual(rows.map((row) => row['state']), ['done'], 'no further run was queued');
+      assert.equal(after.prepare("SELECT COUNT(*) AS count FROM runs WHERE state IN ('queued', 'running')").get()?.['count'], 0);
+    } finally {
+      after.close();
+    }
+  } finally {
     await mcp.close().catch(() => undefined);
     await service.stop().catch(() => undefined);
     await fixture.dispose();

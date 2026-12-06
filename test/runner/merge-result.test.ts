@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { checkoutAndMerge } from '../../src/runner/merge.ts';
 import { fixture, type Fixture } from './helpers.ts';
 
 /** The merge result a run reports, refusing a shape the test did not expect. */
@@ -134,5 +137,99 @@ test('FR-402.2 a conflicting merge fails the run and lists every conflicting pat
     assert.equal(result.failure, null);
   } finally {
     f.dispose();
+  }
+});
+
+const GIT_IDENTITY = ['-c', 'user.name=Owner', '-c', 'user.email=owner@example.test'];
+
+/**
+ * Two histories that share no commit, in one repository a clone can be made of.
+ *
+ * `main` and `unrelated` are orphan branches of each other: they hold different files and have
+ * no commit in common, which is what a commit built somewhere else and pasted in looks like.
+ */
+function unrelatedWorld(): {
+  readonly root: string;
+  readonly seed: string;
+  readonly main: string;
+  readonly orphan: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly git: (cwd: string, args: readonly string[]) => string;
+} {
+  const root = mkdtempSync(join(tmpdir(), `nova-unrelated-${String(process.pid)}-`));
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin',
+    HOME: root,
+    TMPDIR: tmpdir(),
+    LANG: 'C.UTF-8',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+  };
+  const git = (cwd: string, args: readonly string[]): string =>
+    execFileSync('git', [...args], { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+
+  const seed = join(root, 'seed');
+  mkdirSync(seed, { recursive: true });
+  git(seed, ['init', '--quiet', '-b', 'main']);
+  writeFileSync(join(seed, 'README.md'), 'base\n');
+  git(seed, [...GIT_IDENTITY, 'add', 'README.md']);
+  git(seed, [...GIT_IDENTITY, 'commit', '--quiet', '-m', 'base']);
+  const main = git(seed, ['rev-parse', 'HEAD']);
+
+  git(seed, ['checkout', '--quiet', '--orphan', 'unrelated']);
+  git(seed, ['rm', '--quiet', '-rf', '.']);
+  writeFileSync(join(seed, 'elsewhere.txt'), 'built somewhere else\n');
+  git(seed, [...GIT_IDENTITY, 'add', '-A']);
+  git(seed, [...GIT_IDENTITY, 'commit', '--quiet', '-m', 'an unrelated history']);
+  const orphan = git(seed, ['rev-parse', 'HEAD']);
+  git(seed, ['checkout', '--quiet', 'main']);
+  return { root, seed, main, orphan, env, git };
+}
+
+test('a commit that shares no history with the target is not merged, and is judged as unrelated', async () => {
+  const world = unrelatedWorld();
+  try {
+    const clone = join(world.root, 'clone');
+    const worktree = join(world.root, 'wt');
+    world.git(world.root, ['clone', '--quiet', `file://${world.seed}`, clone]);
+
+    const result = await checkoutAndMerge({
+      clone,
+      worktree,
+      head: world.orphan,
+      targetTip: world.main,
+      env: world.env,
+      timeoutMs: 30_000,
+    });
+
+    assert.equal(result.failure, null, 'nothing about an unrelated commit is a runner failure');
+    assert.equal(result.outcome?.kind, 'unrelated');
+  } finally {
+    rmSync(world.root, { recursive: true, force: true });
+  }
+});
+
+test('a shallow clone does not turn a history it never fetched into an unrelated verdict', async () => {
+  const world = unrelatedWorld();
+  try {
+    const clone = join(world.root, 'shallow');
+    const worktree = join(world.root, 'wt');
+    world.git(world.root, ['clone', '--quiet', '--depth', '1', '--branch', 'unrelated', `file://${world.seed}`, clone]);
+    world.git(clone, ['fetch', '--quiet', '--depth', '1', 'origin', 'main']);
+    assert.equal(world.git(clone, ['rev-parse', '--is-shallow-repository']), 'true');
+
+    const result = await checkoutAndMerge({
+      clone,
+      worktree,
+      head: world.orphan,
+      targetTip: world.main,
+      env: world.env,
+      timeoutMs: 30_000,
+    });
+
+    assert.equal(result.outcome, null, 'a shallow clone explains nothing, so it decides nothing');
+    assert.match(String(result.failure), /shallow/);
+  } finally {
+    rmSync(world.root, { recursive: true, force: true });
   }
 });

@@ -54,6 +54,13 @@ export type MergeOutcome =
       readonly parents: readonly [string, string];
     }
   | {
+      /**
+       * The head and the target tip share no commit at all, so nothing the head holds would
+       * land on the target. There is no merge commit and no tree: nothing was judged.
+       */
+      readonly kind: 'unrelated';
+    }
+  | {
       readonly kind: 'conflict';
       /** Every path the merge could not decide, as git names it. */
       readonly paths: readonly string[];

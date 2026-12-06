@@ -291,7 +291,10 @@ at anything. The head is checked out detached into `runs/<run-id>/wt`. When the 
 contains the target's tip, it is the merge result; otherwise a merge commit is made with the
 head first and the tip second, by `Nova <nova@localhost>`, which is the shape GitHub's own
 "update branch" gives. A conflict is not a checkout to run in: the run reports every
-conflicting path and no check runs.
+conflicting path and no check runs. Neither is a head that shares no commit with the target:
+that is a verdict about the change rather than a failure of the runner, so the run fails the
+merge gate naming it, sends the task back with a change requested, and — because there is no
+new run for it — stays put instead of being queued again on every cycle.
 
 The profile's checks then run in their declared order in that checkout, each with its setup and
 its command in one timeout. A check gets its declared variables, `PATH`, `HOME`, `LANG`,
@@ -343,7 +346,7 @@ pull request at a time, with a newer head cancelling a run that has not started 
 run moves the task to VERIFYING and records the approved config it will use; the checks and
 their commands come from the approved `nova.yaml` only, never from the working copy. A check
 that fails, times out or cannot start fails the checks gate, and a merge that conflicts fails
-with its paths. Either sends the task back to CHANGES_REQUESTED; a run where every gate passed
+with its paths; so does a commit that shares no history with the target. Either sends the task back to CHANGES_REQUESTED; a run where every gate passed
 is VERIFIED, or REVIEW when the profile asks for the owner's review. A profile with no checks
 records NOT_RUN and cannot verify anything.
 

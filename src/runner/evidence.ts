@@ -26,7 +26,7 @@ import { withTx } from '../store/db.ts';
 import { ulid } from '../store/id.ts';
 import { transition } from '../tasks/states.ts';
 import { findTaskById, type TaskRow } from '../tasks/store.ts';
-import type { Artifact, CheckEvidence, RunResult } from './types.ts';
+import type { Artifact, CheckEvidence, MergeOutcome, RunResult } from './types.ts';
 import { findManagedPr, findRun, type ManagedPrRow, type RunRow } from './queue.ts';
 
 /** The four results evidence can hold. WAIVED is a view over live waivers, never a row. */
@@ -123,6 +123,28 @@ function worst(results: readonly EvidenceResult[]): EvidenceResult {
  * pass. Otherwise one row per check, in the order they ran.
  */
 export function gateResults(result: RunResult): { rows: EvidenceRow[]; verdicts: GateVerdict[] } {
+  if (result.merge !== null && result.merge.kind === 'unrelated') {
+    // No path is involved: the finding is about the two histories, so its file is empty.
+    const summary = 'the commit shares no history with the target, so nothing it holds would land';
+    return {
+      rows: [
+        {
+          gate: 'merge',
+          check: null,
+          command: null,
+          exit_code: null,
+          result: 'FAIL',
+          findings: [{ file: '', line: null, kind: 'unrelated', text: summary }],
+          tests_blob: null,
+          artifacts: [],
+          started_at: result.started_at,
+          ended_at: result.ended_at,
+        },
+      ],
+      verdicts: [{ gate: 'merge', kind: 'code', result: 'FAIL', summary }],
+    };
+  }
+
   if (result.merge !== null && result.merge.kind === 'conflict') {
     const findings = result.merge.paths.map(
       (path): EvidenceFinding => ({
@@ -132,8 +154,7 @@ export function gateResults(result: RunResult): { rows: EvidenceRow[]; verdicts:
         text: 'the merge could not decide this path',
       }),
     );
-    const summary = `the merge conflicts in ${pathsText(result.merge.paths)}`;
-    return {
+    const summary = `the merge conflicts in ${pathsText(result.merge.paths)}`;    return {
       rows: [
         {
           gate: 'merge',
@@ -314,8 +335,8 @@ function settle(db: DatabaseSync, input: FinishInput): FinishResult {
     )
     .run(
       input.result.target_tip,
-      input.result.merge === null ? null : input.result.merge.kind === 'conflict' ? null : input.result.merge.commit,
-      input.result.merge === null || input.result.merge.kind === 'conflict' ? null : input.result.merge.tree,
+      mergeCommitOf(input.result.merge),
+      mergeTreeOf(input.result.merge),
       run.id,
     );
   if (Number(judged.changes) !== 1) return { kind: 'dropped', reason: 'the run moved while it was being settled' };
@@ -357,6 +378,18 @@ function settle(db: DatabaseSync, input: FinishInput): FinishResult {
   });
 
   return { kind: 'done', task: waiting.key, outcome: outcome.word };
+}
+
+/**
+ * The merge result a run records, and its tree: null when what the run judged is no merge
+ * result at all — a conflict, or a history the target does not share.
+ */
+function mergeCommitOf(merge: MergeOutcome | null): string | null {
+  return merge === null || merge.kind === 'conflict' || merge.kind === 'unrelated' ? null : merge.commit;
+}
+
+function mergeTreeOf(merge: MergeOutcome | null): string | null {
+  return merge === null || merge.kind === 'conflict' || merge.kind === 'unrelated' ? null : merge.tree;
 }
 
 /**
@@ -503,7 +536,12 @@ function gatesOf(failing: readonly EvidenceStored[]): FailureGate[] {
   const gates: FailureGate[] = [];
   for (const [gate, entries] of byGate) {
     const parts = entries.map((entry) => {
-      if (entry.gate === 'merge') return `the merge conflicts in ${pathsText(entry.findings.map((finding) => finding.file))}`;
+      if (entry.gate === 'merge') {
+        const conflicts = entry.findings.filter((finding) => finding.kind === 'conflict').map((finding) => finding.file);
+        if (conflicts.length > 0) return `the merge conflicts in ${pathsText(conflicts)}`;
+        const said = entry.findings.map((finding) => finding.text).filter((text) => text !== '');
+        return said.length > 0 ? said.join('; ') : 'the merge could not be made';
+      }
       const name = entry.check ?? 'checks';
       const code = entry.exit_code === null ? '' : ` (exit code ${String(entry.exit_code)})`;
       return `${name} ${resultWord(entry.result)}${code}`;

@@ -9,9 +9,11 @@
  * The worktree is a checkout of somebody's content, so every call here runs with the hardened
  * environment of the git layer: no hook, no signing, no program a global config could name.
  * When the head already contains the target tip, no merge is made at all and the head itself
- * is the merge result.
+ * is the merge result. A head that shares no commit with the target is not merged either: it
+ * comes back as an `unrelated` outcome, which is a verdict about the change, not a failure.
  */
 import { GIT_TIMEOUT_MS, gitCause, localGitEnv, runGit } from './git.ts';
+import type { CommandResult } from '../process/command.ts';
 import type { MergeOutcome } from './types.ts';
 
 /** The commit a merge commit is made by. */
@@ -79,7 +81,39 @@ export async function checkoutAndMerge(options: CheckoutOptions): Promise<Checko
     return tree.ok ? { outcome: { kind: 'head', commit: options.head, tree: tree.value }, failure: null } : { outcome: null, failure: tree.cause };
   }
 
-  return merge(options);
+  // The head does not hold the target tip, so the two are merged. A history the target does not
+  // share at all cannot be merged into it, and that is a judgement about the change rather than
+  // a failure of the runner: it is asked for before the merge, not read out of what git says.
+  const base = await ask(options, options.worktree, ['merge-base', options.targetTip, options.head]);
+  if (base.failure !== null) return { outcome: null, failure: `git could not run: ${base.failure}` };
+  if (base.code === 0) return merge(options);
+  if (base.code !== 1) {
+    return { outcome: null, failure: `the head and the target tip could not be compared: ${gitCause(base)}` };
+  }
+
+  // Exit 1 is no common commit, unless the clone is shallow: there a commit that was never
+  // fetched is missing from the history too. Only a complete clone decides.
+  const shallow = await ask(options, options.worktree, ['rev-parse', '--is-shallow-repository']);
+  if (shallow.failure !== null) return { outcome: null, failure: `git could not run: ${shallow.failure}` };
+  if (shallow.code !== 0) return { outcome: null, failure: `the clone could not be read: ${gitCause(shallow)}` };
+  if (shallow.stdout.trim() !== 'false') {
+    return {
+      outcome: null,
+      failure: 'the head and the target tip share no commit, and a shallow clone cannot tell a history it never fetched from one that does not exist',
+    };
+  }
+
+  return { outcome: { kind: 'unrelated' }, failure: null };
+}
+
+/** Runs one git call in the checkout and hands back its result, whatever its exit code. */
+async function ask(options: CheckoutOptions, cwd: string, args: readonly string[]): Promise<CommandResult> {
+  return runGit(args, {
+    cwd,
+    env: localGitEnv(options.env),
+    timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
 }
 
 /** Makes the merge commit, or reports what stopped it. */
