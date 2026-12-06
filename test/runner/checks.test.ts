@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -324,16 +324,23 @@ test('a cancelled run stops the check it is running and runs no further check', 
     const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
     const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
     const control = new AbortController();
-    setTimeout(() => control.abort(), 1000);
+    // The stop comes once the check is running, however long a loaded machine took to start it.
+    const watching = setInterval(() => {
+      if (existsSync(f.layout.runs) && readdirSync(f.layout.runs, { recursive: true }).some((entry) => String(entry).endsWith('wt/running'))) {
+        clearInterval(watching);
+        setTimeout(() => control.abort(), 300);
+      }
+    }, 20);
 
     const started = Date.now();
     const result = await f.run({
       head,
       targetTip: tip,
-      checks: [check('slow', 'sleep 30'), check('next', 'true')],
+      checks: [check('slow', 'touch running; sleep 30'), check('next', 'true')],
       deps: { graceMs: 100, signal: control.signal },
     });
     const took = Date.now() - started;
+    clearInterval(watching);
 
     assert.equal(result.checks.length, 1);
     assert.equal(result.checks[0]?.result, 'INCONCLUSIVE');
