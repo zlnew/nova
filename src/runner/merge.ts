@@ -290,8 +290,9 @@ async function mergeBases(
       if (found.size >= MAX_BASES) {
         return `the head and the target tip have more than ${String(MAX_BASES)} common ancestors, which is too tangled a history to prove`;
       }
-      // A new base is read together with every base already found, and with both tips.
-      for (const other of [...found, left, right]) pending.push([id, other]);
+      // A new base is read together with every base already found. Each base is an ancestor of
+      // both tips, so pairing it with a tip would only answer the base again.
+      for (const other of found) pending.push([id, other]);
       found.add(id);
     }
   }
