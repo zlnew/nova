@@ -390,14 +390,16 @@ export async function resumePublishing(deps: PublishDeps): Promise<PublishOutcom
 
     const subject: RunSubject = { run, pr, task };
     if (pr.number !== null) {
-      outcomes.push(await publishStatusOf(deps, subject));
+      // The body's marked section and the status travel together, so a cycle that restores one
+      // never leaves the other behind.
+      outcomes.push(await publishOutcome(deps, subject));
       continue;
     }
     // The pull request never got opened: the whole step is done again, and the status that
     // follows it says what the run it belongs to came to.
     const published = await publishSubmission(deps, subject);
     outcomes.push(published);
-    if (published.kind === 'published') outcomes.push(await publishStatusOf(deps, subject));
+    if (published.kind === 'published') outcomes.push(await publishOutcome(deps, subject));
   }
   return outcomes;
 }
@@ -408,29 +410,6 @@ function newestRun(db: DatabaseSync, prId: string): RunRow | undefined {
     .prepare('SELECT id FROM runs WHERE pr_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
     .get(prId) as Record<string, unknown> | undefined;
   return row === undefined ? undefined : findRun(db, String(row['id']));
-}
-
-/** The status a pull request's current state stands for, posted again when it is missing. */
-async function publishStatusOf(deps: PublishDeps, subject: RunSubject): Promise<PublishOutcome> {
-  const now = deps.now?.() ?? new Date();
-  const repo = repoOf(deps.db, subject.pr.repo_id);
-  if (repo === undefined) return { kind: 'failed', cause: 'the pull request points at a repo that does not exist' };
-  const ready = apiFor(deps, repo);
-  if ('paused' in ready) return { kind: 'paused', cause: ready.paused };
-
-  const pr = findManagedPr(deps.db, subject.pr.id) ?? subject.pr;
-  const scope = { task_id: subject.task.id, pr_id: pr.id };
-  const status = await postVerifyStatus({
-    db: deps.db,
-    api: ready.api,
-    repoId: repo.id,
-    sha: pr.head_sha ?? subject.run.head,
-    state: pr.state,
-    trust: trustOf(deps.db, repo.id, pr.target).level,
-    ...(pr.state === 'verified' ? { waived: waivedCount(deps.db, scope, subject.run.id, now) } : {}),
-    now,
-  });
-  return { kind: 'status', result: status };
 }
 
 /** One pull request the owner's cancel has to close. */

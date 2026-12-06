@@ -59,6 +59,14 @@ test('M2 a claimed task is disclosed on GitHub: pushed, opened as a pull request
     refresh();
     assert.equal(git(fixture.env, '-C', join(remotes, 'app.git'), 'rev-parse', 'refs/heads/feature/one'), commit);
 
+    // Wait for the status the settled run posts; the body's marked section is written with it.
+    await waitFor(
+      () => (repo.statuses.get(commit) ?? []).some((status) => status.context === 'nova/verify' && status.state === 'success'),
+      20_000,
+      'the success status on the head',
+    );
+    refresh();
+
     // One pull request, opened by Nova, with a body from the task record.
     const pulls = repo.pulls.filter((pull) => pull.head_ref === 'feature/one' && pull.base_ref === 'main');
     assert.equal(pulls.length, 1, 'exactly one pull request for the branch');
@@ -69,13 +77,7 @@ test('M2 a claimed task is disclosed on GitHub: pushed, opened as a pull request
     assert.match(pull.body, /checks \(unit\): PASS/);
     assert.match(pull.body, /run \S+: verified/);
 
-    // And `nova/verify` on the head: pending while it worked, success once it had. The status is
-    // posted after the verdict is written, so it is waited for rather than read once.
-    await waitFor(
-      () => (repo.statuses.get(commit) ?? []).some((status) => status.context === 'nova/verify' && status.state === 'success'),
-      20_000,
-      'the success status on the head',
-    );
+    // And `nova/verify` on the head: pending while it worked, success once it had.
     const statuses = repo.statuses.get(commit) ?? [];
     const ours = statuses.filter((status: StatusRecord) => status.context === 'nova/verify');
     assert.deepEqual(

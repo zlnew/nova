@@ -18,7 +18,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
 import { matchRule } from '../config/rules.ts';
-import { conflictError, internalError, refusedError } from '../core/errors.ts';
+import { internalError, refusedError } from '../core/errors.ts';
 import type { CommittedDecision, DecisionEnv, DecisionKind, DecisionValues } from '../decisions/kinds.ts';
 import { TASK_APPROVE_KIND, TASK_CANCEL_KIND, TASK_UNBLOCK_KIND } from './names.ts';
 import { prUrlOf } from './read.ts';
@@ -143,18 +143,12 @@ export function applyTaskCancel(db: DatabaseSync, decision: CommittedDecision, _
   });
   const task = loadTask(db, decision.subject);
   if (task.lease_id === null) return;
-  const ended = db
-    .prepare(
-      `UPDATE tasks SET prior_state = NULL, lease_id = NULL, lease_holder = NULL, lease_expires_at = NULL
-        WHERE id = ? AND lease_id = ?`,
-    )
-    .run(task.id, task.lease_id);
-  if (Number(ended.changes) !== 1) {
-    throw conflictError(
-      `The lease on ${task.key} changed while the cancel was being recorded.`,
-      'Prepare the cancel again from the task as it stands.',
-    );
-  }
+  // A lease that a sweep or a release already ended is ended, so this clears what is there and
+  // never turns a race into a refused cancel.
+  db.prepare(
+    `UPDATE tasks SET prior_state = NULL, lease_id = NULL, lease_holder = NULL, lease_expires_at = NULL
+      WHERE id = ?`,
+  ).run(task.id);
 }
 
 /** Everything the owner is shown before unblocking a task. */
