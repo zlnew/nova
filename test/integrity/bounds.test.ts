@@ -61,3 +61,24 @@ test('FR-405.1 a diff past its byte ceiling is a finding, not a kill that reads 
     f.dispose();
   }
 });
+
+test('FR-405.1 a line of regex openers that never close is read in one pass, not once per slash', async () => {
+  const f = fixture();
+  try {
+    // Every `/[` opens a regex whose class never closes: a scan that starts again at each slash
+    // reads the rest of the line each time and takes minutes on a file this size.
+    const hostile = `${'x=/['.repeat(32 * 1024)}\n`;
+    const base = baseWith(f, { 'test/hostile.test.ts': `${hostile}assert.equal(1, 1);\n` });
+    const head = commitChange(f, 'feature/hostile', base, 'change the claim under the hostile line', (seed) => {
+      write(seed, 'test/hostile.test.ts', `${hostile}assert.equal(1, 2);\n`);
+    });
+
+    const started = Date.now();
+    const gate = await integrity(f, head, base);
+    assert.ok(Date.now() - started < 5_000, 'the line is read in linear time');
+    assert.equal(gate.result, 'FAIL');
+    assert.deepEqual(pairs(gate), [['test/hostile.test.ts', 'assertion_removed']]);
+  } finally {
+    f.dispose();
+  }
+});

@@ -261,3 +261,45 @@ test('FR-405.1 a triple-quoted value that closes on its line stays a value', asy
     f.dispose();
   }
 });
+
+const MULTILINE_VALUE = `import unittest
+
+
+class TestRender(unittest.TestCase):
+    def test_total(self):
+        out = render()
+        self.assertEqual(out, """
+    total: 3
+""")
+
+    def test_docstring(self):
+        """
+        self.assertEqual(note, 1) is only prose here.
+        """
+        self.assertEqual(add(1, 2), 3)
+`;
+
+test('FR-405.1 a triple-quoted value that runs past its line is a value, and a docstring is prose', async () => {
+  const f = fixture();
+  try {
+    const base = baseWith(f, { 'tests/test_render.py': MULTILINE_VALUE });
+
+    // The expected text sits on a line of its own inside the argument: changing it is a change
+    // to what the test claims, not to prose.
+    const edited = commitChange(f, 'feature/multiline', base, 'change the rendered text', (seed) => {
+      write(seed, 'tests/test_render.py', MULTILINE_VALUE.replace('total: 3', 'total: 4'));
+    });
+    const changed = await integrity(f, edited, base);
+    assert.equal(changed.result, 'FAIL');
+    assert.deepEqual(pairs(changed), [['tests/test_render.py', 'assertion_removed']]);
+    assert.deepEqual(lines(changed), [[7, 'assertion_removed']]);
+
+    // A docstring opened where a statement starts stays prose: rewording it is no finding.
+    const reworded = commitChange(f, 'feature/docstring', base, 'reword the docstring', (seed) => {
+      write(seed, 'tests/test_render.py', MULTILINE_VALUE.replace('is only prose here', 'is still only prose'));
+    });
+    assert.deepEqual((await integrity(f, reworded, base)).findings, []);
+  } finally {
+    f.dispose();
+  }
+});

@@ -279,7 +279,10 @@ interface SlashStarState {
 const INITIAL_SLASH_STAR: SlashStarState = { block: false, template: false, tail: '' };
 
 /** The characters a slash may follow when an expression starts there, so the slash opens a regex. */
-const BEFORE_EXPRESSION = '(,=:!&|?{};';
+const BEFORE_EXPRESSION = '([,=:!&|?{};>*%^~';
+
+/** The characters one line may spend looking for the end of regexes, besides twice its own length. */
+const REGEX_SCAN_BASE = 2_000;
 
 /** How much of the code before a slash is looked at, which is enough for a keyword like `return`. */
 const TAIL_CHARS = 8;
@@ -299,13 +302,25 @@ function tailAfter(tail: string, text: string): string {
 function beginsRegex(tail: string): boolean {
   if (tail === '') return true;
   const last = tail[tail.length - 1] as string;
-  return BEFORE_EXPRESSION.includes(last) || /\breturn$/.test(tail);
+  if (BEFORE_EXPRESSION.includes(last)) return true;
+  // A lone plus or minus is an operator, so an expression starts after it; a doubled one ends an
+  // operand (`i++ / 2`), so the slash after it divides.
+  if ((last === '+' || last === '-') && tail[tail.length - 2] !== last) return true;
+  return /\b(return|typeof|case|void|delete|throw|await|yield)$/.test(tail);
 }
 
-/** The index of the slash that closes the regex opened at `at`, or -1 when it closes on no line. */
-function regexEnd(line: string, at: number): number {
+/**
+ * The index of the slash that closes the regex opened at `at`, or -1 when it closes on no line
+ * or when the budget of characters this line may spend looking is used up.
+ *
+ * A line of openers that never close would otherwise be read to its end once per opener; the
+ * budget is spent across every look at one line, so the whole line is read in linear time.
+ */
+function regexEnd(line: string, at: number, budget: { left: number }): number {
   let inClass = false;
   for (let index = at + 1; index < line.length; index += 1) {
+    if (budget.left <= 0) return -1;
+    budget.left -= 1;
     const character = line[index] as string;
     if (character === '\\') {
       index += 1;
@@ -338,6 +353,7 @@ function codeWithoutSlashStar(line: string, state: SlashStarState): { code: stri
   let template = state.template;
   let quote: string | null = null;
   let tail = state.tail;
+  const budget = { left: REGEX_SCAN_BASE + 2 * line.length };
   const write = (text: string): void => {
     code += text;
     tail = tailAfter(tail, text);
@@ -393,7 +409,7 @@ function codeWithoutSlashStar(line: string, state: SlashStarState): { code: stri
     }
     if (pair === '//') break;
     if (character === '/' && beginsRegex(tail)) {
-      const end = regexEnd(line, at);
+      const end = regexEnd(line, at, budget);
       // A regex that does not close on its line is not a value this gate can tell from a
       // division, and the rest of the line is left as it is written.
       if (end > at) {
@@ -407,15 +423,21 @@ function codeWithoutSlashStar(line: string, state: SlashStarState): { code: stri
   return { code, state: { block, template, tail } };
 }
 
+/** A triple-quoted region that runs past its line, and whether what it holds is a value. */
+interface TripleRegion {
+  readonly quotes: string;
+  readonly value: boolean;
+}
+
 /**
  * One line with its docstring regions taken out, and the region still open after it.
  *
  * A hash ends a line only outside a string, and a triple quote opens a region only outside a
  * string: `s = "'''"` is a value, not the opening of a docstring. A triple-quoted literal that
  * closes on its own line is a value too and is kept as it is written, so the text it holds is
- * compared; only a region that runs past its line is prose, and prose is not code.
+ * compared; only a region that opens where a statement would start and runs past its line is prose, and prose is not code; one that opens after code is a value across lines.
  */
-function codeWithoutTripleQuote(line: string, open: string | null): { code: string; open: string | null } {
+function codeWithoutTripleQuote(line: string, open: TripleRegion | null): { code: string; open: TripleRegion | null } {
   const tripleQuotes = ['"""', "'''"];
   let code = '';
   let inside = open;
@@ -423,9 +445,16 @@ function codeWithoutTripleQuote(line: string, open: string | null): { code: stri
   for (let at = 0; at < line.length; at += 1) {
     const character = line[at] as string;
     if (inside !== null) {
-      if (line.startsWith(inside, at)) {
+      if (line.startsWith(inside.quotes, at)) {
+        if (inside.value) code += inside.quotes;
         at += 2;
         inside = null;
+      } else if (inside.value) {
+        code += character;
+        if (character === '\\' && at + 1 < line.length) {
+          code += line[at + 1] as string;
+          at += 1;
+        }
       }
       continue;
     }
@@ -446,7 +475,11 @@ function codeWithoutTripleQuote(line: string, open: string | null): { code: stri
     if (triple !== undefined) {
       const closes = line.indexOf(triple, at + 3);
       if (closes < 0) {
-        inside = triple;
+        // A region that opens where a statement would start is a docstring, and prose; one that
+        // opens after code is an argument or an assignment, so what it holds is a value.
+        const value = !/^\s*[rRuUbBfF]{0,2}$/.test(code);
+        inside = { quotes: triple, value };
+        if (value) code += triple;
         at += 2;
         continue;
       }
@@ -485,7 +518,7 @@ function codeLinesOf(text: string, block: BlockComment): string[] {
     });
   }
   if (block === 'triple-quote') {
-    let open: string | null = null;
+    let open: TripleRegion | null = null;
     return lines.map((line) => {
       const read = codeWithoutTripleQuote(line, open);
       open = read.open;

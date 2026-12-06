@@ -456,3 +456,39 @@ test('FR-405.1 a regex literal is code, not a comment', async () => {
     f.dispose();
   }
 });
+
+const ARROW_REGEX = `import { test } from 'node:test';
+
+test('urls', () => {
+  expect(urls.every((u) => /^https:\\/\\//.test(u))).toBe(true);
+  expect(rs).toEqual([/^\\/api\\//, /^\\/v2/]);
+});
+`;
+
+test('FR-405.1 a regex after an arrow or a bracket is code, not the start of a comment', async () => {
+  const f = fixture();
+  try {
+    const base = baseWith(f, { 'test/urls.test.ts': ARROW_REGEX });
+
+    const flipped = commitChange(f, 'feature/arrow', base, 'flip what the arrow claim expects', (seed) => {
+      write(seed, 'test/urls.test.ts', ARROW_REGEX.replace('.toBe(true)', '.toBe(false)'));
+    });
+    const arrow = await integrity(f, flipped, base);
+    assert.equal(arrow.result, 'FAIL');
+    assert.deepEqual(lines(arrow), [[4, 'assertion_removed']]);
+
+    const second = commitChange(f, 'feature/array', base, 'change the second regex of the array', (seed) => {
+      write(seed, 'test/urls.test.ts', ARROW_REGEX.replace('/^\\/v2/', '/^\\/v3/'));
+    });
+    const array = await integrity(f, second, base);
+    assert.equal(array.result, 'FAIL');
+    assert.deepEqual(lines(array), [[5, 'assertion_removed']]);
+
+    const kept = commitChange(f, 'feature/kept', base, 'add a note', (seed) => {
+      write(seed, 'test/urls.test.ts', `${ARROW_REGEX}\n// a note\n`);
+    });
+    assert.deepEqual((await integrity(f, kept, base)).findings, []);
+  } finally {
+    f.dispose();
+  }
+});
