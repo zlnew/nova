@@ -11,12 +11,31 @@
  * When the head already contains the target tip, no merge is made at all and the head itself
  * is the merge result. A head that shares no commit with the target is not merged either: it
  * comes back as an `unrelated` outcome, which is a verdict about the change, not a failure.
+ *
+ * Before either is made, the objects the two commits name are read back and hashed: git trusts a
+ * loose object's name, and a check of an earlier run can write a file under that name whose
+ * content is not its own. So a checkout is only made once every object reachable from the head
+ * and the target tip has been proven to hash to the id it is stored under. A file that cannot be
+ * proven is removed and fetched again once; if that does not settle it, the run gives no verdict
+ * at all rather than judging content nobody submitted.
  */
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { GIT_TIMEOUT_MS, gitCause, localGitEnv, runGit } from './git.ts';
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { lstatSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { GIT_HARDENED_ARGS, GIT_TIMEOUT_MS, gitCause, localGitEnv, runGit } from './git.ts';
+import { removeTree } from './cleanup.ts';
 import type { CommandResult } from '../process/command.ts';
 import type { MergeOutcome } from './types.ts';
+
+/** How much of an object listing one run may hold; a real listing is bounded by the clone. */
+const MAX_LISTING_BYTES = 64 * 1024 * 1024;
+
+/** How many objects one proof names before it stops looking for more. */
+const MAX_UNPROVEN = 32;
+
+/** How much of git's own complaint is kept, for the cause of a call that could not read. */
+const MAX_STDERR_BYTES = 4096;
 
 /** The commit a merge commit is made by. */
 export const NOVA_NAME = 'Nova';
@@ -63,6 +82,9 @@ async function step(
  * A conflict is a verdict, and comes back with its paths.
  */
 export async function checkoutAndMerge(options: CheckoutOptions): Promise<CheckoutResult> {
+  const unproven = await proveObjects(options);
+  if (unproven !== null) return { outcome: null, failure: unproven };
+
   const created = await step(options, options.clone, ['worktree', 'add', '--detach', '--quiet', options.worktree, options.head]);
   if (created !== null) return { outcome: null, failure: `the checkout could not be made: ${created}` };
 
@@ -106,6 +128,245 @@ export async function checkoutAndMerge(options: CheckoutOptions): Promise<Checko
   }
 
   return { outcome: { kind: 'unrelated' }, failure: null };
+}
+
+/**
+ * What reading the objects of a run's commits came to.
+ *
+ * `ids` are the objects the clone holds under a name that is not the content's own — a blob
+ * whose bytes hash to something else, or a file git cannot read at all. `failure` is why the
+ * objects could not be read, which is a reason to judge nothing rather than a list.
+ */
+interface Unproven {
+  readonly ids: readonly string[];
+  readonly failure: string | null;
+}
+
+/**
+ * Proves the objects a checkout will read, and answers why it cannot, or null when it can.
+ *
+ * git looks a loose object up by its file name and hands back whatever bytes are in the file, so
+ * the name proves nothing on its own. A file that does not hash to its id is removed — a check
+ * can write that file but cannot remove what the remote still holds — and the clone fetches once
+ * more, which is the one repair that cannot invent content: what comes back is the remote's own
+ * object. A second look that still finds it unproven fails the run with the id, so the caller
+ * records a run that decided nothing instead of a verdict about content nobody submitted.
+ */
+async function proveObjects(options: CheckoutOptions): Promise<string | null> {
+  const first = await unprovenObjects(options);
+  if (first.failure !== null) return first.failure;
+  if (first.ids.length === 0) return null;
+
+  for (const id of first.ids) removeLooseObject(options.clone, id);
+  // A fetch that negotiates sends nothing for a ref the clone already has, which is why the
+  // repair would find nothing: `--refetch` asks for the objects of every ref again.
+  const fetched = await runGit(['fetch', '--refetch', '--quiet', 'origin'], {
+    cwd: options.clone,
+    env: localGitEnv(options.env),
+    timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+  if (fetched.failure !== null || fetched.code !== 0) {
+    return `the object ${first.ids[0] ?? ''} of the commits does not hash to its id, and the clone could not fetch it again: ${gitCause(fetched)}`;
+  }
+
+  const second = await unprovenObjects(options);
+  if (second.failure !== null) return second.failure;
+  if (second.ids.length > 0) {
+    return `the object ${second.ids[0] ?? ''} is stored in the clone under that id without the content the id names, and the remote does not hold it, so a checkout would not read what was submitted`;
+  }
+  return null;
+}
+
+/** The objects reachable from the run's two commits that the clone cannot prove. */
+async function unprovenObjects(options: CheckoutOptions): Promise<Unproven> {
+  const call = {
+    cwd: options.clone,
+    env: localGitEnv(options.env),
+    timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  };
+
+  const format = await runGit(['rev-parse', '--show-object-format'], call);
+  const algorithm = format.stdout.trim();
+  if (format.failure !== null || format.code !== 0 || (algorithm !== 'sha1' && algorithm !== 'sha256')) {
+    return { ids: [], failure: `the object format of the clone could not be read: ${gitCause(format)}` };
+  }
+
+  // `--missing=print` is what makes this a listing: it names an object that is not there with a
+  // leading `?` instead of stopping at it, and it leaves the content unread, which is what the
+  // proof below does itself. What is absent is answered here, since there is nothing to read.
+  const listed = await runGit(['rev-list', '--objects', '--missing=print', '--no-object-names', options.head, options.targetTip], {
+    ...call,
+    maxBytes: MAX_LISTING_BYTES,
+  });
+  if (listed.failure !== null || listed.code !== 0) {
+    return { ids: [], failure: `the objects the commits name could not be listed: ${gitCause(listed)}` };
+  }
+
+  const absent: string[] = [];
+  const present: string[] = [];
+  for (const line of listed.stdout.split('\n')) {
+    const text = line.trim();
+    if (text === '') continue;
+    if (text.startsWith('?')) absent.push(text.slice(1));
+    else present.push(text);
+  }
+  if (present.length === 0) return { ids: absent, failure: null };
+
+  const proven = await proveIds(options, algorithm, present);
+  if (proven.failure !== null) return proven;
+  return { ids: [...absent, ...proven.ids], failure: null };
+}
+
+/**
+ * Reads every one of `ids` back and answers the ones whose content is not the id's own.
+ *
+ * One `cat-file --batch` answers about all of them in a single stream: a header naming the
+ * object and its size, then the content, then a newline. The content is hashed here, because
+ * that is the whole point — the object is in the file under its id, and only the hash says the
+ * bytes belong to it.
+ */
+function proveIds(options: CheckoutOptions, algorithm: 'sha1' | 'sha256', ids: readonly string[]): Promise<Unproven> {
+  return new Promise((resolve) => {
+    const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
+    if (options.signal?.aborted === true) {
+      resolve({ ids: [], failure: 'the objects were not read: the run was stopped before it started' });
+      return;
+    }
+
+    const child = spawn('git', [...GIT_HARDENED_ARGS, '-C', options.clone, 'cat-file', '--batch'], {
+      env: localGitEnv(options.env),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const bad: string[] = [];
+    let buffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    let pending: { readonly id: string; readonly hash: ReturnType<typeof createHash>; remaining: number; eol: boolean } | null =
+      null;
+    let complaint = '';
+    let settled = false;
+    let cause: string | null = null;
+
+    const settle = (failure: string | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', cancel);
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.stdin?.destroy();
+      resolve({ ids: bad, failure });
+    };
+
+    /** Stops reading: the first complaint is the cause, and nothing more is proven. */
+    const stop = (failure: string | null): void => {
+      cause ??= failure;
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Already gone.
+      }
+      settle(cause);
+    };
+
+    const cancel = (): void => stop('the objects were not read: the run was stopped');
+
+    const take = (chunk: Buffer): void => {
+      buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
+      for (;;) {
+        if (pending === null) {
+          const newline = buffer.indexOf(0x0a);
+          if (newline === -1) return;
+          const header = buffer.subarray(0, newline).toString('latin1');
+          buffer = buffer.subarray(newline + 1);
+          const [id = '', type = '', sizeText = ''] = header.split(' ');
+          const size = Number(sizeText);
+          if (type === '' || type === 'missing' || type === 'ambiguous' || !Number.isInteger(size) || size < 0) {
+            // git says "missing" for an object it cannot read, an empty file among them.
+            bad.push(id);
+            if (bad.length >= MAX_UNPROVEN) return stop(null);
+            continue;
+          }
+          pending = {
+            id,
+            hash: createHash(algorithm).update(`${type} ${String(size)}\u0000`),
+            remaining: size,
+            eol: false,
+          };
+          continue;
+        }
+        if (!pending.eol) {
+          if (buffer.length === 0) return;
+          const length = Math.min(pending.remaining, buffer.length);
+          pending.hash.update(buffer.subarray(0, length));
+          pending.remaining -= length;
+          buffer = buffer.subarray(length);
+          if (pending.remaining > 0) return;
+          pending.eol = true;
+          continue;
+        }
+        // The newline git writes after the content of one object.
+        if (buffer.length === 0) return;
+        buffer = buffer.subarray(1);
+        const done = pending;
+        pending = null;
+        if (done.hash.digest('hex') !== done.id) {
+          bad.push(done.id);
+          if (bad.length >= MAX_UNPROVEN) return stop(null);
+        }
+      }
+    };
+
+    const timer = setTimeout(() => stop(`the objects were not read within ${String(timeoutMs)} ms`), timeoutMs);
+    options.signal?.addEventListener('abort', cancel, { once: true });
+
+    child.stdout?.on('data', take);
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (complaint.length < MAX_STDERR_BYTES) complaint += chunk.toString('utf8');
+    });
+    child.stdin?.on('error', () => {
+      // A call that was stopped cannot take the rest of the list; its answer is already settling.
+    });
+    child.once('error', (error: Error) => stop(`git could not run: ${error.message}`));
+    child.once('close', (code) => {
+      if (settled) return;
+      if (pending !== null || buffer.length > 0) {
+        stop('the objects could not be read: git stopped in the middle of one');
+        return;
+      }
+      if (code !== 0 && bad.length === 0) {
+        const first = complaint.split('\n').map((line) => line.trim()).find((line) => line !== '');
+        stop(`the objects could not be read: ${first ?? `git exited ${String(code)}`}`);
+        return;
+      }
+      settle(null);
+    });
+
+    child.stdin?.end(`${ids.join('\n')}\n`);
+  });
+}
+
+/**
+ * Removes the loose object file of `id`, when the clone keeps one where an object lives.
+ *
+ * A folder a check replaced with a link is not where an object is kept, so nothing under it is
+ * touched: the run then fails rather than deleting a file somewhere else.
+ */
+function removeLooseObject(clone: string, id: string): void {
+  const folder = join(clone, 'objects', id.slice(0, 2));
+  try {
+    if (!lstatSync(folder).isDirectory()) return;
+  } catch {
+    return;
+  }
+  const path = join(folder, id.slice(2));
+  try {
+    if (lstatSync(path).isDirectory()) return;
+  } catch {
+    return;
+  }
+  removeTree(path);
 }
 
 /**
