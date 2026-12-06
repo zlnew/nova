@@ -227,6 +227,27 @@ function note(deps: PublishDeps, event: string, detail: Record<string, unknown>)
 }
 
 /**
+ * The pull request a step is about as the store holds it now, or why the step has nothing to do.
+ *
+ * The owner's cancel moves a task and its pull request without waiting for a step already in
+ * flight, so every step asks again, inside its turn, whether there is still anything to disclose.
+ * A task in CANCELLED is never pushed, opened or posted for again, and a pull request the cancel
+ * already closed is left as it is.
+ */
+function liveRow(
+  deps: PublishDeps,
+  subject: RunSubject,
+): { readonly pr: ManagedPrRow; readonly task: TaskRow } | { readonly skipped: string } {
+  const pr = findManagedPr(deps.db, subject.pr.id);
+  if (pr === undefined) return { skipped: 'the pull request is not there any more' };
+  const task = pr.task_id === null ? undefined : findTaskById(deps.db, pr.task_id);
+  if (task === undefined) return { skipped: 'the task the pull request belongs to is not there any more' };
+  if (task.state === 'CANCELLED') return { skipped: 'the task was cancelled' };
+  if (pr.state === 'closed') return { skipped: 'the pull request is closed' };
+  return { pr, task };
+}
+
+/**
  * Step 0 of a run: push the submission, open or find the pull request, and say it is queued.
  *
  * A repository whose access is paused is not called at all, and neither is one whose token could
@@ -241,6 +262,8 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
   const now = deps.now?.() ?? new Date();
   const repo = repoOf(deps.db, subject.pr.repo_id);
   if (repo === undefined) return { kind: 'failed', cause: 'the pull request points at a repo that does not exist' };
+  const live = liveRow(deps, subject);
+  if ('skipped' in live) return { kind: 'skipped', cause: live.skipped };
 
   const ready = apiFor(deps, repo);
   if ('paused' in ready) return { kind: 'paused', cause: ready.paused };
@@ -250,7 +273,7 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
     clone: bareClonePath(deps.layout.clones, repo.id),
     localPath: repo.local_path,
     repoId: repo.id,
-    branch: subject.pr.source,
+    branch: live.pr.source,
     commit: subject.run.head,
     now,
     env: deps.env,
@@ -258,14 +281,17 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
     ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
   });
   if (pushed.kind === 'failed') {
-    note(deps, 'pr.push_failed', { branch: subject.pr.source, cause: pushed.cause });
+    note(deps, 'pr.push_failed', { branch: live.pr.source, cause: pushed.cause });
     return { kind: 'push-failed', cause: pushed.cause };
   }
 
   // The row is read again: a submission or an adoption may have moved the pull request since the
   // run was claimed, and what is written has to describe the row as it stands.
-  const pr = findManagedPr(deps.db, subject.pr.id) ?? subject.pr;
-  const facts = factsOf(deps.db, deps, pr, subject.task);
+  const again = liveRow(deps, subject);
+  if ('skipped' in again) return { kind: 'skipped', cause: again.skipped };
+  const pr = again.pr;
+  const task = again.task;
+  const facts = factsOf(deps.db, deps, pr, task);
   const section = novaSection({
     outcome: 'queued',
     run: subject.run.id,
@@ -279,7 +305,7 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
     pr,
     body: composeBody(facts, section),
     section,
-    title: `${subject.task.key}: ${subject.task.objective}`,
+    title: `${task.key}: ${task.objective}`,
   });
   if (!ensured.ok) return failureOf(ensured);
 
@@ -292,7 +318,7 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
     trust: facts.trust.level,
     now,
   });
-  note(deps, 'pr.published', { repo: repo.id, number: ensured.number, created: ensured.created, branch: subject.pr.source });
+  note(deps, 'pr.published', { repo: repo.id, number: ensured.number, created: ensured.created, branch: pr.source });
 
   if (status.kind === 'failed') return { kind: 'status', result: status };
   return { kind: 'published', number: ensured.number, created: ensured.created, head: subject.run.head };
@@ -340,14 +366,17 @@ async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishO
   const now = deps.now?.() ?? new Date();
   const repo = repoOf(deps.db, subject.pr.repo_id);
   if (repo === undefined) return { kind: 'failed', cause: 'the pull request points at a repo that does not exist' };
+  const live = liveRow(deps, subject);
+  if ('skipped' in live) return { kind: 'skipped', cause: live.skipped };
   const ready = apiFor(deps, repo);
   if ('paused' in ready) return { kind: 'paused', cause: ready.paused };
 
   const run = findRun(deps.db, subject.run.id) ?? subject.run;
-  const pr = findManagedPr(deps.db, subject.pr.id) ?? subject.pr;
+  const pr = live.pr;
+  const task = live.task;
   if (pr.number === null) return { kind: 'skipped', cause: 'the pull request has no number yet' };
 
-  const scope = { task_id: subject.task.id, pr_id: pr.id };
+  const scope = { task_id: task.id, pr_id: pr.id };
   const outcome = run.outcome ?? pr.state;
   const section = novaSection({
     outcome,
@@ -357,14 +386,14 @@ async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishO
     gates: gatesOf(deps.db, scope, run.id, now),
   });
 
-  const facts = factsOf(deps.db, deps, pr, subject.task);
+  const facts = factsOf(deps.db, deps, pr, task);
   const ensured = await ensurePull({
     db: deps.db,
     api: ready.api,
     pr,
     body: composeBody(facts, section),
     section,
-    title: `${subject.task.key}: ${subject.task.objective}`,
+    title: `${task.key}: ${task.objective}`,
   });
   if (!ensured.ok) return failureOf(ensured);
 
@@ -481,34 +510,54 @@ export async function closeCancelledPullRequests(deps: PublishDeps): Promise<Can
 
   const closed: CancelledClose[] = [];
   for (const row of rows) {
-    const key = String(row['key']);
+    const id = String(row['id']);
     const number = row['number'] === null || row['number'] === undefined ? null : Number(row['number']);
     if (number === null) continue;
-
-    const repo = repoOf(deps.db, String(row['repo_id']));
-    if (repo === undefined) {
-      closed.push({ key, number, kind: 'failed', cause: 'the repo the pull request belongs to is gone' });
-      continue;
-    }
-    const ready = apiFor(deps, repo);
-    if ('paused' in ready) {
-      closed.push({ key, number, kind: 'paused', cause: ready.paused });
-      continue;
-    }
-
-    const result = await closePull(ready.api, number);
-    if (!result.ok) {
-      closed.push({
-        key,
-        number,
-        kind: result.kind === 'unauthenticated' ? 'unauthenticated' : 'failed',
-        cause: result.cause,
-      });
-      continue;
-    }
-    deps.db.prepare("UPDATE managed_prs SET state = 'closed' WHERE id = ?").run(String(row['id']));
-    note(deps, 'pr.closed', { repo: repo.id, number, task: key, now: now.toISOString() });
-    closed.push({ key, number, kind: result.closed ? 'closed' : 'already-closed' });
+    // The close is one step of this pull request like any other: the worker that is disclosing
+    // the run this cancel interrupted waits for it, and finds the row closed when its turn comes.
+    const done = await exclusively(id, () => closeCancelled(deps, id, number, now));
+    if (done !== null) closed.push(done);
   }
   return closed;
+}
+
+/** Closes the pull request of one cancelled task, as its row stands inside the turn. */
+async function closeCancelled(
+  deps: PublishDeps,
+  id: string,
+  number: number,
+  now: Date,
+): Promise<CancelledClose | null> {
+  const row = deps.db
+    .prepare(
+      `SELECT p.repo_id AS repo_id, p.state AS state, t.key AS key, t.state AS task_state
+         FROM managed_prs p JOIN tasks t ON t.id = p.task_id
+        WHERE p.id = ?`,
+    )
+    .get(id) as Record<string, unknown> | undefined;
+  // Nothing is left to do for a row another step has already moved: a pull request the cycle
+  // closed is not closed twice, and one whose task came back is not closed at all.
+  if (row === undefined) return null;
+  const key = String(row['key']);
+  if (String(row['task_state']) !== 'CANCELLED' || String(row['state']) === 'closed') return null;
+
+  const repo = repoOf(deps.db, String(row['repo_id']));
+  if (repo === undefined) {
+    return { key, number, kind: 'failed', cause: 'the repo the pull request belongs to is gone' };
+  }
+  const ready = apiFor(deps, repo);
+  if ('paused' in ready) return { key, number, kind: 'paused', cause: ready.paused };
+
+  const result = await closePull(ready.api, number);
+  if (!result.ok) {
+    return {
+      key,
+      number,
+      kind: result.kind === 'unauthenticated' ? 'unauthenticated' : 'failed',
+      cause: result.cause,
+    };
+  }
+  deps.db.prepare("UPDATE managed_prs SET state = 'closed' WHERE id = ?").run(id);
+  note(deps, 'pr.closed', { repo: repo.id, number, task: key, now: now.toISOString() });
+  return { key, number, kind: result.closed ? 'closed' : 'already-closed' };
 }

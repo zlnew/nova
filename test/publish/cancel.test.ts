@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { closeCancelledPullRequests, publishSubmission } from '../../src/publish/publish.ts';
+import { closeCancelledPullRequests, publishOutcome, publishSubmission } from '../../src/publish/publish.ts';
 import { claimTask } from '../../src/tasks/leases.ts';
 import { TASK_CANCEL_KIND } from '../../src/tasks/names.ts';
 import { loadTask } from '../../src/tasks/store.ts';
@@ -70,6 +70,61 @@ test('FR-202.3 the cancelled task pull request is closed, and nothing is merged'
       'a pull request already closed is not looked at again',
     );
     assert.equal(box.fake.requests.filter((request) => request.method === 'PATCH').length, patches);
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-202.3 a cancel that lands after the run settles leaves no open pull request', async () => {
+  const box = await publishBox();
+  try {
+    const work = await box.work();
+    assert.equal((await publishSubmission(box.deps(), work.claimed)).kind, 'published');
+    await box.verify(work.claimed);
+    assert.equal(box.repo.pulls.length, 1);
+
+    // The owner cancels between the run settling and its outcome being disclosed, and the cycle
+    // closes what the submission opened.
+    box.box.decide(TASK_CANCEL_KIND, work.task.key);
+    assert.deepEqual(
+      (await closeCancelledPullRequests(box.deps())).map((entry) => entry.kind),
+      ['closed'],
+    );
+    assert.equal(box.repo.pulls[0]?.state, 'closed');
+
+    // Disclosing the run that had just settled opens nothing: the task is cancelled, and its
+    // pull request is the closed one the cycle already settled.
+    const after = await publishOutcome(box.deps(), work.claimed);
+    assert.equal(after.kind, 'skipped', JSON.stringify(after));
+    assert.equal(box.repo.pulls.length, 1, 'no second pull request was opened for a cancelled task');
+    assert.equal(box.repo.pulls[0]?.state, 'closed');
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-202.3 the close and the outcome of one pull request never run at the same time', async () => {
+  const box = await publishBox();
+  try {
+    const work = await box.work();
+    assert.equal((await publishSubmission(box.deps(), work.claimed)).kind, 'published');
+    await box.verify(work.claimed);
+    box.box.decide(TASK_CANCEL_KIND, work.task.key);
+
+    // Every answer is late enough that a step without the pull request's turn would see the row
+    // as it was before the other one wrote it.
+    box.fake.slow(60);
+    const [closed, settled] = await Promise.all([
+      closeCancelledPullRequests(box.deps()),
+      publishOutcome(box.deps(), work.claimed),
+    ]);
+    assert.deepEqual(
+      closed.map((entry) => entry.kind),
+      ['closed'],
+    );
+    assert.equal(settled.kind, 'skipped', JSON.stringify(settled));
+    assert.equal(box.repo.pulls.length, 1, 'the step behind the close saw what it wrote');
+    assert.equal(box.repo.pulls[0]?.state, 'closed');
   } finally {
     await box.close();
   }
