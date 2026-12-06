@@ -15,6 +15,7 @@
  * joined by ` > `. A `Test` field keeps the `/` and `_` of a subtest exactly as Go wrote them.
  */
 import {
+  MAX_FAILED_PACKAGES,
   MAX_REPORT_BYTES,
   MAX_TESTS,
   rawName,
@@ -70,6 +71,9 @@ export function parseGoTestJson(bytes: Buffer): ParsedTests {
   /** The tests the report opened and has not given a result yet. */
   const pending = new Set<string>();
   const failedPackages: string[] = [];
+  /** The packages already counted, so a report naming the same one twice costs one entry. */
+  const seenFailed = new Set<string>();
+  let moreFailed = 0;
   let ignored = 0;
   let cut: string | null = null;
 
@@ -98,8 +102,11 @@ export function parseGoTestJson(bytes: Buffer): ParsedTests {
     if (name === null) {
       // A package that did not build decides nothing about a test, and it is worth naming.
       if (text(event.Action) === 'fail' && text(event.FailedBuild) !== null) {
-        const failed = text(event.FailedBuild) as string;
-        if (!failedPackages.includes(failed)) failedPackages.push(rawName(failed).name);
+        const failed = rawName(text(event.FailedBuild) as string).name;
+        if (seenFailed.has(failed)) continue;
+        seenFailed.add(failed);
+        if (failedPackages.length < MAX_FAILED_PACKAGES) failedPackages.push(failed);
+        else moreFailed += 1;
       }
       continue;
     }
@@ -142,6 +149,11 @@ export function parseGoTestJson(bytes: Buffer): ParsedTests {
   if (cut !== null) problems.push(cut);
   else if (tests.length === 0) problems.push('the report holds no test result');
   if (ignored > 0) problems.push(`${String(ignored)} line(s) of the report are not a test event and were skipped`);
+  if (moreFailed > 0) {
+    problems.push(
+      `${String(seenFailed.size)} packages did not build; the first ${String(MAX_FAILED_PACKAGES)} are named and ${String(moreFailed)} more were not kept`,
+    );
+  }
   if (pending.size > 0) {
     problems.push(
       `${String(pending.size)} test(s) the report started were never given a result, so they are not run`,

@@ -47,6 +47,9 @@ export const MAX_NAME_CHARS = 400;
  */
 export const MAX_RAW_NAME = 1024;
 
+/** The most packages a report may name as not built; the rest is counted, not kept. */
+export const MAX_FAILED_PACKAGES = 50;
+
 /** The deepest element nesting a report may use. */
 export const MAX_DEPTH = 64;
 

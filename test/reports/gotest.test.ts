@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parseGoTestJson } from '../../src/reports/gotest.ts';
 import { linkTests } from '../../src/reports/link.ts';
-import { MAX_TESTS } from '../../src/reports/types.ts';
+import { MAX_FAILED_PACKAGES, MAX_TESTS } from '../../src/reports/types.ts';
 
 const GO = fileURLToPath(new URL('../fixtures/reports/go-test.json', import.meta.url));
 
@@ -150,6 +150,21 @@ test('a report over the test bound keeps the first tests and says the rest was n
   const parsed = parse(lines.join('\n'));
   assert.equal(parsed.tests.length, MAX_TESTS);
   assert.match(parsed.problem ?? '', new RegExp(`more than ${String(MAX_TESTS)}`));
+});
+
+test('many packages that fail to build are collected in one pass and bounded', () => {
+  const lines: string[] = [];
+  for (let index = 0; index < 60_000; index += 1) {
+    lines.push(`{"Action":"fail","Package":"p${String(index)}","FailedBuild":"p${String(index)}"}`);
+  }
+  const report = lines.join('\n');
+  const started = Date.now();
+  const parsed = parseGoTestJson(Buffer.from(report, 'utf8'));
+  const took = Date.now() - started;
+  assert.ok(took < 1_500, `reading ${String(report.length)} bytes took ${String(took)} ms`);
+  assert.equal(parsed.failed_packages.length, MAX_FAILED_PACKAGES);
+  assert.equal(parsed.failed_packages[0], 'p0');
+  assert.match(parsed.problem ?? '', /60000 packages did not build; the first 50 are named and 59950 more were not kept/);
 });
 
 test('a report holding no event at all says it holds no test result', () => {
