@@ -244,7 +244,10 @@ export async function publishSubmission(deps: PublishDeps, subject: RunSubject):
     return { kind: 'push-failed', cause: pushed.cause };
   }
 
-  const facts = factsOf(deps.db, deps, subject.pr, subject.task);
+  // The row is read again: a submission or an adoption may have moved the pull request since the
+  // run was claimed, and what is written has to describe the row as it stands.
+  const pr = findManagedPr(deps.db, subject.pr.id) ?? subject.pr;
+  const facts = factsOf(deps.db, deps, pr, subject.task);
   const section = novaSection({
     outcome: 'queued',
     run: subject.run.id,
@@ -255,7 +258,7 @@ export async function publishSubmission(deps: PublishDeps, subject: RunSubject):
   const ensured = await ensurePull({
     db: deps.db,
     api: ready.api,
-    pr: subject.pr,
+    pr,
     body: composeBody(facts, section),
     section,
     title: `${subject.task.key}: ${subject.task.objective}`,

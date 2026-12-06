@@ -84,6 +84,8 @@ export interface PublishBox {
   readonly limiter: GitHubLimiter;
   readonly db: DatabaseSync;
   deps(overrides?: Partial<PublishDeps>): PublishDeps;
+  /** Reads the bare remote into the fake GitHub, as every request does before it is answered. */
+  sync(): void;
   /** Records the trust level of one target, as a target read would have. */
   trust(branch: string, level: 'L0' | 'L1', reason?: string): void;
   /** Claims a task, commits a file on its source branch, submits it and takes the run. */
@@ -173,6 +175,9 @@ export async function publishBox(): Promise<PublishBox> {
       now: () => new Date(clock.now()),
       ...overrides,
     }),
+    sync: () => {
+      refresh();
+    },
     trust: (branch, level, reason = 'classic protection requires nova/verify, is strict and cannot be bypassed') => {
       box.db
         .prepare(

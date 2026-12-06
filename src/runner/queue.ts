@@ -37,6 +37,7 @@ import { runVerification, type GateInputs, type RunResult, type RunnerRepo } fro
 import { abandonRun, finishRun, type FinishResult } from './evidence.ts';
 import type { CheckLimits } from './check.ts';
 import { WAIVABLE_GATES, waiverOf, waiverStateOf } from '../waivers/live.ts';
+import { publishOutcome, publishSubmission, publishVerifying, type PublishDeps, type RunSubject } from '../publish/publish.ts';
 
 /** Every state a run row can hold. */
 export type RunState = 'queued' | 'running' | 'done' | 'interrupted' | 'cancelled';
@@ -639,6 +640,11 @@ export interface RunPoolOptions {
   readonly graceMs?: number | undefined;
   readonly limits?: CheckLimits | undefined;
   readonly timeoutMs?: number | undefined;
+  /**
+   * Where the pull request steps go: the push, the pull request and its status. Absent in a
+   * service that was started without them, and the run then judges the change and nothing else.
+   */
+  readonly publish?: PublishDeps | undefined;
 }
 
 export interface RunPool {
@@ -709,6 +715,65 @@ export function createRunPool(options: RunPoolOptions): RunPool {
   };
 }
 
+/** The pull request a run is about, as the publish steps name it. */
+function subjectOf(claimed: ClaimedRun): RunSubject {
+  return { run: claimed.run, pr: claimed.pr, task: claimed.task };
+}
+
+/**
+ * Step 0 of a run: the push, the pull request and the status that says the run is queued.
+ *
+ * Nothing here may fail the run. A repository whose GitHub access is paused is not called at all,
+ * a call that cannot land is logged, and the verification goes ahead on what is already in the
+ * clone: a GitHub action that could not happen says nothing about the change (FR-702.5).
+ */
+async function publishBeforeRun(options: RunPoolOptions, claimed: ClaimedRun): Promise<RunSubject | null> {
+  const deps = options.publish;
+  if (deps === undefined) return null;
+  const subject = subjectOf(claimed);
+  try {
+    const published = await publishSubmission(deps, subject);
+    if (published.kind !== 'published') {
+      options.log.write({
+        level: published.kind === 'paused' || published.kind === 'unauthenticated' ? 'info' : 'warn',
+        event: 'pr.publish_skipped',
+        run: claimed.run.id,
+        kind: published.kind,
+        cause: 'cause' in published ? published.cause : '',
+      });
+      return null;
+    }
+    options.log.write({ level: 'info', event: 'pr.published', run: claimed.run.id, number: published.number });
+    const verifying = await publishVerifying(deps, subject);
+    if (verifying.kind === 'status' && verifying.result.kind === 'failed') {
+      options.log.write({ level: 'warn', event: 'pr.status_failed', run: claimed.run.id, cause: verifying.result.cause });
+    }
+    return subject;
+  } catch (error) {
+    options.log.write({ level: 'error', event: 'pr.publish_failed', run: claimed.run.id, cause: causeOf(error) });
+    return null;
+  }
+}
+
+/**
+ * The run is settled: the marked section and the status say what its gates came to.
+ *
+ * A status that could not be posted is logged and never thrown: the run's verdict is already
+ * written, and the next cycle tries the status again.
+ */
+async function publishAfterRun(options: RunPoolOptions, subject: RunSubject, claimed: ClaimedRun): Promise<void> {
+  const deps = options.publish;
+  if (deps === undefined) return;
+  try {
+    const settled = await publishOutcome(deps, subject);
+    if (settled.kind === 'status' && settled.result.kind === 'failed') {
+      options.log.write({ level: 'warn', event: 'pr.status_failed', run: claimed.run.id, cause: settled.result.cause });
+    }
+  } catch (error) {
+    options.log.write({ level: 'error', event: 'pr.settle_failed', run: claimed.run.id, cause: causeOf(error) });
+  }
+}
+
 /**
  * Settles a run the service could not finish: logged first, then put back in its own
  * transaction.
@@ -745,6 +810,7 @@ async function executeRun(
   abort: AbortSignal,
   claimed: ClaimedRun,
 ): Promise<void> {
+  const published = options.publish === undefined ? null : await publishBeforeRun(options, claimed);
   let result: RunResult | null = null;
   try {
     result = await runVerification(
@@ -791,6 +857,10 @@ async function executeRun(
     abandon(options, claimed, 'run.settle_failed', causeOf(error));
     signal.wake();
     return;
+  }
+
+  if (published !== null && (finished.kind === 'done' || finished.kind === 'blocked')) {
+    await publishAfterRun(options, published, claimed);
   }
 
   if (result.cleaned === false) {

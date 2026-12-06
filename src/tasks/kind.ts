@@ -18,7 +18,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
 import { matchRule } from '../config/rules.ts';
-import { internalError, refusedError } from '../core/errors.ts';
+import { conflictError, internalError, refusedError } from '../core/errors.ts';
 import type { CommittedDecision, DecisionEnv, DecisionKind, DecisionValues } from '../decisions/kinds.ts';
 import { TASK_APPROVE_KIND, TASK_CANCEL_KIND, TASK_UNBLOCK_KIND } from './names.ts';
 import { prUrlOf } from './read.ts';
@@ -124,7 +124,14 @@ export function cancelFacts(db: DatabaseSync, key: string, _input: DecisionValue
   };
 }
 
-/** Moves the task to CANCELLED through the state table, which records the transition. */
+/**
+ * Moves the task to CANCELLED through the state table, and ends whatever lease it held.
+ *
+ * A cancel is the owner's, so it is not the holder's to keep: the lease goes with it, and the
+ * agent holding it is refused by the usual check the next time it calls about the task. The
+ * pull request is closed outside this transaction — a decision may not reach the network — by
+ * the step that closes what a cancelled task left open.
+ */
 export function applyTaskCancel(db: DatabaseSync, decision: CommittedDecision, _env: DecisionEnv): void {
   transition(db, {
     key: decision.subject,
@@ -134,6 +141,20 @@ export function applyTaskCancel(db: DatabaseSync, decision: CommittedDecision, _
     route: decision.route,
     now: decision.at,
   });
+  const task = loadTask(db, decision.subject);
+  if (task.lease_id === null) return;
+  const ended = db
+    .prepare(
+      `UPDATE tasks SET prior_state = NULL, lease_id = NULL, lease_holder = NULL, lease_expires_at = NULL
+        WHERE id = ? AND lease_id = ?`,
+    )
+    .run(task.id, task.lease_id);
+  if (Number(ended.changes) !== 1) {
+    throw conflictError(
+      `The lease on ${task.key} changed while the cancel was being recorded.`,
+      'Prepare the cancel again from the task as it stands.',
+    );
+  }
 }
 
 /** Everything the owner is shown before unblocking a task. */
