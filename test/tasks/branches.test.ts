@@ -3,9 +3,10 @@ import { test } from 'node:test';
 import { taskSandbox } from './helpers.ts';
 
 /**
- * A task's source branch is its own: the branches a change reaches through a pull request are not
- * a task's to work on, and a branch another live task has published belongs to that task until it
- * is done. These are the refusals at create; the push step asks again.
+ * A task may work on any branch but the one the repo reads from or one the approved config
+ * protects. Nothing else closes a source: a branch a rule merges into, the branch of another live
+ * task, and the branch a live task merges into are all branches a task may name, and several live
+ * tasks may share one source branch. These are the refusals at create; the push step asks again.
  */
 
 /** The rows a source branch may not be, read from what the store and the approved rules say. */
@@ -29,12 +30,13 @@ test('a source branch that is the branch the remote reads from is refused at cre
   }
 });
 
-test('a source branch that a rule merges into is refused at create', async () => {
+test('a source branch the approved nova.yaml protects is refused at create, naming the glob and the file', async () => {
   const box = taskSandbox();
   try {
-    box.approveConfig({ rules: [{ source: ['feature/*'], target: ['release/1'], merger: 'owner', profile: 'standard' }] });
+    box.approveConfig({ protected_sources: ['release/*'] });
     await assert.rejects(box.create({ source: 'release/1', target: 'main' }), (error: Error) => {
-      assert.match(error.message, /--source release\/1 matches the target of rule 1 of the approved nova\.yaml\./);
+      assert.match(error.message, /--source release\/1 matches the protected source "release\/\*" of the approved nova\.yaml\./);
+      assert.match(String((error as { hint?: string }).hint), /protected_sources in nova\.yaml/);
       return true;
     });
     assert.equal(taskCount(box), 0, 'no task row was written for it');
@@ -43,72 +45,63 @@ test('a source branch that a rule merges into is refused at create', async () =>
   }
 });
 
-test('a source branch that a live task merges into is refused, and free once that task is done', async () => {
+test('a config that protects no source beyond the default branch refuses nothing else', async () => {
   const box = taskSandbox();
   try {
-    const first = await box.create({ source: 'feature/two', target: 'feature/one' });
-    await assert.rejects(box.create({ source: 'feature/one', target: 'main' }), (error: Error) => {
-      assert.match(error.message, new RegExp(`--source feature/one is the target of the live task ${first.key}\\.`));
-      return true;
-    });
-    assert.equal(taskCount(box), 1, 'only the first task exists');
-
-    // The same branch is nobody's once the task that merged into it is done.
-    box.db.prepare("UPDATE tasks SET state = 'COMPLETED' WHERE key = ?").run(first.key);
-    const second = await box.create({ source: 'feature/one', target: 'main' });
-    assert.equal(second.source, 'feature/one');
+    const made = await box.create({ source: 'release/1', target: 'main' });
+    assert.equal(made.source, 'release/1');
   } finally {
     box.close();
   }
 });
 
-test('a source branch a live task already works on is refused at create, and free once it is cancelled', async () => {
+test('a source branch that a rule merges into is a branch a task may work on', async () => {
   const box = taskSandbox();
   try {
-    const first = await box.create({ source: 'feature/three', target: 'main' });
-    await assert.rejects(box.create({ source: 'feature/three', target: 'main' }), (error: Error) => {
-      assert.match(error.message, new RegExp(`--source feature/three is the source branch of the live task ${first.key}\\.`));
-      return true;
-    });
-    assert.equal(taskCount(box), 1, 'only the first task exists');
-
-    box.db.prepare("UPDATE tasks SET state = 'CANCELLED' WHERE key = ?").run(first.key);
-    const second = await box.create({ source: 'feature/three', target: 'main' });
-    assert.equal(second.source, 'feature/three');
+    box.approveConfig({ rules: [{ source: ['feature/*'], target: ['release/1'], merger: 'owner', profile: 'standard' }] });
+    const made = await box.create({ source: 'release/1', target: 'main' });
+    assert.equal(made.source, 'release/1');
   } finally {
     box.close();
   }
 });
 
-test('a target that is the branch a live task works on is refused at create', async () => {
+test('a target that is the branch a live task works on is a target a task may name', async () => {
   const box = taskSandbox();
   try {
     const live = await box.create({ source: 'feature/one', target: 'main' });
-    await assert.rejects(box.create({ source: 'feature/two', target: 'feature/one' }), (error: Error) => {
-      assert.match(error.message, new RegExp(`--target feature/one is the source branch of the live task ${live.key}\\.`));
-      return true;
-    });
-    assert.equal(taskCount(box), 1, 'only the live task exists');
-
-    // The branch is a place to land again once that task is done.
-    box.db.prepare("UPDATE tasks SET state = 'CANCELLED' WHERE key = ?").run(live.key);
     const second = await box.create({ source: 'feature/two', target: 'feature/one' });
     assert.equal(second.target, 'feature/one');
+    assert.equal(live.source, 'feature/one', 'the live task still works where it did');
   } finally {
     box.close();
   }
 });
 
-test('two creates of one source branch at once cannot both take it', async () => {
+test('two tasks on one source branch are both created', async () => {
+  const box = taskSandbox();
+  try {
+    const first = await box.create({ source: 'feature/shared', target: 'main' });
+    const second = await box.create({ source: 'feature/shared', target: 'main' });
+    assert.notEqual(first.key, second.key);
+    assert.equal(second.source, 'feature/shared');
+    assert.equal(taskCount(box), 2, 'both tasks are there');
+  } finally {
+    box.close();
+  }
+});
+
+test('two creates of one source branch at once both succeed', async () => {
   const box = taskSandbox();
   try {
     const at = { source: 'feature/two', target: 'main' };
     const settled = await Promise.allSettled([box.create(at), box.create(at)]);
-    const taken = settled.filter((result) => result.status === 'fulfilled');
-    assert.equal(taken.length, 1, `creates that passed: ${JSON.stringify(settled.map((result) => (result.status === 'fulfilled' ? result.value.key : String(result.reason))))}`);
-    assert.equal(taskCount(box), 1, 'one task row, so the branch was taken once');
-    const refused = settled.find((result) => result.status === 'rejected');
-    assert.match(String((refused as PromiseRejectedResult).reason), /--source feature\/two is the source branch of the live task/);
+    assert.deepEqual(
+      settled.map((result) => result.status),
+      ['fulfilled', 'fulfilled'],
+      `refused: ${JSON.stringify(settled.map((result) => (result.status === 'fulfilled' ? result.value.key : String(result.reason))))}`,
+    );
+    assert.equal(taskCount(box), 2, 'one task row each');
   } finally {
     box.close();
   }

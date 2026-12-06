@@ -302,8 +302,8 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
     commit: subject.run.head,
     now,
     taskId: live.pr.task_id,
-    // The approved rules say which branches are shared, so the push step reads them: a branch a
-    // rule merges into is never a branch a task pushes its own commit to.
+    // The approved config says which branches no task may work on, so the push step reads it: a
+    // branch the owner protected is never a branch a task pushes its own commit to.
     decisions: { blobs: deps.blobs ?? createBlobStore(deps.layout.blobs) } satisfies DecisionEnv,
     env: deps.env,
     ...(deps.signal === undefined ? {} : { signal: deps.signal }),

@@ -4,9 +4,9 @@
  * A task names a repo (and so its project), an objective, requirement ids or a maintenance
  * reason, a source branch, a target branch, and optionally the tasks it depends on and the
  * paths it may touch. Everything is checked before the row exists: an unknown project, repo or
- * requirement id, a source branch no task may work on, a target branch the remote does not have
- * or one a live task works on, and an allowed path outside the profile the repo's own rule names
- * are all refused with the field named, so a task that is written is one that can later run.
+ * requirement id, a source branch no task may work on, a target branch the remote does not have,
+ * and an allowed path outside the profile the repo's own rule names are all refused with the field
+ * named, so a task that is written is one that can later run.
  *
  * A task starts PROPOSED and moves to READY by itself when it cites only approved requirement
  * ids and every dependency has completed; a maintenance reason waits for the owner's approval.
@@ -32,7 +32,7 @@ import type { ProjectRow, RepoRow } from '../registry/types.ts';
 import { approvedRequirementIds } from '../specs/approved.ts';
 import { globBudget, pathGlobContains } from '../specs/paths.ts';
 import { withTx } from '../store/db.ts';
-import { branchTaken, targetTaken } from './branches.ts';
+import { branchTaken } from './branches.ts';
 import { ulid } from '../store/id.ts';
 import { appendTransitionEvent, settleReady, type TransitionBy } from './states.ts';
 import { findTask, loadTask, type TaskRow } from './store.ts';
@@ -242,28 +242,27 @@ function assertBeforeDeadline(deadline: number | undefined): void {
 }
 
 /**
- * A source or target branch the task may not have, refused with the field that is wrong.
+ * A source branch the task may not have, refused with the field that is wrong.
  *
- * The source is the task's own, so it may not be a branch work lands in or a branch another live
- * task works on; the target is where work lands, so it may not be a branch a live task works on.
- * The default branch is read here rather than stored, so the first call — before the remote is
- * read — refuses what the store and the approved rules already say, and the second, once the
- * branch list is in, refuses the branch the repo reads from as well.
+ * A task works on a branch of its own, and the branches it may not work on are the repo's default
+ * branch and the ones the approved config protects. The default branch is read here rather than
+ * stored, so the first call — before the remote is read — refuses what the approved rules already
+ * say, and the second, once the branch list is in, refuses the branch the repo reads from as well.
+ *
+ * Nothing else is refused: a target is not compared with any source, so two tasks may work on one
+ * branch and a task may merge into the branch another live task works on.
  */
-function refuseTakenBranches(
+function refuseTakenSource(
   db: DatabaseSync,
-  check: { readonly repoId: string; readonly source: string; readonly target: string; readonly config?: Config | undefined; readonly defaultBranch?: string | null },
+  check: { readonly repoId: string; readonly source: string; readonly config?: Config | undefined; readonly defaultBranch?: string | null },
 ): void {
   const source = branchTaken(db, {
     repoId: check.repoId,
     branch: check.source,
     ...(check.config === undefined ? {} : { config: check.config }),
     defaultBranch: check.defaultBranch ?? null,
-    step: 'create',
   });
   if (source !== null) throw refusedError(`--source ${check.source} ${source.cause}.`, source.hint);
-  const target = targetTaken(db, check.repoId, check.target);
-  if (target !== null) throw refusedError(`--target ${check.target} ${target.cause}.`, target.hint);
 }
 
 /** The repo and project the task hangs from, with the field named when either is unknown. */
@@ -430,15 +429,14 @@ export async function createTask(db: DatabaseSync, input: CreateTaskInput): Prom
   const binds = approvedConfig(db, input.env, repo.id);
   checkAllowedPaths(binds, repo, project, source, target, allowedPaths);
 
-  // A branch that is the target of a live task or of a rule is shared: it is where work lands,
-  // never where it is made, and a branch a live task works on is not a place to land either.
-  // The store and the approved rules answer without the remote, so what can never be a task's
-  // own is refused before anything is fetched.
-  const wanted = { repoId: repo.id, source, target, ...(binds === undefined ? {} : { config: binds.config }) };
-  refuseTakenBranches(db, wanted);
+  // A source branch that is the repo's default branch or one the approved config protects is
+  // never a task's own. The approved rules answer without the remote, so what can never be a
+  // task's own is refused before anything is fetched.
+  const wanted = { repoId: repo.id, source, ...(binds === undefined ? {} : { config: binds.config }) };
+  refuseTakenSource(db, wanted);
 
   const heads = await remoteHeads(repo, input.git);
-  refuseTakenBranches(db, { ...wanted, defaultBranch: heads.defaultBranch });
+  refuseTakenSource(db, { ...wanted, defaultBranch: heads.defaultBranch });
   // The read that reaches the remote is the only wait before the write; a caller that has
   // given up by now must not see a task appear afterwards.
   assertBeforeDeadline(input.deadline);
@@ -454,9 +452,6 @@ export async function createTask(db: DatabaseSync, input: CreateTaskInput): Prom
 
   return withTx(db, (tx) => {
     assertBeforeDeadline(input.deadline);
-    // A create that ran while this one read the remote may have taken the branch since: the store
-    // answers again here, in the same turn as the insert, so two tasks cannot both take it.
-    refuseTakenBranches(tx, { ...wanted, defaultBranch: heads.defaultBranch });
     const key = nextKey(tx, project);
     const at = now.toISOString();
     const id = ulid(now.getTime());
