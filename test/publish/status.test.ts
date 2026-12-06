@@ -209,3 +209,99 @@ test('FR-603.1 two publishes of one pull request at once take turns: one pull re
     }
   }
 });
+
+test('FR-603.1 a status whose post failed is posted again once GitHub answers, and the row says so', async () => {
+  const box = await publishBox();
+  try {
+    const work = await box.work();
+    assert.equal((await publishSubmission(box.deps(), work.claimed)).kind, 'published');
+    const before = statusesOf(box, work.commit).length;
+
+    // Every attempt of one call is refused, so the row records an attempt that never landed.
+    box.fake.fail({ match: '/statuses/', status: 503, times: 6 });
+    const failed = await publishVerifying(box.deps(), work.claimed);
+    assert.equal(failed.kind === 'status' ? failed.result.kind : '', 'failed');
+    const rows = box.db.prepare('SELECT outcome FROM statuses WHERE sha = ? ORDER BY rowid').all(work.commit) as Array<
+      Record<string, unknown>
+    >;
+    assert.equal(rows.at(-1)?.['outcome'], 'failed');
+    const refusedCalls = box.fake.requests.filter((request) => request.path.includes('/statuses/')).length;
+
+    // GitHub answers again: the same state must be posted, not remembered as done.
+    const again = await publishVerifying(box.deps(), work.claimed);
+    assert.equal(again.kind === 'status' ? again.result.kind : '', 'posted', JSON.stringify(again));
+    assert.ok(
+      box.fake.requests.filter((request) => request.path.includes('/statuses/')).length > refusedCalls,
+      'a second POST reached GitHub',
+    );
+    assert.equal(statusesOf(box, work.commit).length, before + 1, 'the head carries the status once');
+
+    const after = box.db.prepare('SELECT outcome FROM statuses WHERE sha = ? ORDER BY rowid').all(work.commit) as Array<
+      Record<string, unknown>
+    >;
+    assert.equal(after.at(-1)?.['outcome'], 'posted');
+    assert.equal(
+      after.filter((row) => row['outcome'] !== 'posted').length,
+      0,
+      'the row of the failed attempt was taken over rather than left behind',
+    );
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-603.1 a row a crash left as an intent is posted again and reused, not duplicated', async () => {
+  const box = await publishBox();
+  try {
+    const work = await box.work();
+    assert.equal((await publishSubmission(box.deps(), work.claimed)).kind, 'published');
+    const callsBefore = box.fake.requests.filter((request) => request.path.includes('/statuses/')).length;
+
+    // The process died between writing the row and the POST reaching GitHub: the row is an
+    // intent and nothing was said there. A stub that dies where the network would is the crash.
+    const dying = {
+      account: 'octocat',
+      listPulls: () => Promise.reject(new Error('the process died')),
+      createPull: () => Promise.reject(new Error('the process died')),
+      getPull: () => Promise.reject(new Error('the process died')),
+      patchPull: () => Promise.reject(new Error('the process died')),
+      listStatuses: () => Promise.reject(new Error('the process died')),
+      postStatus: () => Promise.reject(new Error('the process died')),
+    };
+    await assert.rejects(
+      postVerifyStatus({
+        db: box.db,
+        api: dying,
+        repoId: box.box.repoId,
+        sha: work.commit,
+        state: 'needs_approval',
+        trust: 'L1',
+        now: new Date(box.clock.now()),
+      }),
+    );
+    const held = box.db.prepare('SELECT outcome FROM statuses WHERE sha = ? ORDER BY rowid').all(work.commit) as Array<
+      Record<string, unknown>
+    >;
+    assert.equal(held.at(-1)?.['outcome'], 'intent');
+
+    const posted = await postVerifyStatus({
+      db: box.db,
+      api: createGitHubApi({ env: box.env, accounts: box.accounts, account: 'octocat', repo: { owner: 'acme', name: 'app' }, limiter: box.limiter, clock: box.clock }),
+      repoId: box.box.repoId,
+      sha: work.commit,
+      state: 'needs_approval',
+      trust: 'L1',
+      now: new Date(box.clock.now()),
+    });
+    assert.equal(posted.kind, 'posted', JSON.stringify(posted));
+    assert.ok(box.fake.requests.filter((request) => request.path.includes('/statuses/')).length > callsBefore);
+
+    const rows = box.db.prepare('SELECT outcome FROM statuses WHERE sha = ? ORDER BY rowid').all(work.commit) as Array<
+      Record<string, unknown>
+    >;
+    assert.equal(rows.filter((row) => row['outcome'] === 'intent').length, 0, 'no intent row is left behind');
+    assert.equal(rows.at(-1)?.['outcome'], 'posted');
+  } finally {
+    await box.close();
+  }
+});

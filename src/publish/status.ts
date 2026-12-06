@@ -10,6 +10,11 @@
  * alone is not a change: an event that landed after the last status says nothing about the run,
  * and posting again for it would spend the repository's budget on a line nobody reads twice.
  * Every attempt is a `statuses` row, so the same head is not posted twice across a restart.
+ *
+ * Only a row GitHub accepted counts as posted. A row that records an attempt which never landed —
+ * a refused POST, or an intent a crash left behind before the request went out — is taken over by
+ * the next attempt at the same status: it is updated in place, so a head that keeps failing holds
+ * one row per status rather than a pile of them, and no failure can be mistaken for a posting.
  */
 import type { DatabaseSync } from 'node:sqlite';
 import type { TrustLevel } from '../github/protection.ts';
@@ -44,7 +49,8 @@ export interface StatusRequest {
  * The newest status this repository posted on one commit, or undefined when it posted none.
  *
  * The table holds Nova's own `nova/verify` posts and nothing else, so one commit's row is the
- * whole story of what a person saw there.
+ * whole story of what a person saw there. Only a row GitHub accepted is a posting: an attempt
+ * that failed, or one a crash cut short, said nothing on the pull request.
  */
 function lastPosted(
   db: DatabaseSync,
@@ -54,11 +60,47 @@ function lastPosted(
   const row = db
     .prepare(
       `SELECT state, description FROM statuses
-        WHERE repo_id = ? AND sha = ?
+        WHERE repo_id = ? AND sha = ? AND outcome = 'posted'
         ORDER BY created_at DESC, rowid DESC LIMIT 1`,
     )
     .get(repoId, sha) as Record<string, unknown> | undefined;
   return row === undefined ? undefined : { state: String(row['state']), description: String(row['description']) };
+}
+
+/**
+ * The row a retry takes over: an attempt for this same status that never landed on GitHub.
+ *
+ * A failed row and an intent row are both attempts with nothing on the pull request to show for
+ * them, so the next attempt at the same state and text writes into the newest of them instead of
+ * leaving it behind. An attempt for another status stays as it is: it is the record of a different
+ * thing having been tried.
+ */
+function retakeable(db: DatabaseSync, repoId: string, sha: string, state: string, text: string): string | undefined {
+  const rows = db
+    .prepare(
+      `SELECT id, state, description FROM statuses
+        WHERE repo_id = ? AND sha = ? AND outcome != 'posted'
+        ORDER BY created_at DESC, rowid DESC`,
+    )
+    .all(repoId, sha) as Array<Record<string, unknown>>;
+  for (const row of rows) {
+    if (String(row['state']) !== state) continue;
+    if (textBeforeAnchor(String(row['description'])) !== text) continue;
+    return String(row['id']);
+  }
+  return undefined;
+}
+
+/** Takes a row over for one more attempt, so the failed attempt and the retry are one row. */
+function retake(
+  db: DatabaseSync,
+  id: string,
+  input: { readonly state: string; readonly description: string; readonly seq: number; readonly hash: string; readonly now: Date },
+): void {
+  db.prepare(
+    `UPDATE statuses SET state = ?, description = ?, chain_seq = ?, chain_hash = ?, github_id = NULL,
+                        outcome = 'intent', created_at = ? WHERE id = ?`,
+  ).run(input.state, input.description, input.seq, input.hash, input.now.toISOString(), id);
 }
 
 /** The newest event of the chain, which is what the anchor names. */
@@ -106,22 +148,21 @@ async function decideAndPost(request: StatusRequest): Promise<StatusResult> {
   const description = descriptionOf({ trust: request.trust, start: word.start, seq: head.seq, hash: head.hash });
   const context = request.context ?? VERIFY_CONTEXT;
 
+  const text = textBeforeAnchor(description);
   const previous = lastPosted(request.db, request.repoId, request.sha);
-  if (previous !== undefined) {
-    const sameState = previous.state === word.state;
-    const sameText = textBeforeAnchor(previous.description) === textBeforeAnchor(description);
-    if (sameState && sameText) return { kind: 'unchanged', description };
+  if (previous !== undefined && previous.state === word.state && textBeforeAnchor(previous.description) === text) {
+    return { kind: 'unchanged', description };
   }
 
-  const id = insert(request.db, {
-    repoId: request.repoId,
-    sha: request.sha,
-    state: word.state,
-    description,
-    seq: head.seq,
-    hash: head.hash,
-    now: request.now,
-  });
+  const held = retakeable(request.db, request.repoId, request.sha, word.state, text);
+  const record = { state: word.state, description, seq: head.seq, hash: head.hash, now: request.now };
+  let id: string;
+  if (held === undefined) {
+    id = insert(request.db, { repoId: request.repoId, sha: request.sha, ...record });
+  } else {
+    retake(request.db, held, record);
+    id = held;
+  }
 
   const posted = await request.api.postStatus(request.sha, { state: word.state, context, description });
   if (!posted.ok) {
