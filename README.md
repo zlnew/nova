@@ -359,7 +359,10 @@ config moved while it ran drops its outcome instead of moving a task it no longe
 and a run that could not reach a merge result returns its task to SUBMITTED with nothing
 recorded, so the next cycle or the next start tries again. A stopping service cancels the run
 it is on and puts it back in the queue with no evidence; a run still marked running at the next
-start is settled the same way.
+start is settled the same way. A run the service cannot finish — its own work throws, or the
+write that would record the verdict does — is marked interrupted in a transaction of its own
+and its task returns to SUBMITTED, with the problem logged; a store that cannot even record
+that leaves the row for the next start's recovery.
 
 `nova_status` reports the state, the failure count and, when the last run failed, one summary
 per failing gate read from that run's evidence. The next claim's package carries the same

@@ -34,7 +34,7 @@ import type { ServiceLogger } from '../service/log.ts';
 import { transition } from '../tasks/states.ts';
 import { findTaskById, type TaskRow } from '../tasks/store.ts';
 import { runVerification, type RunResult, type RunnerRepo } from './run.ts';
-import { finishRun, type FinishResult } from './evidence.ts';
+import { abandonRun, finishRun, type FinishResult } from './evidence.ts';
 import type { CheckLimits } from './check.ts';
 
 /** Every state a run row can hold. */
@@ -518,6 +518,30 @@ export function createRunPool(options: RunPoolOptions): RunPool {
 }
 
 /**
+ * Settles a run the service could not finish: logged first, then put back in its own
+ * transaction.
+ *
+ * A run that threw before its verdict was written would otherwise stay marked running, and its
+ * task with it: the task would sit in VERIFYING and no later run of that pull request could be
+ * claimed until a restart. The fallback is deliberately separate, and it is not allowed to
+ * throw in turn — a store that cannot even record that gets one more log line and the
+ * restart's recovery settles the row.
+ */
+function abandon(options: RunPoolOptions, claimed: ClaimedRun, event: string, cause: string): void {
+  options.log.write({ level: 'error', event, run: claimed.run.id, cause });
+  try {
+    abandonRun(options.db, { run_id: claimed.run.id, cause, now: readNowOf(options) });
+  } catch (error) {
+    options.log.write({ level: 'error', event: 'run.abandon_failed', run: claimed.run.id, cause: causeOf(error) });
+  }
+}
+
+/** The pool's clock, without the pool's state. */
+function readNowOf(options: RunPoolOptions): Date {
+  return options.now?.() ?? new Date();
+}
+
+/**
  * Runs one claimed run and settles it.
  *
  * The verdict is written by `finishRun` in one transaction; nothing before it writes evidence,
@@ -553,7 +577,8 @@ async function executeRun(
       },
     );
   } catch (error) {
-    options.log.write({ level: 'error', event: 'run.failed', run: claimed.run.id, cause: causeOf(error) });
+    abandon(options, claimed, 'run.failed', causeOf(error));
+    signal.wake();
     return;
   }
 
@@ -569,7 +594,7 @@ async function executeRun(
       aborted: abort.aborted,
     });
   } catch (error) {
-    options.log.write({ level: 'error', event: 'run.settle_failed', run: claimed.run.id, cause: causeOf(error) });
+    abandon(options, claimed, 'run.settle_failed', causeOf(error));
     signal.wake();
     return;
   }

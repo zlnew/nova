@@ -453,6 +453,36 @@ function interrupt(
   });
 }
 
+export interface AbandonInput {
+  readonly run_id: string;
+  /** Why the service could not finish the run, kept as one line. */
+  readonly cause: string;
+  readonly now: Date;
+}
+
+/**
+ * Settles a running run the service could not finish, as a last resort.
+ *
+ * A run that threw before its verdict was written judged nothing, so it becomes interrupted and
+ * its task goes back to SUBMITTED: nothing was decided, and the next cycle may try again. It
+ * stands alone in its own transaction, because the reason it is called is that the caller's own
+ * transaction did not commit. It answers whether the run was still running and is now settled.
+ */
+export function abandonRun(db: DatabaseSync, input: AbandonInput): boolean {
+  return withTx(db, (tx) => {
+    const run = findRun(tx, input.run_id);
+    if (run === undefined || run.state !== 'running') return false;
+    const pr = findManagedPr(tx, run.pr_id);
+    if (pr === undefined) {
+      tx.prepare("UPDATE runs SET state = 'interrupted' WHERE id = ? AND state = 'running'").run(run.id);
+      return true;
+    }
+    const task = pr.task_id === null ? undefined : findTaskById(tx, pr.task_id);
+    interrupt(tx, run, task, pr, input.cause, input.now);
+    return true;
+  });
+}
+
 /** One gate of a task's last failed run, as the task status and the package report it. */
 export interface FailureGate {
   readonly gate: string;
