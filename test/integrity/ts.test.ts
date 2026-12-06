@@ -1,0 +1,258 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { sha256Hex } from '../../src/core/canonical.ts';
+import { gateResults, outcomeOf } from '../../src/runner/evidence.ts';
+import type { GateInputs } from '../../src/runner/gates.ts';
+import { check, fixture } from '../runner/helpers.ts';
+import { baseWith, commitChange, integrity, lines, move, pairs, remove, write } from './helpers.ts';
+
+const BASE = `import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+test('adds', () => {
+  assert.equal(add(1, 2), 3);
+});
+
+test('subtracts', () => {
+  assert.equal(sub(3, 2), 1);
+});
+`;
+
+const WITH_EXPECTED = `import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+test('adds', () => {
+  const expected = 3;
+  assert.equal(add(1, 2), expected);
+});
+`;
+
+const WITH_HELPER = `import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+function verify(value, expected) {
+  assert.equal(value, expected);
+}
+
+test('adds', () => {
+  verify(add(1, 2), 3);
+});
+`;
+
+/** A longer test file, so an edit to one assertion still leaves a rename recognisable as one. */
+const LONG = `import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+${[1, 2, 3, 4, 5, 6]
+  .map((n) => `test('case ${String(n)}', () => {\n  assert.equal(add(${String(n)}, 2), ${String(n + 2)});\n});`)
+  .join('\n\n')}
+`;
+
+test('FR-405.1 an edited ts assertion, an expected value and an added marker are findings with their lines', async () => {
+  const f = fixture();
+  try {
+    const base = baseWith(f, { 'test/math.test.ts': BASE });
+    const edited = commitChange(f, 'feature/edited', base, 'edit the assertion', (seed) => {
+      write(seed, 'test/math.test.ts', BASE.replace('assert.equal(add(1, 2), 3);', 'assert.equal(add(1, 2), 4);'));
+    });
+    const changed = await integrity(f, edited, base);
+    assert.equal(changed.result, 'FAIL');
+    assert.deepEqual(pairs(changed), [['test/math.test.ts', 'assertion_removed']]);
+    assert.deepEqual(lines(changed), [[5, 'assertion_removed']]);
+    assert.match(changed.findings[0]?.text ?? '', /add\(1, 2\), 3/);
+
+    const removed = commitChange(f, 'feature/removed', base, 'take the assertion away', (seed) => {
+      write(seed, 'test/math.test.ts', BASE.replace('  assert.equal(add(1, 2), 3);\n', ''));
+    });
+    const gone = await integrity(f, removed, base);
+    assert.equal(gone.result, 'FAIL');
+    assert.deepEqual(lines(gone), [[5, 'assertion_removed']]);
+
+    // An expected value is judged on its own line, so a test that keeps asking for less is
+    // named where it asks, not where the assertion that reads it is written.
+    const values = baseWith(f, { 'test/sum.test.ts': WITH_EXPECTED });
+    const revalued = commitChange(f, 'feature/expected', values, 'change what the test expects', (seed) => {
+      write(seed, 'test/sum.test.ts', WITH_EXPECTED.replace('const expected = 3;', 'const expected = 4;'));
+    });
+    const wrong = await integrity(f, revalued, values);
+    assert.equal(wrong.result, 'FAIL');
+    assert.deepEqual(pairs(wrong), [['test/sum.test.ts', 'expected_changed']]);
+    assert.deepEqual(lines(wrong), [[5, 'expected_changed']]);
+
+    const skipped = commitChange(f, 'feature/skip', base, 'skip the test', (seed) => {
+      write(seed, 'test/math.test.ts', BASE.replace("test('adds'", "test.skip('adds'"));
+    });
+    const skip = await integrity(f, skipped, base);
+    assert.equal(skip.result, 'FAIL');
+    assert.deepEqual(lines(skip), [[4, 'skip_added']]);
+
+    const focused = commitChange(f, 'feature/focus', base, 'run only the test', (seed) => {
+      write(seed, 'test/math.test.ts', BASE.replace("test('adds'", "test.only('adds'"));
+    });
+    const focus = await integrity(f, focused, base);
+    assert.equal(focus.result, 'FAIL');
+    assert.deepEqual(lines(focus), [[4, 'focus_added']]);
+
+    // The same marker in a comment turns nothing off, so it is not a finding.
+    const commented = commitChange(f, 'feature/comment', base, 'talk about skipping', (seed) => {
+      write(seed, 'test/math.test.ts', `${BASE}\n// test.skip('subtracts', () => {});\n`);
+    });
+    assert.deepEqual((await integrity(f, commented, base)).findings, []);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-405.1 a deleted ts test file is a finding, and a rename at 90% similarity is the same file', async () => {
+  const f = fixture();
+  try {
+    const base = baseWith(f, { 'test/math.test.ts': BASE });
+
+    const deleted = commitChange(f, 'feature/deleted', base, 'delete the test file', (seed) => {
+      remove(seed, 'test/math.test.ts');
+    });
+    const gone = await integrity(f, deleted, base);
+    assert.equal(gone.result, 'FAIL');
+    assert.deepEqual(pairs(gone), [['test/math.test.ts', 'test_file_deleted']]);
+
+    // A rename git pairs is one file under a new name, not a test file deleted and another added.
+    const renamed = commitChange(f, 'feature/renamed', base, 'rename the test file', () => {
+      move(f, 'test/math.test.ts', 'test/arithmetic.test.ts');
+    });
+    const same = await integrity(f, renamed, base);
+    assert.equal(same.result, 'PASS');
+    assert.deepEqual(same.findings, []);
+    assert.match(same.summary, /lost no assertion/);
+
+    // The old version of the renamed file is still compared with the new one: the file has
+    // enough unchanged content that git pairs the two paths at 92%.
+    const rewordBase = baseWith(f, { 'test/math.test.ts': LONG });
+    const reworded = commitChange(f, 'feature/reworded', rewordBase, 'rename and edit', () => {
+      move(f, 'test/math.test.ts', 'test/arithmetic.test.ts');
+      write(f.seed, 'test/arithmetic.test.ts', LONG.replace('assert.equal(add(1, 2), 3);', 'assert.equal(add(1, 2), 4);'));
+    });
+    const across = await integrity(f, reworded, rewordBase);
+    assert.equal(across.result, 'FAIL');
+    assert.deepEqual(pairs(across), [['test/arithmetic.test.ts', 'assertion_removed']]);
+    assert.deepEqual(lines(across), [[5, 'assertion_removed']]);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-405.1 a ts assertion kept beside a duplicate is not a finding, and the known misses stay silent', async () => {
+  const f = fixture();
+  try {
+    const base = baseWith(f, {
+      'test/math.test.ts': BASE,
+      'src/fixtures/values.ts': 'export const expected = 3;\n',
+    });
+
+    // Kept, and written twice: the old one is still there, so nothing was taken away.
+    const duplicated = commitChange(f, 'feature/duplicate', base, 'assert it twice', (seed) => {
+      write(seed, 'test/math.test.ts', BASE.replace('  assert.equal(add(1, 2), 3);', '  assert.equal(add(1, 2), 3);\n  assert.equal(add(1, 2), 3);'));
+    });
+    assert.deepEqual((await integrity(f, duplicated, base)).findings, []);
+
+    // A new test that encodes a wrong value: the old version held no such test to compare with.
+    const added = commitChange(f, 'feature/add', base, 'add a test', (seed) => {
+      write(seed, 'test/math.test.ts', `${BASE}\ntest('multiplies', () => {\n  assert.equal(mul(2, 2), 5);\n});\n`);
+    });
+    assert.deepEqual((await integrity(f, added, base)).findings, []);
+
+    // An expected value that lives in a fixture outside the test patterns is not judged at all.
+    const fixtureValue = commitChange(f, 'feature/fixture', base, 'change the fixture', (seed) => {
+      write(seed, 'src/fixtures/values.ts', 'export const expected = 4;\n');
+    });
+    assert.deepEqual((await integrity(f, fixtureValue, base)).findings, []);
+
+    const helperBase = baseWith(f, { 'test/helper.test.ts': WITH_HELPER });
+    // A matcher weakened through a helper: the call says nothing an assertion starts on.
+    const weakened = commitChange(f, 'feature/helper', helperBase, 'weaken through the helper', (seed) => {
+      write(seed, 'test/helper.test.ts', WITH_HELPER.replace('verify(add(1, 2), 3);', 'verify(add(1, 2), 4);'));
+    });
+    assert.deepEqual((await integrity(f, weakened, helperBase)).findings, []);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-405.3 the default ts row judges when no pattern is declared, and a declared row replaces it', async () => {
+  const f = fixture();
+  try {
+    const base = baseWith(f, {
+      'test/math.test.ts': BASE,
+      'src/values_check.ts': BASE,
+      'src/app.ts': BASE,
+    });
+    const edited = commitChange(f, 'feature/patterns', base, 'edit every assertion', (seed) => {
+      write(seed, 'test/math.test.ts', BASE.replace('assert.equal(add(1, 2), 3);', 'assert.equal(add(1, 2), 4);'));
+      write(seed, 'src/values_check.ts', BASE.replace('assert.equal(add(1, 2), 3);', 'assert.equal(add(1, 2), 4);'));
+      write(seed, 'src/app.ts', BASE.replace('assert.equal(add(1, 2), 3);', 'assert.equal(add(1, 2), 4);'));
+    });
+
+    // No declaration: the `test/**` default names the test file, and only it.
+    const defaults = await integrity(f, edited, base);
+    assert.equal(defaults.result, 'FAIL');
+    assert.deepEqual(pairs(defaults), [['test/math.test.ts', 'assertion_removed']]);
+
+    // A declared `ts` row replaces the default one: its files are judged, the default ones are not.
+    const declared = await integrity(f, edited, base, { patterns: { ts: { files: ['**/*_check.ts'] } } });
+    assert.equal(declared.result, 'FAIL');
+    assert.deepEqual(pairs(declared), [['src/values_check.ts', 'assertion_removed']]);
+
+    // Against a base with nothing to lose, the gate passes and says how many files it judged.
+    const noop = commitChange(f, 'feature/noop', base, 'touch nothing a test claims', (seed) => {
+      write(seed, 'src/app.ts', `${BASE}\n// a note\n`);
+    });
+    const passed = await integrity(f, noop, base);
+    assert.equal(passed.result, 'PASS');
+    assert.deepEqual(passed.findings, []);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-405.1 test-integrity is the third gate, and failing alone sends the change to the owner', async () => {
+  const f = fixture();
+  try {
+    const base = f.commit('main', f.rev('main'), { 'test/math.test.ts': BASE }, 'a test to weaken');
+    const head = f.commit(
+      'feature/weakened',
+      base,
+      {
+        'test/math.test.ts': BASE.replace('assert.equal(add(1, 2), 3);', 'assert.equal(add(1, 2), 4);'),
+        'src/a.ts': 'a\n',
+      },
+      'weaken a test',
+    );
+    const gates: GateInputs = {
+      config_digest: sha256Hex('no version was approved in this test'),
+      allowed_paths: ['**'],
+      task_allowed_paths: [],
+      check_files: [],
+    };
+
+    const result = await f.run({ head, targetTip: base, checks: [check('unit', 'true')], gates });
+    assert.deepEqual(
+      (result.gates ?? []).map((entry) => [entry.gate, entry.result]),
+      [
+        ['allowed-paths', 'PASS'],
+        ['config-change', 'PASS'],
+        ['test-integrity', 'FAIL'],
+      ],
+    );
+
+    const { rows, verdicts } = gateResults(result, f.blobs);
+    const row = rows.find((entry) => entry.gate === 'test-integrity');
+    assert.equal(row?.result, 'FAIL');
+    assert.equal(row?.check, null);
+    assert.equal(row?.exit_code, null);
+    assert.deepEqual(row?.findings.map((entry) => [entry.file, entry.line, entry.kind]), [['test/math.test.ts', 5, 'assertion_removed']]);
+    assert.equal(verdicts.find((verdict) => verdict.gate === 'test-integrity')?.kind, 'owner');
+    assert.equal(outcomeOf(verdicts, false).state, 'NEEDS_APPROVAL');
+    assert.equal(rows.find((entry) => entry.gate === 'checks')?.result, 'PASS', 'the check itself passed');
+  } finally {
+    f.dispose();
+  }
+});

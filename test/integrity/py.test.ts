@@ -1,0 +1,116 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { fixture } from '../runner/helpers.ts';
+import { baseWith, commitChange, integrity, lines, move, pairs, remove, write } from './helpers.ts';
+
+const BASE = `from math import add, sub
+
+
+def test_add():
+    assert add(1, 2) == 3
+
+
+def test_sub():
+    assert sub(3, 2) == 1
+`;
+
+const OTHER = `import unittest
+
+
+class TestMath(unittest.TestCase):
+    def test_add(self):
+        self.assertEqual(add(1, 2), 3)
+`;
+
+test('FR-405.1 an edited py assertion and an added skip marker are findings with their lines', async () => {
+  const f = fixture();
+  try {
+    const base = baseWith(f, { 'tests/test_math.py': BASE });
+
+    const edited = commitChange(f, 'feature/edited', base, 'edit the assertion', (seed) => {
+      write(seed, 'tests/test_math.py', BASE.replace('assert add(1, 2) == 3', 'assert add(1, 2) == 4'));
+    });
+    const changed = await integrity(f, edited, base);
+    assert.equal(changed.result, 'FAIL');
+    assert.deepEqual(pairs(changed), [['tests/test_math.py', 'assertion_removed']]);
+    assert.deepEqual(lines(changed), [[5, 'assertion_removed']]);
+
+    const removed = commitChange(f, 'feature/removed', base, 'take the assertion away', (seed) => {
+      write(seed, 'tests/test_math.py', BASE.replace('    assert sub(3, 2) == 1\n', ''));
+    });
+    const gone = await integrity(f, removed, base);
+    assert.equal(gone.result, 'FAIL');
+    assert.deepEqual(lines(gone), [[9, 'assertion_removed']]);
+
+    // A decorator turns the test off without touching a line of it.
+    const skipped = commitChange(f, 'feature/skip', base, 'skip the test', (seed) => {
+      write(seed, 'tests/test_math.py', BASE.replace('def test_add():', '@pytest.mark.skip\ndef test_add():'));
+    });
+    const skip = await integrity(f, skipped, base);
+    assert.equal(skip.result, 'FAIL');
+    assert.deepEqual(pairs(skip), [['tests/test_math.py', 'skip_added']]);
+    assert.deepEqual(lines(skip), [[4, 'skip_added']]);
+
+    const expected = commitChange(f, 'feature/expected', base, 'change the expected value', (seed) => {
+      write(seed, 'tests/test_math.py', BASE.replace('    assert add(1, 2) == 3', '    expected = 4\n    assert add(1, 2) == expected'));
+    });
+    const value = await integrity(f, expected, base);
+    assert.equal(value.result, 'FAIL');
+    assert.ok(
+      value.findings.some((finding) => finding.kind === 'assertion_removed'),
+      'the assertion that read a literal is not the one that reads a name',
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-405.1 a deleted py test file is a finding, and a rename at 90% similarity is the same file', async () => {
+  const f = fixture();
+  try {
+    const base = baseWith(f, { 'tests/test_math.py': BASE });
+
+    const deleted = commitChange(f, 'feature/deleted', base, 'delete the test file', (seed) => {
+      remove(seed, 'tests/test_math.py');
+    });
+    const gone = await integrity(f, deleted, base);
+    assert.equal(gone.result, 'FAIL');
+    assert.deepEqual(pairs(gone), [['tests/test_math.py', 'test_file_deleted']]);
+
+    const renamed = commitChange(f, 'feature/renamed', base, 'rename the test file', () => {
+      move(f, 'tests/test_math.py', 'tests/test_arithmetic.py');
+    });
+    const same = await integrity(f, renamed, base);
+    assert.equal(same.result, 'PASS');
+    assert.deepEqual(same.findings, []);
+    assert.match(same.summary, /lost no assertion/);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-405.3 the default py row judges when no pattern is declared, and a declared row replaces it', async () => {
+  const f = fixture();
+  try {
+    const base = baseWith(f, { 'tests/test_math.py': BASE, 'app/test_other.py': OTHER });
+    const edited = commitChange(f, 'feature/patterns', base, 'edit both assertions', (seed) => {
+      write(seed, 'tests/test_math.py', BASE.replace('assert add(1, 2) == 3', 'assert add(1, 2) == 4'));
+      write(seed, 'app/test_other.py', OTHER.replace('self.assertEqual(add(1, 2), 3)', 'self.assertEqual(add(1, 2), 4)'));
+    });
+
+    // The defaults name `tests/**/*.py` and `**/test_*.py`, so both files are judged.
+    const defaults = await integrity(f, edited, base);
+    assert.equal(defaults.result, 'FAIL');
+    assert.deepEqual(pairs(defaults).sort(), [
+      ['app/test_other.py', 'assertion_removed'],
+      ['tests/test_math.py', 'assertion_removed'],
+    ]);
+
+    // A declared `py` row replaces the default one: only the files it names are judged.
+    const declared = await integrity(f, edited, base, { patterns: { py: { files: ['app/**'] } } });
+    assert.equal(declared.result, 'FAIL');
+    assert.deepEqual(pairs(declared), [['app/test_other.py', 'assertion_removed']]);
+  } finally {
+    f.dispose();
+  }
+});
