@@ -340,3 +340,31 @@ test('FR-202.3 a cancel that lands while the pull request is being recorded clos
     await box.close();
   }
 });
+
+test('FR-202.3 cancelling one task leaves open the pull request another live task shares with it', async () => {
+  const box = await publishBox();
+  try {
+    const first = await box.box.create({ source: 'feature/shared', objective: 'task A' });
+    const second = await box.box.create({ source: 'feature/shared', objective: 'task B' });
+    const one = await box.work({ task: first });
+    assert.equal((await publishSubmission(box.deps(), one.claimed)).kind, 'published');
+    const two = await box.work({ task: second });
+    assert.equal((await publishSubmission(box.deps(), two.claimed)).kind, 'published');
+    const pull = box.repo.pulls[0];
+    assert.ok(pull !== undefined);
+    assert.equal(box.repo.pulls.length, 1, 'both tasks share one pull request');
+
+    // The owner cancels the first task: the second still needs the pull request.
+    box.box.decide(TASK_CANCEL_KIND, one.task.key);
+    await closeCancelledPullRequests(box.deps());
+    assert.equal(pull.state, 'open', 'the pull request another live task uses was closed');
+
+    // Once the second is cancelled too, nothing needs it and it is closed.
+    box.box.decide(TASK_CANCEL_KIND, two.task.key);
+    await closeCancelledPullRequests(box.deps());
+    assert.equal(pull.state, 'closed');
+    assert.equal(pull.merged, false);
+  } finally {
+    await box.close();
+  }
+});

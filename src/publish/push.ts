@@ -192,7 +192,8 @@ export async function remoteRefs(
   return { ok: true, defaultBranch, tip };
 }
 
-/** True when a `pushes` row says Nova made this branch. */function createdBefore(db: DatabaseSync, repoId: string, branch: string): boolean {
+/** True when a `pushes` row says Nova made this branch. */
+function createdBefore(db: DatabaseSync, repoId: string, branch: string): boolean {
   const row = db
     .prepare(`SELECT MAX(created_branch) AS created FROM pushes WHERE repo_id = ? AND branch = ? AND state = 'done'`)
     .get(repoId, branch) as Record<string, unknown> | undefined;
@@ -215,11 +216,11 @@ function pushedBefore(db: DatabaseSync, repoId: string, branch: string, sha: str
 /**
  * Whether another live task has used this branch.
  *
- * A `pushes` row names the branch and the commit, never the task that pushed, so a push Nova
- * recorded for the branch counts for every live task that names that branch — except the task
- * asking, whose own earlier push is what a lease is for. A pull request row of another live task
- * says that task has been there from the moment its run was claimed, whether or not GitHub ever
- * answered for it.
+ * A `pushes` row names the branch and the commit, never the task that pushed, so it cannot say
+ * whose push it was. A pull request row can: it exists for a task from the moment its run is
+ * claimed, whether or not GitHub ever answered for it, and no task pushes before that. A task
+ * that only names the branch has not been there, and the task asking is never counted against
+ * itself, so its own earlier push is what a lease is for.
  */
 function otherLiveTaskUsed(db: DatabaseSync, repoId: string, branch: string, exceptTaskId: string | null): boolean {
   const row = db
@@ -227,8 +228,7 @@ function otherLiveTaskUsed(db: DatabaseSync, repoId: string, branch: string, exc
       `SELECT 1 AS found
          FROM tasks t
         WHERE t.repo_id = ? AND t.source = ? AND t.state NOT IN ${DEAD_STATES} AND t.id != ?
-          AND (EXISTS (SELECT 1 FROM pushes u WHERE u.repo_id = t.repo_id AND u.branch = t.source)
-               OR EXISTS (SELECT 1 FROM managed_prs p WHERE p.task_id = t.id))
+          AND EXISTS (SELECT 1 FROM managed_prs p WHERE p.task_id = t.id)
         LIMIT 1`,
     )
     .get(repoId, branch, exceptTaskId ?? '') as Record<string, unknown> | undefined;

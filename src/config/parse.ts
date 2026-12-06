@@ -144,7 +144,7 @@ function globsAt(value: unknown, path: Path, label: string, problems: Problem[])
       problems.push({ path: [...path, index], message: `${label} lists a value that is not a glob` });
       continue;
     }
-    globs.push(entry);
+    globs.push(entry.trim());
   }
   return globs;
 }

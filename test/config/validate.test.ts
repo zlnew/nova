@@ -316,3 +316,7 @@ test('nova.yaml has a size limit of 1 MiB', () => {
   assert.equal(Buffer.byteLength(atLimit, 'utf8'), limit);
   assert.equal(parseConfig(atLimit).default_profile, 'standard');
 });
+
+test('a protected_sources entry is kept without the spaces around it, as a branch name is', () => {
+  assert.deepEqual(parseConfig(configText({ protected_sources: [' release/*', 'main '] })).protected_sources, ['release/*', 'main']);
+});

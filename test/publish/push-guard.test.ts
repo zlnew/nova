@@ -236,3 +236,33 @@ test('a publish step that would push to a shared branch is skipped, and its caus
     await box.close();
   }
 });
+
+test('a task that only names the branch has not used it: the pushing task still rewrites its own head with a lease', async () => {
+  const box = await publishBox();
+  try {
+    const first = await box.box.create({ source: 'feature/lease', objective: 'task A' });
+    // A second task names the branch and is never claimed, so it has not been there.
+    await box.box.create({ source: 'feature/lease', objective: 'task B' });
+    const one = await box.work({ task: first });
+    assert.equal((await publishSubmission(box.deps(), one.claimed)).kind, 'published');
+
+    // The first task amends its commit: a head that does not descend from the one it pushed.
+    const other = await box.box.create({ source: 'feature/amended', objective: 'task C' });
+    const amended = await box.work({ task: other, from: 'target' });
+    const outcome = await pushCommit({
+      db: box.db,
+      clone: bareClonePath(box.layout.clones, box.box.repoId),
+      localPath: box.box.clone,
+      repoId: box.box.repoId,
+      branch: 'feature/lease',
+      commit: amended.commit,
+      now: new Date(box.clock.now()),
+      taskId: one.task.id,
+      env: box.env,
+    });
+    assert.equal(outcome.kind, 'pushed', JSON.stringify(outcome));
+    assert.equal(remoteTip(box, 'feature/lease'), amended.commit);
+  } finally {
+    await box.close();
+  }
+});

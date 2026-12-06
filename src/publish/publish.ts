@@ -603,6 +603,21 @@ async function closeCancelled(
   const key = String(row['key']);
   if (String(row['task_state']) !== 'CANCELLED' || String(row['state']) === 'closed') return null;
 
+  // A pull request that another live task's row holds is that task's too: cancelling one task
+  // lets go of its row and leaves the pull request open for the other.
+  const shared = deps.db
+    .prepare(
+      `SELECT 1 AS found
+         FROM managed_prs p JOIN tasks t ON t.id = p.task_id
+        WHERE p.repo_id = ? AND p.number = ? AND p.id != ? AND t.state NOT IN ('COMPLETED', 'CANCELLED')
+        LIMIT 1`,
+    )
+    .get(String(row['repo_id']), number, id) as Record<string, unknown> | undefined;
+  if (shared !== undefined) {
+    deps.db.prepare("UPDATE managed_prs SET state = 'closed' WHERE id = ?").run(id);
+    return { key, number, kind: 'already-closed', cause: 'the pull request is used by another live task and stays open' };
+  }
+
   const repo = repoOf(deps.db, String(row['repo_id']));
   if (repo === undefined) {
     return { key, number, kind: 'failed', cause: 'the repo the pull request belongs to is gone' };
