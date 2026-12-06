@@ -26,10 +26,19 @@ export interface EnsurePullRequest {
   /** The marked section alone, which is all an adopted body ever gains. */
   readonly section: string;
   readonly title: string;
+  /**
+   * Asked again once the open pull requests are known.
+   *
+   * The owner's cancel does not wait for a lookup in flight, so the answer decides whether there
+   * is anything left to open: a reason means nothing is opened, or written, for the task.
+   */
+  readonly stillLive?: (() => string | null) | undefined;
 }
 
 export type EnsurePullResult =
   | { readonly ok: true; readonly number: number; readonly created: boolean; readonly body: string }
+  /** The step stopped being about anything while its lookup ran, and opened nothing. */
+  | { readonly ok: false; readonly gone: string }
   | ({ readonly ok: false } & GitHubFailure);
 
 /** Records the number GitHub gave the pull request this branch has now. */
@@ -52,6 +61,11 @@ export async function ensurePull(request: EnsurePullRequest): Promise<EnsurePull
   let found: PullPayload | null = listed.notModified ? null : (listed.body[0] ?? null);
   let created = false;
   let held = found?.body ?? '';
+
+  // The lookup took a while, and a cancel that arrived during it leaves this step nothing to do:
+  // the pull request is not opened, and one that was found is left to the step that closes it.
+  const gone = request.stillLive?.() ?? null;
+  if (gone !== null) return { ok: false, gone };
 
   if (found === null) {
     const opened = await request.api.createPull({

@@ -31,7 +31,7 @@ import { WAIVABLE_GATES, waivedGates } from '../waivers/live.ts';
 import { composeBody, novaSection, type BodyFacts, type BodyGate, type BodyRule } from './body.ts';
 import { createGitHubApi, serialize, type GitHubApi, type GitHubFailure } from './client.ts';
 import { systemClock, type GitHubLimiter, type LimiterClock } from './limiter.ts';
-import { ensurePull, closePull } from './pr.ts';
+import { ensurePull, closePull, type EnsurePullResult } from './pr.ts';
 import { pushCommit } from './push.ts';
 import { postVerifyStatus, type StatusResult } from './status.ts';
 import { pullTitle } from './title.ts';
@@ -231,6 +231,11 @@ function failureOf(failure: GitHubFailure): PublishOutcome {
     : { kind: 'failed', cause: failure.cause };
 }
 
+/** What a step answers when the pull request could not be ensured, and why. */
+function notEnsured(failure: Extract<EnsurePullResult, { ok: false }>): PublishOutcome {
+  return 'gone' in failure ? { kind: 'skipped', cause: failure.gone } : failureOf(failure);
+}
+
 function note(deps: PublishDeps, event: string, detail: Record<string, unknown>): void {
   deps.log?.write({ level: 'info', event, ...detail });
 }
@@ -256,6 +261,12 @@ function liveRow(
   return { pr, task };
 }
 
+/** The reason a step has nothing left to do, or null while the task it is about is still live. */
+function gone(deps: PublishDeps, subject: RunSubject): string | null {
+  const row = liveRow(deps, subject);
+  return 'skipped' in row ? row.skipped : null;
+}
+
 /**
  * Step 0 of a run: push the submission, open or find the pull request, and say it is queued.
  *
@@ -276,6 +287,11 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
 
   const ready = apiFor(deps, repo);
   if ('paused' in ready) return { kind: 'paused', cause: ready.paused };
+
+  // The owner's cancel does not wait for this step either: a task cancelled between the read
+  // above and the push has no branch pushed for it.
+  const beforePush = gone(deps, subject);
+  if (beforePush !== null) return { kind: 'skipped', cause: beforePush };
 
   const pushed = await pushCommit({
     db: deps.db,
@@ -315,8 +331,17 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
     body: composeBody(facts, section),
     section,
     title: pullTitle(task.key, task.objective),
+    stillLive: () => gone(deps, subject),
   });
-  if (!ensured.ok) return failureOf(ensured);
+  if (!ensured.ok) return notEnsured(ensured);
+
+  // A cancel that landed while the pull request was being opened leaves it opened: it is closed
+  // by the same step the cancel cycle uses, and no status is posted for it.
+  const afterPull = gone(deps, subject);
+  if (afterPull !== null) {
+    await closeCancelled(deps, pr.id, ensured.number, now);
+    return { kind: 'skipped', cause: afterPull };
+  }
 
   const status = await postVerifyStatus({
     db: deps.db,
@@ -328,6 +353,14 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
     now,
   });
   note(deps, 'pr.published', { repo: repo.id, number: ensured.number, created: ensured.created, branch: pr.source });
+
+  // And the same question once more after the status: a cancel that arrived while it was being
+  // posted closes the pull request rather than leaving it open behind a pending status.
+  const afterStatus = gone(deps, subject);
+  if (afterStatus !== null) {
+    await closeCancelled(deps, pr.id, ensured.number, now);
+    return { kind: 'skipped', cause: afterStatus };
+  }
 
   if (status.kind === 'failed') return { kind: 'status', result: status };
   return { kind: 'published', number: ensured.number, created: ensured.created, head: subject.run.head };
@@ -406,7 +439,7 @@ async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishO
     section,
     title: pullTitle(task.key, task.objective),
   });
-  if (!ensured.ok) return failureOf(ensured);
+  if (!ensured.ok) return notEnsured(ensured);
 
   const status = await postVerifyStatus({
     db: deps.db,
