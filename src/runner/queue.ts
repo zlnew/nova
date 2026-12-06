@@ -36,6 +36,7 @@ import { findTaskById, type TaskRow } from '../tasks/store.ts';
 import { runVerification, type GateInputs, type RunResult, type RunnerRepo } from './run.ts';
 import { abandonRun, finishRun, type FinishResult } from './evidence.ts';
 import type { CheckLimits } from './check.ts';
+import { WAIVABLE_GATES, waiverOf, waiverStateOf } from '../waivers/live.ts';
 
 /** Every state a run row can hold. */
 export type RunState = 'queued' | 'running' | 'done' | 'interrupted' | 'cancelled';
@@ -279,7 +280,11 @@ function claimOne(db: DatabaseSync, run: RunRow, options: ClaimOptions): Claimed
     return null;
   }
   const task = pr.task_id === null ? undefined : findTaskById(db, pr.task_id);
-  if (task === undefined || task.state !== 'SUBMITTED' || pr.head_sha !== run.head) {
+  // A task in SUBMITTED waits for its first run of this head; one in NEEDS_APPROVAL waits for the
+  // run an owner decision asked for — a waiver, or an approved config version. Anything else has
+  // moved past what the run was queued for, so the run is cancelled rather than judged against it.
+  const waitsForRun = task !== undefined && (task.state === 'SUBMITTED' || task.state === 'NEEDS_APPROVAL');
+  if (task === undefined || !waitsForRun || pr.head_sha !== run.head) {
     cancelQueued(db, run.id);
     return null;
   }
@@ -437,6 +442,153 @@ export function queueSubmittedTasks(db: DatabaseSync, options: RunRecoveryOption
     }
   }
   return queued;
+}
+
+/** What one resume pass found worth verifying again. */
+export interface ResumeResult {
+  /** The task keys whose run was queued again. */
+  readonly resumed: readonly string[];
+}
+
+/**
+ * Queues a run for every task that waits in NEEDS_APPROVAL for something that has now happened.
+ *
+ * A task stands in NEEDS_APPROVAL because only `config-change` or `test-integrity` failed, and
+ * the two owner decisions that answer that are a waiver and a config approval (FR-205.1). Once
+ * either one lands, the same content is worth verifying again: the waiver makes the gate read
+ * WAIVED, and the approved version makes the config gate pass. Nothing else moves a task out of
+ * NEEDS_APPROVAL, so without this it would wait for a submission that will never come.
+ *
+ * Only a decision that changed the answer resumes a run: a config version other than the one the
+ * run used, and a waiver that names a gate the run failed and that was not already waived when it
+ * was settled. A task whose decision changed nothing stays where it is, so a gate that keeps
+ * failing cannot be re-run on every poll cycle.
+ */
+export function resumeNeedsApproval(db: DatabaseSync, options: RunRecoveryOptions): ResumeResult {
+  const rows = db
+    .prepare(
+      `SELECT t.id AS id, t.key AS key, t.state AS state
+         FROM tasks t
+        WHERE t.state = 'NEEDS_APPROVAL' AND t.pr_id IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM runs r JOIN managed_prs p ON p.id = r.pr_id
+             WHERE p.task_id = t.id AND r.state IN ('queued', 'running'))
+        ORDER BY t.key`,
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const resumed: string[] = [];
+  for (const row of rows) {
+    const key = String(row['key']);
+    try {
+      const resumedKey = withTx(db, (tx) => resumeOne(tx, String(row['id']), key, options));
+      if (resumedKey !== null) resumed.push(resumedKey);
+    } catch (error) {
+      options.onProblem?.(`task ${key} could not be queued again: ${causeOf(error)}`);
+    }
+  }
+  return { resumed };
+}
+
+/** Queues the run one task in NEEDS_APPROVAL now needs, or answers null when it needs none. */
+function resumeOne(db: DatabaseSync, taskId: string, key: string, options: RunRecoveryOptions): string | null {
+  const task = findTaskById(db, taskId);
+  if (task === undefined || task.pr_id === null) return null;
+  const pr = findManagedPr(db, task.pr_id);
+  if (pr === undefined || pr.head_sha === null) return null;
+
+  const last = findLastDoneRun(db, pr.id);
+  if (last === undefined) return null;
+  const approved = approvedVersion(db, pr.repo_id);
+  if (approved === undefined) return null;
+
+  if (!answeredSince(db, { key, task_id: task.id, pr_id: pr.id }, last, approved, options.now)) return null;
+
+  enqueueRun(db, { pr_id: pr.id, head: pr.head_sha, config_digest: approved.digest, now: options.now });
+  db.prepare("UPDATE managed_prs SET state = 'queued' WHERE id = ?").run(pr.id);
+  return key;
+}
+
+/** The run of one pull request that last judged it, or undefined when none has finished. */
+function findLastDoneRun(db: DatabaseSync, prId: string): RunRow | undefined {
+  const row = db
+    .prepare(
+      `SELECT * FROM runs WHERE pr_id = ? AND state = 'done'
+        ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+    )
+    .get(prId);
+  return row === undefined ? undefined : runOf(row as Record<string, unknown>);
+}
+
+/**
+ * Whether an owner decision answered the failure this run recorded.
+ *
+ * A config version counts when it is not the one the run used: the run is stale by definition,
+ * so the same content is judged against the version that binds now. A live waiver counts when it
+ * names a gate this run failed and that gate was not already waived when the run was settled —
+ * which is what keeps a task waiting on a second gate from being re-run on every cycle, and what
+ * makes the re-run after the first waiver ask the same question once instead of forever.
+ */
+function answeredSince(
+  db: DatabaseSync,
+  scope: { readonly key: string; readonly task_id: string; readonly pr_id: string },
+  run: RunRow,
+  approved: { readonly digest: string },
+  now: Date,
+): boolean {
+  if (approved.digest !== run.config_digest) return true;
+
+  const rows = db
+    .prepare(`SELECT * FROM waivers WHERE (task_id = ? OR pr_id = ?) AND revoked_decision_id IS NULL`)
+    .all(scope.task_id, scope.pr_id) as Array<Record<string, unknown>>;
+  if (rows.length === 0) return false;
+
+  const failed = new Set(
+    (
+      db.prepare("SELECT DISTINCT gate FROM evidence WHERE run_id = ? AND result != 'PASS'").all(run.id) as Array<
+        Record<string, unknown>
+      >
+    ).map((entry) => String(entry['gate'])),
+  );
+  const alreadyWaived = settledWaivedGates(db, scope.key, run.id);
+  for (const row of rows) {
+    const waiver = waiverOf(row);
+    if (!WAIVABLE_GATES.includes(waiver.gate)) continue;
+    if (waiverStateOf(waiver, now) !== 'live') continue;
+    if (!failed.has(waiver.gate) || alreadyWaived.has(waiver.gate)) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * The gates a run already showed as WAIVED when it was settled.
+ *
+ * The transition that put the task where it stands records what each gate came to, so a gate the
+ * waiver already answered then is not an answer to anything now. A task whose last transition is
+ * not this run's names nothing, and is left alone.
+ */
+function settledWaivedGates(db: DatabaseSync, key: string, runId: string): Set<string> {
+  const waived = new Set<string>();
+  const row = db
+    .prepare("SELECT data_json FROM events WHERE subject = ? AND type = 'task.transition' ORDER BY seq DESC LIMIT 1")
+    .get(key) as Record<string, unknown> | undefined;
+  if (row === undefined) return waived;
+  let data: unknown;
+  try {
+    data = JSON.parse(String(row['data_json']));
+  } catch {
+    return waived;
+  }
+  if (data === null || typeof data !== 'object') return waived;
+  const record = data as Record<string, unknown>;
+  if (record['run'] !== runId || !Array.isArray(record['gates'])) return waived;
+  for (const entry of record['gates']) {
+    if (entry === null || typeof entry !== 'object') continue;
+    const gate = entry as Record<string, unknown>;
+    if (gate['result'] === 'WAIVED') waived.add(String(gate['gate']));
+  }
+  return waived;
 }
 
 function causeOf(error: unknown): string {
@@ -659,6 +811,16 @@ async function executeRun(
       break;
     case 'interrupted':
       options.log.write({ level: 'warn', event: 'run.interrupted', run: claimed.run.id, task: finished.task, cause: finished.cause });
+      break;
+    case 'blocked':
+      options.log.write({
+        level: 'warn',
+        event: 'run.blocked',
+        run: claimed.run.id,
+        task: finished.task,
+        attempts: finished.attempts,
+        cause: finished.cause,
+      });
       break;
     case 'dropped':
       options.log.write({ level: 'info', event: 'run.dropped', run: claimed.run.id, reason: finished.reason });

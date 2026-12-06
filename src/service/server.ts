@@ -30,10 +30,17 @@ import { registryOpHandlers } from '../registry/ops.ts';
 import { configOpHandlers } from '../config/ops.ts';
 import { specOpHandlers } from '../specs/ops.ts';
 import { taskOpHandlers } from '../tasks/ops.ts';
+import { waiverOpHandlers } from '../waivers/ops.ts';
 import { sweepExpiredLeases } from '../tasks/leases.ts';
 import { bareClones } from '../runner/clone.ts';
 import { recoverRuns } from '../runner/cleanup.ts';
-import { createRunPool, queueSubmittedTasks, recoverRuns as recoverRunRows, type RunPool } from '../runner/queue.ts';
+import {
+  createRunPool,
+  queueSubmittedTasks,
+  recoverRuns as recoverRunRows,
+  resumeNeedsApproval,
+  type RunPool,
+} from '../runner/queue.ts';
 import type { DecisionEnv } from '../decisions/kinds.ts';
 
 export interface StartServiceOptions {
@@ -166,6 +173,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       ...passphraseHandlers(),
       ...specOpHandlers,
       ...taskOpHandlers,
+      ...waiverOpHandlers(),
     });
     for (const [op, handler] of Object.entries(options.handlers ?? {})) ops.register(op, handler);
 
@@ -329,6 +337,7 @@ async function cycleRepos(
   if (signal.aborted) return;
   sweepLeases(db, log, now());
   queueMissingRuns(db, log, now(), decisions, runs);
+  resumeApprovedTasks(db, log, now(), decisions, runs);
   await recheckRepos(db, log, env, signal);
 }
 
@@ -351,6 +360,32 @@ function queueMissingRuns(db: DatabaseSync, log: ServiceLogger, at: Date, decisi
     log.write({
       level: 'error',
       event: 'run.queue_failed',
+      cause: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/**
+ * Gives a task that waits in NEEDS_APPROVAL its run once an owner decision answered the failure.
+ *
+ * A waiver and an approved config version are the two answers to a failure only those gates
+ * raised, and neither is a submission: without this the task would wait for an agent that has
+ * nothing left to change. Only a decision newer than the run that failed resumes it, so a gate
+ * that keeps failing is not re-run on every cycle.
+ */
+function resumeApprovedTasks(db: DatabaseSync, log: ServiceLogger, at: Date, decisions: DecisionEnv, runs: RunPool): void {
+  try {
+    const resumed = resumeNeedsApproval(db, {
+      env: decisions,
+      now: at,
+      onProblem: (cause) => log.write({ level: 'error', event: 'run.resume_failed', cause }),
+    });
+    for (const task of resumed.resumed) log.write({ level: 'info', event: 'run.queued', task });
+    if (resumed.resumed.length > 0) runs.wake();
+  } catch (error) {
+    log.write({
+      level: 'error',
+      event: 'run.resume_failed',
       cause: error instanceof Error ? error.message : String(error),
     });
   }

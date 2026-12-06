@@ -13,6 +13,9 @@ import { isMap, LineCounter, parseDocument } from 'yaml';
 import { refusedError } from '../core/errors.ts';
 import {
   CONFIG_FILE,
+  DEFAULT_WAIVER_DAYS,
+  MAX_WAIVER_DAYS,
+  MIN_WAIVER_DAYS,
   type Config,
   type ConfigCheck,
   type ConfigProfile,
@@ -25,7 +28,6 @@ import {
 /** Defaults for the keys a config may leave out. */
 const DEFAULT_LEASE_HOURS = 4;
 const DEFAULT_POLL_SECONDS = 60;
-const DEFAULT_WAIVER_DAYS = 14;
 const DEFAULT_CHECK_TIMEOUT = 900;
 
 const ROOT_KEYS = ['version', 'specs', 'default_profile', 'lease_hours', 'poll_seconds', 'waiver_days', 'checks', 'profiles', 'rules'];
@@ -439,7 +441,15 @@ function build(data: unknown, problems: Problem[]): Config {
   const specs = stringListAt(data['specs'], ['specs'], 'specs', problems, 'a list of file globs') ?? [];
   const leaseHours = intAt(data['lease_hours'], ['lease_hours'], 'lease_hours', 1, 72, DEFAULT_LEASE_HOURS, problems);
   const pollSeconds = intAt(data['poll_seconds'], ['poll_seconds'], 'poll_seconds', 15, 900, DEFAULT_POLL_SECONDS, problems);
-  const waiverDays = intAt(data['waiver_days'], ['waiver_days'], 'waiver_days', 1, 90, DEFAULT_WAIVER_DAYS, problems);
+  const waiverDays = intAt(
+    data['waiver_days'],
+    ['waiver_days'],
+    'waiver_days',
+    MIN_WAIVER_DAYS,
+    MAX_WAIVER_DAYS,
+    DEFAULT_WAIVER_DAYS,
+    problems,
+  );
 
   const checks = buildChecks(data['checks'], problems);
   const profiles = buildProfiles(data['profiles'], checks, problems);

@@ -10,3 +10,6 @@ export const TASK_APPROVE_KIND = 'task.approve';
 
 /** Cancelling a task that has not completed: owner decision O8. */
 export const TASK_CANCEL_KIND = 'task.cancel';
+
+/** Sending a blocked task back to READY with its retries reset: owner decision O7. */
+export const TASK_UNBLOCK_KIND = 'task.unblock';

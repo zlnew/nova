@@ -6,12 +6,12 @@
  * requirement id, a target branch the remote does not have, or an allowed path the profile its
  * rule names does not allow. `list` and `show` answer what the tasks are and how each one got
  * there. `claim`, `context`, `note` and `release` are the agent's side of a lease: the claim
- * prints the lease and the package, and every later call has to name that lease. `approve` and
- * `cancel` are owner decisions, so they print what they decide in the terminal and read the
- * digest back; a JSON envelope has no way to carry that.
+ * prints the lease and the package, and every later call has to name that lease. `approve`,
+ * `cancel` and `unblock` are owner decisions, so they print what they decide in the terminal and
+ * read the digest back; a JSON envelope has no way to carry that.
  */
 import { decisionRefusedError, usageError } from '../../core/errors.ts';
-import { TASK_CANCEL_KIND, TASK_APPROVE_KIND } from '../../tasks/names.ts';
+import { TASK_APPROVE_KIND, TASK_CANCEL_KIND, TASK_UNBLOCK_KIND } from '../../tasks/names.ts';
 import type { ContextPackage } from '../../tasks/package.ts';
 import type { TaskList, TaskShow, TaskSummary } from '../../tasks/read.ts';
 import { requireFlag, splitList } from '../args.ts';
@@ -290,6 +290,21 @@ export const taskModule: CommandModule = {
         const key = keyOf(context);
         const committed = await decideInTerminal({ kind: TASK_APPROVE_KIND, subject: key, env: context.env, cwd: context.cwd });
         return { data: committed, human: `approved ${key}; it starts as soon as nothing it depends on is open\n` };
+      },
+    },
+    {
+      verb: 'unblock',
+      command: 'task.unblock',
+      summary: 'Send a blocked task back to READY with its retries reset; an owner decision',
+      usage: 'nova task unblock <key>',
+      positionals: ['key'],
+      flags: [],
+      examples: ['nova task unblock APP-12'],
+      run: async (context) => {
+        assertTerminalDecision(context);
+        const key = keyOf(context);
+        const committed = await decideInTerminal({ kind: TASK_UNBLOCK_KIND, subject: key, env: context.env, cwd: context.cwd });
+        return { data: committed, human: `unblocked ${key}; it is READY with three fresh attempts\n` };
       },
     },
     {

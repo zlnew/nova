@@ -1,5 +1,5 @@
 /**
- * The two owner decisions a task has in this build: approve it, and cancel it.
+ * The owner decisions a task has in this build: approve it, cancel it, and unblock it.
  *
  * Approving is what a task with a maintenance reason waits for; a task that cites approved
  * requirement ids never needs it. What the owner is shown is the task as it stands and the
@@ -10,13 +10,17 @@
  * Cancelling moves the task to CANCELLED from any state but COMPLETED, which the table allows
  * for the owner alone. What the owner is shown is the state, the failures used and the pull
  * request, if one is open.
+ *
+ * Unblocking is the way back from BLOCKED: the table allows it to READY for the owner, and the
+ * failures used are reset to zero, so the task gets its three attempts again (FR-205.2). It does
+ * not submit anything, so the next attempt starts when an agent claims it and submits.
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
 import { matchRule } from '../config/rules.ts';
 import { internalError, refusedError } from '../core/errors.ts';
 import type { CommittedDecision, DecisionEnv, DecisionKind, DecisionValues } from '../decisions/kinds.ts';
-import { TASK_CANCEL_KIND, TASK_APPROVE_KIND } from './names.ts';
+import { TASK_APPROVE_KIND, TASK_CANCEL_KIND, TASK_UNBLOCK_KIND } from './names.ts';
 import { prUrlOf } from './read.ts';
 import { isAllowedTransition, settleReady, transition } from './states.ts';
 import { dependencyKeysOf, loadTask, type TaskRow } from './store.ts';
@@ -132,6 +136,40 @@ export function applyTaskCancel(db: DatabaseSync, decision: CommittedDecision, _
   });
 }
 
+/** Everything the owner is shown before unblocking a task. */
+export function unblockFacts(db: DatabaseSync, key: string, _input: DecisionValues | undefined, _env: DecisionEnv): DecisionValues {
+  const task = loadTask(db, key);
+  if (task.state !== 'BLOCKED') {
+    throw refusedError(
+      `Task ${task.key} is ${task.state}, so it is not blocked.`,
+      'Only a BLOCKED task waits for an unblock; a task with retries left goes back to the agent by itself.',
+    );
+  }
+  return {
+    key: task.key,
+    state: task.state,
+    failures: task.failures,
+    pr: prUrlOf(db, task),
+    effect: 'the task becomes READY with its failures reset to zero, and the next claim starts a fresh attempt, and runs before the unblock no longer count toward the cap on the same head',
+  };
+}
+
+/** Moves the task to READY, resetting the failures it used on the way. */
+export function applyTaskUnblock(db: DatabaseSync, decision: CommittedDecision, _env: DecisionEnv): void {
+  transition(db, {
+    key: decision.subject,
+    to: 'READY',
+    by: 'owner',
+    actor: 'owner',
+    route: decision.route,
+    now: decision.at,
+    data: { reason: 'the owner unblocked it', failures_before: decision.facts['failures'] ?? null },
+    apply: (inner, current) => {
+      inner.prepare('UPDATE tasks SET failures = 0 WHERE id = ?').run(current.id);
+    },
+  });
+}
+
 export const taskApproveKind: DecisionKind = {
   name: TASK_APPROVE_KIND,
   facts: (db, subject, input, env) => approvalFacts(db, subject, input, env),
@@ -142,4 +180,10 @@ export const taskCancelKind: DecisionKind = {
   name: TASK_CANCEL_KIND,
   facts: (db, subject, input, env) => cancelFacts(db, subject, input, env),
   effect: (db, decision, env) => applyTaskCancel(db, decision, env),
+};
+
+export const taskUnblockKind: DecisionKind = {
+  name: TASK_UNBLOCK_KIND,
+  facts: (db, subject, input, env) => unblockFacts(db, subject, input, env),
+  effect: (db, decision, env) => applyTaskUnblock(db, decision, env),
 };

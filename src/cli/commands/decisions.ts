@@ -3,7 +3,8 @@
  *
  * A read, so it needs the service like every other read. Each item names the repo it hangs
  * from and the cause, which is what the owner has to fix: a paused repo is listed here until
- * its git credentials or the account's token work again.
+ * its git credentials or the account's token work again, and a task is listed while it stands
+ * BLOCKED or waits in NEEDS_APPROVAL for a waiver or an approved config version.
  */
 import type { NeededDecision } from '../../decisions/needs.ts';
 import { table } from '../format.ts';
@@ -26,7 +27,7 @@ export const decisionsModule: CommandModule = {
     {
       verb: null,
       command: 'decisions.list',
-      summary: 'List what needs your decision, such as a repo whose GitHub access failed',
+      summary: 'List what needs your decision: a paused repo, and a task only you can move',
       usage: 'nova decisions',
       positionals: [],
       flags: [],

@@ -1,4 +1,4 @@
-import type { CheckEvidence, CheckResult, MergeOutcome, RunResult } from '../../src/runner/types.ts';
+import type { CheckEvidence, CheckResult, GateEvidence, MergeOutcome, RunResult } from '../../src/runner/types.ts';
 import { claimRun, type ClaimedRun } from '../../src/runner/queue.ts';
 import type { TaskRow } from '../../src/tasks/store.ts';
 import type { TaskSandbox } from '../tasks/helpers.ts';
@@ -55,6 +55,8 @@ export function runResult(
     readonly checks?: readonly CheckEvidence[];
     readonly merge?: MergeOutcome | null;
     readonly failure?: string | null;
+    /** The static gates the run decided, when a test judges them too. */
+    readonly gates?: readonly GateEvidence[];
   } = {},
 ): RunResult {
   const at = new Date().toISOString();
@@ -71,6 +73,7 @@ export function runResult(
     ended_at: at,
     failure: options.failure ?? null,
     checks: options.checks ?? [],
+    ...(options.gates === undefined ? {} : { gates: options.gates }),
     cleaned: true,
     cleanup_cause: null,
   };

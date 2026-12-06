@@ -7,6 +7,11 @@
  * A repo whose access check fails is one of them: its GitHub actions are paused until the
  * git credentials or the account's token work, and the item carries the failing half and
  * the cause so the owner knows what to fix.
+ *
+ * A task that cannot move by itself is the other: BLOCKED after its third failed verification
+ * (FR-205.2), or waiting in NEEDS_APPROVAL for a waiver or an approved config version. The
+ * cause is the reason the last transition recorded, so the item says what actually happened
+ * rather than that something did, and the next step is the command that moves it.
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { githubPaused } from '../github/access.ts';
@@ -16,7 +21,7 @@ import type { RepoRow } from '../registry/types.ts';
 export interface NeededDecision {
   /** The kind of item, as the decision machinery names it. */
   readonly kind: string;
-  /** The row the item hangs from; a repo id here. */
+  /** The row the item hangs from; a repo id here, a task key there. */
   readonly subject: string;
   /** The repository as a person writes it, `owner/name`. */
   readonly repo: string;
@@ -28,13 +33,80 @@ export interface NeededDecision {
   readonly access: string;
   /** The failing half and its cause, in one line. */
   readonly cause: string;
+  /** The task's key, when the item is a task. */
+  readonly task?: string | undefined;
+  /** The state the task waits in, when the item is a task. */
+  readonly state?: string | undefined;
 }
 
 /** How many items one read returns; a list this long is already more than a person reads. */
 const LIMIT = 200;
 
+/** The longest cause one item carries; more than this is a report, not a line. */
+const MAX_CAUSE = 500;
+
 /** Every item now waiting for the owner, oldest first. */
 export function needsDecisions(db: DatabaseSync): NeededDecision[] {
+  const items: NeededDecision[] = [];
+  collectTasks(db, items);
+  collectRepos(db, items);
+  return items.slice(0, LIMIT);
+}
+
+/** The tasks only an owner can move: a blocked one, and one waiting for a decision. */
+function collectTasks(db: DatabaseSync, items: NeededDecision[]): void {
+  const rows = db
+    .prepare(
+      `SELECT t.key AS key, t.state AS state, t.failures AS failures, r.gh_owner AS gh_owner, r.gh_name AS gh_name,
+              r.local_path AS local_path,
+              (SELECT e.data_json FROM events e
+                WHERE e.subject = t.key AND e.type = 'task.transition'
+                ORDER BY e.seq DESC LIMIT 1) AS last_event
+         FROM tasks t JOIN repos r ON r.id = t.repo_id
+        WHERE t.state IN ('BLOCKED', 'NEEDS_APPROVAL')
+        ORDER BY t.created_at, t.id`,
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  for (const row of rows) {
+    const state = textOf(row['state']);
+    const key = textOf(row['key']);
+    const failures = Number(row['failures']);
+    const reason = reasonOf(row['last_event']);
+    const failed = `${String(failures)} failed verification${failures === 1 ? '' : 's'}`;
+    const next =
+      state === 'BLOCKED'
+        ? `unblock it with "nova task unblock ${key}" once you have looked, or cancel it with "nova task cancel ${key}"`
+        : `a gate only you can pass is failing; grant a waiver with "nova waiver grant --task ${key} --gate <gate> --rationale <why> --risk <what>" or approve the config version`;
+    items.push({
+      kind: `task.${state.toLowerCase()}`,
+      subject: key,
+      repo: `${textOf(row['gh_owner'])}/${textOf(row['gh_name'])}`,
+      path: textOf(row['local_path']),
+      account: '',
+      access: state,
+      cause: bounded(`${reason === null ? '' : `${reason}; `}${failed}; ${next}`),
+      task: key,
+      state,
+    });
+  }
+}
+
+/** The reason the last transition recorded, or null when it recorded none. */
+function reasonOf(dataJson: unknown): string | null {
+  if (typeof dataJson !== 'string' || dataJson === '') return null;
+  try {
+    const parsed: unknown = JSON.parse(dataJson);
+    if (parsed === null || typeof parsed !== 'object') return null;
+    const reason = (parsed as Record<string, unknown>)['reason'];
+    return typeof reason === 'string' && reason.trim() !== '' ? reason : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The repositories whose GitHub half is paused: nothing runs on them until it is fixed. */
+function collectRepos(db: DatabaseSync, items: NeededDecision[]): void {
   const repos = db
     .prepare(
       `SELECT id, local_path, gh_owner, gh_name, account, access, access_cause
@@ -42,8 +114,8 @@ export function needsDecisions(db: DatabaseSync): NeededDecision[] {
     )
     .all() as Array<Record<string, unknown>>;
 
-  const items: NeededDecision[] = [];
   for (const row of repos) {
+    if (items.length >= LIMIT) return;
     const access = textOf(row['access']);
     // One rule for the pause, shared with whatever pushes, posts statuses or merges.
     if (!githubPaused({ access: access as RepoRow['access'] })) continue;
@@ -57,9 +129,11 @@ export function needsDecisions(db: DatabaseSync): NeededDecision[] {
       access,
       cause: cause === '' ? access : cause,
     });
-    if (items.length >= LIMIT) break;
   }
-  return items;
+}
+
+function bounded(text: string): string {
+  return text.length > MAX_CAUSE ? `${text.slice(0, MAX_CAUSE - 3)}...` : text;
 }
 
 function textOf(value: unknown): string {
