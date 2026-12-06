@@ -108,7 +108,7 @@ function retake(
 }
 
 /**
- * The id GitHub holds for a status with exactly this text, or null when it holds none.
+ * The id GitHub holds for a status with this text (the anchor aside), or null when it holds none.
  *
  * A status whose answer was lost is one GitHub may well have taken, and what it holds is the only
  * thing that can tell. Reading it costs one GET, where sending the same line again would put it on
@@ -122,7 +122,10 @@ async function heldByGitHub(
   const listed = await api.listStatuses(sha);
   if (!listed.ok || listed.notModified) return null;
   const found = listed.body.find(
-    (status) => status.context === wanted.context && status.state === wanted.state && status.description === wanted.description,
+    (status) =>
+      status.context === wanted.context &&
+      status.state === wanted.state &&
+      textBeforeAnchor(status.description) === textBeforeAnchor(wanted.description),
   );
   return found === undefined ? null : String(found.id);
 }
@@ -188,6 +191,15 @@ async function decideAndPost(request: StatusRequest): Promise<StatusResult> {
     id = held;
   }
 
+  // A row taken over was tried before, and the line it tried may have landed with the answer lost
+  // and the read-back failing too: what GitHub holds decides it before the line is sent again.
+  if (held !== undefined) {
+    const already = await heldByGitHub(request.api, request.sha, { context, state: word.state, description });
+    if (already !== null) {
+      request.db.prepare("UPDATE statuses SET outcome = 'posted', github_id = ? WHERE id = ?").run(already, id);
+      return { kind: 'posted', state: word.state, description };
+    }
+  }
   const posted = await request.api.postStatus(request.sha, { state: word.state, context, description });
   if (!posted.ok) {
     // Nothing answered, so the write may have landed: GitHub holds the status and the answer was

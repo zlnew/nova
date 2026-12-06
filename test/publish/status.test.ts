@@ -417,6 +417,58 @@ test('FR-603.1 a status whose answer was lost and which GitHub does not hold is 
   }
 });
 
+test('FR-603.1 a retry of a status whose answer was lost and whose read-back failed reads back before it posts', async () => {
+  const box = await publishBox();
+  try {
+    const work = await box.work();
+    const held: StatusPayload[] = [];
+    const posts: string[] = [];
+    const die = (): Promise<never> => Promise.reject(new Error('the process died'));
+    const flaky = { reads: false };
+    const api: GitHubApi = {
+      account: 'octocat',
+      listPulls: die,
+      createPull: die,
+      getPull: die,
+      patchPull: die,
+      postStatus: (_sha: string, input: PostStatusInput) => {
+        posts.push(input.description);
+        if (posts.length === 1) {
+          held.push({ id: 7, state: input.state, context: input.context, description: input.description });
+          return Promise.resolve({ ok: false, kind: 'unreachable', status: 0, cause: 'nothing answered' });
+        }
+        held.push({ id: 8, state: input.state, context: input.context, description: input.description });
+        return Promise.resolve({ ok: true, notModified: false, status: 201, body: { id: 8, state: input.state, context: input.context, description: input.description }, etag: null });
+      },
+      listStatuses: () =>
+        flaky.reads
+          ? Promise.resolve({ ok: true, notModified: false, status: 200, body: [...held], etag: null })
+          : Promise.resolve({ ok: false, kind: 'unreachable', status: 0, cause: 'still flapping' }),
+    };
+    const request = {
+      db: box.db,
+      api,
+      repoId: box.box.repoId,
+      sha: work.commit,
+      state: 'queued',
+      trust: 'L1' as const,
+      now: new Date(box.clock.now()),
+    };
+
+    const first = await postVerifyStatus(request);
+    assert.equal(first.kind, 'failed', JSON.stringify(first));
+
+    // The network is back: GitHub holds the line the lost attempt put there, so it is not sent again.
+    flaky.reads = true;
+    const again = await postVerifyStatus(request);
+    assert.equal(again.kind, 'posted', JSON.stringify(again));
+    assert.equal(posts.length, 1, 'the line GitHub already holds is not posted a second time');
+    assert.equal(held.length, 1);
+  } finally {
+    await box.close();
+  }
+});
+
 test('NFR-02.1 a refusal whose message echoes the token carries no token into the cause', async () => {
   const box = await publishBox();
   try {
