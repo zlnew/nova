@@ -190,6 +190,12 @@ export function criteriaOf(db: DatabaseSync, repoId: string, run: RunRow, task: 
  * The tests are linked here because this is the only place both the results and the spec version
  * the run was judged against are at hand; the bytes go to the blob store, and the row holds only
  * the sha256 of them.
+ *
+ * A report that was not read whole — cut by a bound, malformed, ended between two lines, or
+ * holding a package that did not build — says nothing about what it did not reach. A test it did
+ * name as passed is therefore stored without criteria, because a criterion proven only by a test
+ * the cut hid would otherwise read as covered. A failure and a skip are about the test that was
+ * read, so they keep theirs.
  */
 function testsBlobOf(
   check: CheckEvidence,
@@ -197,8 +203,10 @@ function testsBlobOf(
   blobs: BlobStore,
 ): string | null {
   if (check.tests === null) return null;
-  const json = testsJson(linkTests(check.tests.tests, criteriaFor(criteria, check.check)));
-  return blobs.put(Buffer.from(json, 'utf8'));
+  const incomplete = check.tests.problem !== null || check.tests.failed_packages.length > 0;
+  const linked = linkTests(check.tests.tests, criteriaFor(criteria, check.check));
+  const kept = incomplete ? linked.map((test) => (test.outcome === 'passed' ? { ...test, acs: [] } : test)) : linked;
+  return blobs.put(Buffer.from(testsJson(kept), 'utf8'));
 }
 
 /**

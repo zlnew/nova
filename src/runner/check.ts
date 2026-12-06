@@ -280,12 +280,12 @@ function readTests(input: CheckInput, report: ReportRead, notes: string[]): Chec
 
   if (report.bytes === null || report.bytes.length === 0) {
     const problem = report.note ?? (report.bytes === null ? 'the check wrote no report' : 'the report is empty');
-    notes.push(`the report was not read whole: ${problem}`);
+    notes.push(`the report is incomplete and was not read whole: ${problem}`);
     return { format, tests: [], failed_packages: [], problem };
   }
 
   const parsed = parseTests(format, report.bytes);
-  if (parsed.problem !== null) notes.push(`the report was not read whole: ${mask(parsed.problem)}`);
+  if (parsed.problem !== null) notes.push(`the report is incomplete and was not read whole: ${mask(parsed.problem)}`);
   if (parsed.failed_packages.length > 0) {
     notes.push(`the report names packages that did not build: ${mask(parsed.failed_packages.join(', '))}`);
   }

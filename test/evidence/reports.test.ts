@@ -202,6 +202,62 @@ test('FR-403.3 a report is linked against the spec version the run was judged ag
   }
 });
 
+test('FR-403.3 an incomplete report links no passing test, so nothing reads as covered', async () => {
+  const box = taskSandbox();
+  try {
+    approveChecks(box);
+    approveSpecText(box, SPEC);
+    const started = await startedRun(box);
+    const check = checkWithTests(
+      box,
+      'unit',
+      'PASS',
+      [
+        { name: 'FR-101.1 a passing test', outcome: 'passed' },
+        { name: 'FR-101.2 a failing test', outcome: 'failed' },
+        { name: 'FR-101.5 a skipped test', outcome: 'skipped' },
+      ],
+      { problem: 'the report ends in the middle of a tag, so it was cut short' },
+    );
+    finish(box, started.claimed, runResult(started.claimed, { checks: [check] }));
+
+    assert.deepEqual(storedTests(box, started.claimed.run.id), [
+      // What might have passed after the cut could have failed, so no pass is trusted.
+      { name: 'FR-101.1 a passing test', state: 'passed', acs: [] },
+      // A failure and a skip are about the test that was read, so they still link.
+      { name: 'FR-101.2 a failing test', state: 'failed', acs: ['FR-101.2'] },
+      { name: 'FR-101.5 a skipped test', state: 'skipped', acs: ['FR-101.5'] },
+    ]);
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-403.3 a package that did not build makes the report incomplete for its passing tests', async () => {
+  const box = taskSandbox();
+  try {
+    approveChecks(box);
+    approveSpecText(box, SPEC);
+    const started = await startedRun(box);
+    const check = {
+      ...checkWithTests(box, 'unit', 'PASS', [{ name: 'FR-101.1 a passing test', outcome: 'passed' }]),
+      tests: {
+        format: 'go-test-json' as const,
+        tests: [{ name: 'FR-101.1 a passing test', outcome: 'passed' as const }],
+        failed_packages: ['example/broken'],
+        problem: null,
+      },
+    };
+    finish(box, started.claimed, runResult(started.claimed, { checks: [check] }));
+
+    assert.deepEqual(storedTests(box, started.claimed.run.id), [
+      { name: 'FR-101.1 a passing test', state: 'passed', acs: [] },
+    ]);
+  } finally {
+    box.close();
+  }
+});
+
 test('FR-404.1 per-test results are written once, with the evidence they belong to', async () => {
   const box = taskSandbox();
   try {
