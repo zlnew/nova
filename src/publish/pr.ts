@@ -32,9 +32,9 @@ export type EnsurePullResult =
   | { readonly ok: true; readonly number: number; readonly created: boolean; readonly body: string }
   | ({ readonly ok: false } & GitHubFailure);
 
-/** Records the number GitHub gave a pull request, once, and answers nothing when it is known. */
+/** Records the number GitHub gave the pull request this branch has now. */
 function recordNumber(db: DatabaseSync, prId: string, number: number): void {
-  db.prepare('UPDATE managed_prs SET number = ? WHERE id = ? AND number IS NULL').run(number, prId);
+  db.prepare('UPDATE managed_prs SET number = ? WHERE id = ? AND (number IS NULL OR number != ?)').run(number, prId, number);
 }
 
 /**

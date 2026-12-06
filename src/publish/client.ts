@@ -125,7 +125,7 @@ export interface GitHubApi {
  */
 const repoChains = new Map<string, Promise<unknown>>();
 
-async function oneAtATime<T>(key: string, work: () => Promise<T>): Promise<T> {
+export async function serialize<T>(key: string, work: () => Promise<T>): Promise<T> {
   const previous = repoChains.get(key) ?? Promise.resolve();
   const started = previous.then(work, work);
   // The chain keeps only the ordering, never a result or a cause: a failed call does not block
@@ -222,7 +222,7 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
       return { ok: false, kind: 'unauthenticated', status: 0, cause: 'no GitHub account is named for this repo' };
     }
 
-    return oneAtATime(key, async () => {
+    return serialize(key, async () => {
       let refetched = false;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         const token = await options.accounts.token(options.account);

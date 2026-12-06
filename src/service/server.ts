@@ -43,7 +43,7 @@ import {
 } from '../runner/queue.ts';
 import type { DecisionEnv } from '../decisions/kinds.ts';
 import { createLimiter } from '../publish/limiter.ts';
-import { closeCancelledPullRequests, type PublishDeps } from '../publish/publish.ts';
+import { closeCancelledPullRequests, resumePublishing, type PublishDeps } from '../publish/publish.ts';
 
 export interface StartServiceOptions {
   /** Defaults to the layout resolved from `env`. */
@@ -355,6 +355,7 @@ async function cycleRepos(
   queueMissingRuns(db, log, now(), decisions, runs);
   resumeApprovedTasks(db, log, now(), decisions, runs);
   await closeCancelled(log, signal, publish);
+  await retryPublishing(log, signal, publish);
   await recheckRepos(db, log, env, signal);
 }
 
@@ -379,6 +380,34 @@ async function closeCancelled(
   } catch (error) {
     if (signal.aborted) return;
     log.write({ level: 'error', event: 'pr.cancel_close_failed', cause: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+/**
+ * Tries the GitHub side of a pull request again, for one that never got it.
+ *
+ * A repository whose access was paused, a rate limit, a host that was down: the push, the pull
+ * request or the status is late, not lost. The step is a local read until something is actually
+ * missing, and posting is deduplicated, so a cycle with nothing to retry makes no request.
+ */
+async function retryPublishing(log: ServiceLogger, signal: AbortSignal, publish: PublishDeps): Promise<void> {
+  if (signal.aborted) return;
+  try {
+    for (const outcome of await resumePublishing({ ...publish, signal, log })) {
+      if (outcome.kind === 'published' || outcome.kind === 'status') {
+        log.write({ level: 'info', event: 'pr.resumed', kind: outcome.kind });
+        continue;
+      }
+      log.write({
+        level: outcome.kind === 'paused' || outcome.kind === 'unauthenticated' ? 'info' : 'warn',
+        event: 'pr.resume_failed',
+        kind: outcome.kind,
+        cause: 'cause' in outcome ? outcome.cause : '',
+      });
+    }
+  } catch (error) {
+    if (signal.aborted) return;
+    log.write({ level: 'error', event: 'pr.resume_failed', cause: error instanceof Error ? error.message : String(error) });
   }
 }
 

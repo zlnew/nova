@@ -25,7 +25,7 @@ import type { StateLayout } from '../service/home.ts';
 import type { ServiceLogger } from '../service/log.ts';
 import { bareClonePath } from '../runner/paths.ts';
 import { findManagedPr, findRun, type ManagedPrRow, type RunRow } from '../runner/queue.ts';
-import type { TaskRow } from '../tasks/store.ts';
+import { findTaskById, type TaskRow } from '../tasks/store.ts';
 import { approvedRequirements } from '../specs/approved.ts';
 import { WAIVABLE_GATES, waivedGates } from '../waivers/live.ts';
 import { composeBody, novaSection, type BodyFacts, type BodyGate, type BodyRule } from './body.ts';
@@ -353,6 +353,83 @@ export async function publishOutcome(deps: PublishDeps, subject: RunSubject): Pr
     now,
   });
   note(deps, 'pr.settled', { repo: repo.id, number: ensured.number, outcome });
+  return { kind: 'status', result: status };
+}
+
+/**
+ * What a cycle retries: the pull requests whose GitHub side never happened.
+ *
+ * A push, a pull request or a status that could not land — a paused repository, a rate limit, a
+ * host that was down — is tried again on the next cycle, so a GitHub action that failed is late
+ * rather than lost. The condition is local and cheap: a pull request with no number yet, or one
+ * whose current head carries no posted status. Posting is deduplicated by `postVerifyStatus`, so
+ * a cycle that runs this and finds nothing to do makes no request at all.
+ */
+export async function resumePublishing(deps: PublishDeps): Promise<PublishOutcome[]> {
+  const rows = deps.db
+    .prepare(
+      `SELECT p.id AS id, p.repo_id AS repo_id, p.number AS number, p.head_sha AS head_sha, p.state AS state,
+              t.id AS task_id
+         FROM managed_prs p JOIN tasks t ON t.id = p.task_id
+        WHERE p.head_sha IS NOT NULL AND p.state != 'closed'
+          AND t.state NOT IN ('PROPOSED', 'READY', 'IN_PROGRESS', 'CANCELLED')
+          AND (p.number IS NULL
+               OR NOT EXISTS (SELECT 1 FROM statuses s
+                               WHERE s.repo_id = p.repo_id AND s.sha = p.head_sha AND s.outcome = 'posted'))
+        ORDER BY p.created_at, p.rowid`,
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const outcomes: PublishOutcome[] = [];
+  for (const row of rows) {
+    const pr = findManagedPr(deps.db, String(row['id']));
+    const task = pr?.task_id === null || pr?.task_id === undefined ? undefined : findTaskById(deps.db, pr.task_id);
+    if (pr === undefined || task === undefined) continue;
+    const run = newestRun(deps.db, pr.id);
+    if (run === undefined) continue;
+
+    const subject: RunSubject = { run, pr, task };
+    if (pr.number !== null) {
+      outcomes.push(await publishStatusOf(deps, subject));
+      continue;
+    }
+    // The pull request never got opened: the whole step is done again, and the status that
+    // follows it says what the run it belongs to came to.
+    const published = await publishSubmission(deps, subject);
+    outcomes.push(published);
+    if (published.kind === 'published') outcomes.push(await publishStatusOf(deps, subject));
+  }
+  return outcomes;
+}
+
+/** The newest run of one pull request, whatever state it came to. */
+function newestRun(db: DatabaseSync, prId: string): RunRow | undefined {
+  const row = db
+    .prepare('SELECT id FROM runs WHERE pr_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
+    .get(prId) as Record<string, unknown> | undefined;
+  return row === undefined ? undefined : findRun(db, String(row['id']));
+}
+
+/** The status a pull request's current state stands for, posted again when it is missing. */
+async function publishStatusOf(deps: PublishDeps, subject: RunSubject): Promise<PublishOutcome> {
+  const now = deps.now?.() ?? new Date();
+  const repo = repoOf(deps.db, subject.pr.repo_id);
+  if (repo === undefined) return { kind: 'failed', cause: 'the pull request points at a repo that does not exist' };
+  const ready = apiFor(deps, repo);
+  if ('paused' in ready) return { kind: 'paused', cause: ready.paused };
+
+  const pr = findManagedPr(deps.db, subject.pr.id) ?? subject.pr;
+  const scope = { task_id: subject.task.id, pr_id: pr.id };
+  const status = await postVerifyStatus({
+    db: deps.db,
+    api: ready.api,
+    repoId: repo.id,
+    sha: pr.head_sha ?? subject.run.head,
+    state: pr.state,
+    trust: trustOf(deps.db, repo.id, pr.target).level,
+    ...(pr.state === 'verified' ? { waived: waivedCount(deps.db, scope, subject.run.id, now) } : {}),
+    now,
+  });
   return { kind: 'status', result: status };
 }
 

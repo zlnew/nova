@@ -15,7 +15,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { TrustLevel } from '../github/protection.ts';
 import { VERIFY_CONTEXT } from '../github/protection.ts';
 import { ulid } from '../store/id.ts';
-import type { GitHubApi } from './client.ts';
+import { serialize, type GitHubApi } from './client.ts';
 import { descriptionOf, statusOf, textBeforeAnchor, type StatusWordOptions } from './description.ts';
 
 /** One attempt as the caller reads it. */
@@ -87,6 +87,12 @@ function insert(
  * could not be posted says nothing about the run, which is judged by its gates.
  */
 export async function postVerifyStatus(request: StatusRequest): Promise<StatusResult> {
+  // Deciding and recording are one step: a poll cycle and a worker can ask about the same head at
+  // the same time, and a second decision taken before the first row exists would post twice.
+  return serialize(`status:${request.repoId}:${request.sha}`, () => decideAndPost(request));
+}
+
+async function decideAndPost(request: StatusRequest): Promise<StatusResult> {
   const options: StatusWordOptions = {
     ...(request.waived === undefined ? {} : { waived: request.waived }),
     ...(request.reason === undefined ? {} : { reason: request.reason }),
