@@ -321,15 +321,23 @@ Git calls made over a checkout read no user or system config and run no hook, no
 and no configured filter, because a repository's content must not decide what Nova's own
 checkout and merge do. A check can reach the clone from its worktree, so before every phase
 Nova puts the clone's config back to what it writes and removes hooks, repository-local
-attributes and an alternates file. The calls that reach `origin` are the owner's: they use your
-SSH or credential setup with every prompt turned off.
+attributes, an alternates file, the pack caches (a commit-graph, a reverse index, a bitmap, the
+multi-pack-index), the `shallow` boundary file and every replacement ref it holds, loose or
+packed. The same calls are also told to ignore what a file could put in place of an object —
+no replacement ref, no graft, no commit-graph, no multi-pack-index — so a write that lands
+between the reset and the call changes nothing either. What a check writes into the clone is
+never what a later run reads, merges or checks out. The calls that reach `origin` are the
+owner's: they use your SSH or credential setup with every prompt turned off.
 
 ## Submission and evidence
 
 `task submit` names the lease, one commit id and optionally a summary. The commit id must be a full
 object id — 40 or 64 hexadecimal characters — because a short id is ambiguous, a ref name is
 something else the caller meant to say, and a value starting with `-` would be an option to
-git. Nova fetches that commit into the repo's bare clone from your working copy, so a commit on
+git. The id must also name a commit object itself: an annotated tag's own id is reachable and
+git peels a tag to the commit it names, which would record a name that was never the head of
+anything, so it is refused like any other id that is not a commit.
+Nova fetches that commit into the repo's bare clone from your working copy, so a commit on
 no branch at all is reachable and nothing has to be pushed; a commit your copy does not hold is
 refused with the task and the lease exactly as they were.
 A working copy that is a shallow clone is refused the same way, because its missing history

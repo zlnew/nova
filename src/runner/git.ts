@@ -18,6 +18,12 @@
  * runs as the owner's user and can do anything that user can, which is outside what this layer
  * can prevent.
  *
+ * The other half of the same problem is which *objects* git reads. A check can write a
+ * replacement ref, a graft file, a commit-graph or a multi-pack-index into the clone, and each of
+ * them makes git answer about one object with another one — a commit whose content it never
+ * looked at, a parent it never had, a history that is cut somewhere else. So every call is told
+ * to ignore all four, whether or not the reset before it had a chance to remove them.
+ *
  * Calls that reach a remote are different, and are not run from here: they need the owner's
  * credentials, so they use the owner's own config (see the access layer).
  */
@@ -36,6 +42,13 @@ export const GIT_TIMEOUT_MS = 120_000;
  * call cannot start a repack of somebody else's clone.
  */
 export const GIT_HARDENED_ARGS: readonly string[] = [
+  // No replacement ref may stand in for an object, and the caches that would answer ancestry
+  // questions instead of the commits themselves are not read at all.
+  '--no-replace-objects',
+  '-c',
+  'core.commitGraph=false',
+  '-c',
+  'core.multiPackIndex=false',
   '-c',
   'core.hooksPath=/dev/null',
   '-c',
@@ -64,12 +77,24 @@ export const GIT_HARDENED_ARGS: readonly string[] = [
 ];
 
 /**
+ * The environment a call needs so that no file can substitute an object for another: no
+ * replacement ref is followed, and the graft file git would read is an empty one. A call that
+ * builds its own environment from the owner's, rather than from `localGitEnv`, carries these
+ * too.
+ */
+export const GIT_NO_SUBSTITUTES: Readonly<Record<string, string>> = {
+  GIT_NO_REPLACE_OBJECTS: '1',
+  GIT_GRAFT_FILE: '/dev/null',
+};
+
+/**
  * The environment of a call that works on a checkout.
  *
  * Only what git itself needs is copied, and no config outside the clone is read: an empty
  * global and system config, and no system config at all. The four environment variables the
  * machine's tooling expects are the same ones a check gets, so a tool that works inside a
- * check works here too.
+ * check works here too. What a file in the clone could put in place of an object is left out
+ * (`GIT_NO_SUBSTITUTES`): no replacement ref and no graft file decides what is read.
  */
 export function localGitEnv(serviceEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const base = gitEnv({
@@ -80,6 +105,7 @@ export function localGitEnv(serviceEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   });
   return {
     ...base,
+    ...GIT_NO_SUBSTITUTES,
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_SYSTEM: '/dev/null',

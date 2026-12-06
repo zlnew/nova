@@ -18,7 +18,7 @@ import { internalError } from '../core/errors.ts';
 import { remoteGitEnv } from '../github/access.ts';
 import { runCommand } from '../process/command.ts';
 import { removeTree } from './cleanup.ts';
-import { gitCause, GIT_HARDENED_ARGS, GIT_TIMEOUT_MS, localGitEnv, runGit } from './git.ts';
+import { gitCause, GIT_HARDENED_ARGS, GIT_NO_SUBSTITUTES, GIT_TIMEOUT_MS, localGitEnv, runGit } from './git.ts';
 import { bareClonePath, commitId } from './paths.ts';
 
 interface CloneCall {
@@ -112,10 +112,22 @@ async function cloneFormat(
  * would make nova's own next fetch, checkout or merge run somebody's program or read somebody's
  * objects. So before each phase nova wipes them: the config file is replaced by the settings
  * nova relies on — the two remotes with their refspecs, and the object and ref format the clone
- * was made with, without which git cannot read it — `hooks/` and `info/` are removed, and
- * `objects/info/alternates` with them. The dangerous keys are also pinned on the command line (see the git layer), which
- * covers what a concurrent check could write between this reset and the call — the remaining
- * limit, which no reset can close without a sweeper.
+ * was made with, without which git cannot read it — `hooks/` and `info/` are removed, and with
+ * them the files that decide *which object git reads* rather than how it runs:
+ *
+ * - `objects/info/` holds alternate object stores and the commit-graph, so an object could be
+ *   read from somewhere else or a commit's parents taken from a file;
+ * - `objects/pack/multi-pack-index` and the `.graph`, `.rev` and `.bitmap` files beside a pack
+ *   are caches of the same kind, and a forged one answers about a different object or history;
+ * - `shallow` decides which commits count as the roots of a history;
+ * - `refs/replace/` maps one object onto another, loose or packed, so every replacement ref is
+ *   deleted, not only the ones in a folder;
+ * - `config.worktree` holds settings that only an `extensions.worktreeConfig` key would make git
+ *   read, and both go with the rest of the config.
+ *
+ * The dangerous keys are also pinned on the command line (see the git layer), which covers what
+ * a concurrent check could write between this reset and the call — the remaining limit, which no
+ * reset can close without a sweeper.
  *
  * A reset that cannot be written fails the phase: a clone whose config is unknown is not used.
  */
@@ -129,7 +141,12 @@ export async function restoreClone(options: CloneRestoreOptions): Promise<void> 
 
   removeTree(join(options.clone, 'hooks'));
   removeTree(join(options.clone, 'info'));
-  removeTree(join(options.clone, 'objects', 'info', 'alternates'));
+  removeTree(join(options.clone, 'objects', 'info'));
+  removeTree(join(options.clone, 'shallow'));
+  removeTree(join(options.clone, 'config.worktree'));
+  removeTree(join(options.clone, 'objects', 'pack', 'multi-pack-index'));
+  removeTree(join(options.clone, 'objects', 'pack', 'multi-pack-index.d'));
+  removePackCaches(join(options.clone, 'objects', 'pack'));
 
   // The new config is built beside the old one and renamed over it only when it is complete,
   // so a write that fails leaves the clone as it was rather than a clone with no settings.
@@ -166,6 +183,95 @@ export async function restoreClone(options: CloneRestoreOptions): Promise<void> 
     removeTree(built);
     throw error;
   }
+
+  await removeReplaceRefs(options.clone, { env, timeoutMs, ...signal });
+}
+
+/**
+ * The pack caches beside the packs: a commit-graph, a reverse index and a bitmap.
+ *
+ * None of them is needed to read a pack, and each is written by a check as easily as by git, so
+ * they are removed rather than trusted: a graph answers what a commit's parents are, and a
+ * bitmap which objects are present.
+ */
+function removePackCaches(packDir: string): void {
+  let entries;
+  try {
+    entries = readdirSync(packDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.isDirectory() || !/\.(?:graph|rev|bitmap)$/.test(entry.name)) continue;
+    removeTree(join(packDir, entry.name));
+  }
+}
+
+/**
+ * Deletes every replacement ref the clone holds, loose or packed.
+ *
+ * A replacement ref makes git answer about one object with another one entirely: a commit whose
+ * tree, parents and content it never read. They live in `refs/replace/` or in `packed-refs`, so
+ * the folder is not enough — what git lists is deleted, whichever file it is kept in. A listing
+ * that cannot be read fails the phase, because a clone whose refs are unknown is not used.
+ */
+async function removeReplaceRefs(
+  clone: string,
+  call: { readonly env: NodeJS.ProcessEnv; readonly timeoutMs: number; readonly signal?: AbortSignal },
+): Promise<void> {
+  // The remains of a clone a crash cut in half is not a repository yet, and holds no ref git
+  // would read; the probe after this reset decides whether it is kept at all.
+  if (!holdsRefs(clone)) return;
+  const listed = await runGit(['for-each-ref', '--format=%(refname)', 'refs/replace/'], { cwd: clone, ...call });
+  if (listed.failure !== null || listed.code !== 0) {
+    throw internalError(
+      `nova could not read the refs of ${clone}: ${gitCause(listed)}`,
+      'Nothing was read through the clone; the next run reads it again.',
+    );
+  }
+  const names = listed.stdout
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((name) => name !== '');
+  for (const name of names) {
+    const removed = await runGit(['update-ref', '--no-deref', '-d', name], { cwd: clone, ...call });
+    if (removed.failure !== null || removed.code !== 0) {
+      throw internalError(
+        `nova could not delete the ref ${name} of ${clone}: ${gitCause(removed)}`,
+        'Nothing was read through the clone; the next run reads it again.',
+      );
+    }
+  }
+  removeTree(join(clone, 'refs', 'replace'));
+}
+
+/**
+ * Whether the folder has the parts git reads a ref out of: a HEAD, an object store, and the ref
+ * store itself — the folder of loose refs, or the one a reftable repository keeps them in.
+ *
+ * A folder that has only some of them is the remains of a clone, not a repository: asking git
+ * about its refs there fails, and there is nothing to delete either.
+ */
+function holdsRefs(clone: string): boolean {
+  const file = (path: string): boolean => {
+    try {
+      return lstatSync(path).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const folder = (path: string): boolean => {
+    try {
+      return lstatSync(path).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+  return (
+    file(join(clone, 'HEAD')) &&
+    folder(join(clone, 'objects')) &&
+    (folder(join(clone, 'refs')) || folder(join(clone, 'reftable')))
+  );
 }
 
 /** What a refresh needs. */
@@ -271,7 +377,9 @@ export async function ensureBareClone(options: BareCloneOptions): Promise<string
   const source = seedFromLocal ? options.localPath : options.remoteUrl;
   const env = seedFromLocal ? localGitEnv(options.env) : await remoteEnv(options);
   const cloned = await runCommand('git', [...GIT_HARDENED_ARGS, 'clone', '--bare', '--quiet', source, path], {
-    env,
+    // A clone seeded over the network runs with the owner's own environment, so what no file may
+    // substitute is said again here.
+    env: { ...env, ...GIT_NO_SUBSTITUTES },
     timeoutMs,
     ...(options.signal === undefined ? {} : { signal: options.signal }),
   });
@@ -376,7 +484,9 @@ export async function refreshClone(options: RefreshOptions): Promise<void> {
     'git',
     [...GIT_HARDENED_ARGS, ...pinned, '-C', options.clone, 'fetch', '--prune', 'origin'],
     {
-      env,
+      // The owner's own environment names the key this fetch uses, so the substitutions are
+      // added to it rather than inherited from the checkout environment.
+      env: { ...env, ...GIT_NO_SUBSTITUTES },
       timeoutMs,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     },
