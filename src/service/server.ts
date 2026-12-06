@@ -286,6 +286,9 @@ async function recoverRunsAfterCrash(
       onFailure: (run, cause) => {
         log.write({ level: 'error', event: 'run.recovery_failed', run, cause });
       },
+      onGroupsEnded: (run, groups) => {
+        log.write({ level: 'warn', event: 'run.check_stopped', run, groups: groups.length });
+      },
     });
     for (const run of removed) log.write({ level: 'info', event: 'run.recovered', run });
   } catch (error) {

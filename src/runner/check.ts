@@ -27,6 +27,7 @@ import type { ConfigCheck } from '../config/model.ts';
 import { parseTests } from '../reports/index.ts';
 import { clampedName, clampName, type ReportedTest } from '../reports/types.ts';
 import type { BlobStore } from '../store/blobs.ts';
+import { forgetCheckGroup, recordCheckGroup } from './groups.ts';
 import { createOutputBuffer, maskBytes, maskedForStore, type OutputBuffer } from './mask.ts';
 import type { Artifact, CheckEvidence, CheckResult, CheckTests } from './types.ts';
 
@@ -64,6 +65,11 @@ export interface CheckInput {
   readonly graceMs: number;
   readonly limits: CheckLimits;
   readonly blobs: BlobStore;
+  /**
+   * Where the group of each step is written down, so a service killed outright can end it at
+   * the next start. Absent, nothing is recorded and the group only ends with this process.
+   */
+  readonly groupsDir?: string | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly now: () => number;
 }
@@ -107,6 +113,19 @@ function runStep(command: string, input: CheckInput, deadline: number, log: Outp
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
+    // Written down as soon as the command exists: a service killed outright runs no cleanup at
+    // all, and the next start finds the group through this record. Asking the system runs
+    // beside the check, never on the loop that reads what the check writes.
+    let recorded: string | null = null;
+    if (input.groupsDir !== undefined && child.pid !== undefined) {
+      void recordCheckGroup(input.groupsDir, child.pid).then((file) => {
+        if (file === null) return;
+        // A check that ended before the record was written leaves nothing to end at the start.
+        if (settled) forgetCheckGroup(file);
+        else recorded = file;
+      });
+    }
+
     const killGroup = (signal: NodeJS.Signals): void => {
       const pid = child.pid;
       if (pid === undefined) return;
@@ -132,6 +151,7 @@ function runStep(command: string, input: CheckInput, deadline: number, log: Outp
       // Nothing the check started in its group survives it, and nothing it left behind keeps a
       // pipe open. A process that left the group is not reached; the run's folder reports it.
       killGroup('SIGKILL');
+      forgetCheckGroup(recorded);
       child.stdout?.destroy();
       child.stderr?.destroy();
       resolve(stop === null ? outcome : { kind: stop });

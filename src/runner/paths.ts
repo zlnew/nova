@@ -9,6 +9,7 @@
  */
 import { join } from 'node:path';
 import { internalError } from '../core/errors.ts';
+import { GROUPS_DIR } from './groups.ts';
 
 /** An id used as a folder name: letters, digits, `-` and `_`, and it may not start with a dot. */
 const PATH_ID = /^[0-9A-Za-z][0-9A-Za-z_-]{0,63}$/;
@@ -54,12 +55,14 @@ export function commitId(value: unknown): string {
 
 /** Where one run's files live. */
 export interface RunPaths {
-  /** The run's own folder, holding the checkout and the check outputs. */
+  /** The run's own folder, holding the checkout, the check outputs and the group records. */
   readonly dir: string;
   /** The detached worktree holding the merge result. */
   readonly worktree: string;
   /** The folder the checks write into. */
   readonly out: string;
+  /** The record of each check's process group, so a crash cannot leave one running. */
+  readonly groups: string;
   /** Where one check's report is expected. */
   report(check: string): string;
 }
@@ -73,6 +76,7 @@ export function runPaths(runsDir: string, runId: unknown): RunPaths {
     dir,
     worktree: join(dir, 'wt'),
     out,
+    groups: join(dir, GROUPS_DIR),
     report: (check: string) => join(out, checkName(check)),
   };
 }

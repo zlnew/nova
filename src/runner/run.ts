@@ -250,6 +250,7 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
                 graceMs,
                 limits,
                 blobs: deps.blobs,
+                groupsDir: paths.groups,
                 ...(deps.signal === undefined ? {} : { signal: deps.signal }),
                 now: () => Date.now(),
               }),

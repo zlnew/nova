@@ -4,7 +4,9 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileS
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ulid } from '../../src/store/id.ts';
-import { sandbox, startService, type Sandbox } from './helpers.ts';
+import { connectMcp, dataOf } from '../mcp/helpers.ts';
+import { submitFixture } from '../submit/fixture.ts';
+import { sandbox, startService, waitFor, type Sandbox } from './helpers.ts';
 
 /** `git` for building the state a crashed run leaves: no user or system config can change it. */
 function gitEnv(box: Sandbox): NodeJS.ProcessEnv {
@@ -124,3 +126,71 @@ test('NFR-07.2 a run folder that cannot be removed is logged and the service sti
     box.dispose();
   }
 });
+
+/** True while the process answers, as a check left running by a killed service would. */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test(
+  'a check does not outlive the service that started it, and the restart ends it before the rerun',
+  { timeout: 120_000 },
+  async () => {
+    // The check records its own pid and waits, and on a later run it says whether the pid the
+    // killed service left behind was still running when the rerun started.
+    const fixture = await submitFixture({
+      checkRun:
+        'if [ -f "$HOME/old-pid" ]; then ' +
+        'if kill -0 "$(cat "$HOME/old-pid")" 2>/dev/null; then echo alive > "$HOME/rerun-saw"; ' +
+        'else echo gone > "$HOME/rerun-saw"; fi; fi; ' +
+        'echo $$ >> "$HOME/check-pids"; sleep 30',
+    });
+    const ownerHome = join(fixture.box.root, 'owner-home');
+    // The check's HOME, which it writes its evidence into.
+    mkdirSync(ownerHome, { recursive: true });
+    const pids = join(ownerHome, 'check-pids');
+    const rerunSaw = join(ownerHome, 'rerun-saw');
+    let service = await startService(fixture.home, { env: fixture.env });
+    const mcp = await connectMcp(fixture.home, fixture.env);
+    let pid = 0;
+
+    try {
+      const lease = String(dataOf(await mcp.call('nova_claim', { task: fixture.taskKey, agent: 'claude' }))['lease_id']);
+      const commit = fixture.commit({ add: { 'src/ok.txt': 'ok\n' }, message: 'the work' });
+      assert.notEqual((await mcp.call('nova_submit', { task: fixture.taskKey, lease_id: lease, commit })).isError, true);
+
+      await waitFor(() => existsSync(pids) && readFileSync(pids, 'utf8').trim() !== '', 30_000, 'the check to start');
+      pid = Number.parseInt(readFileSync(pids, 'utf8').trim().split('\n')[0] as string, 10);
+      assert.ok(pid > 1);
+
+      // The service dies with the check still running: nothing in it runs any cleanup.
+      writeFileSync(join(ownerHome, 'old-pid'), String(pid));
+      await service.stop('SIGKILL');
+      assert.equal(alive(pid), true, 'the check of the killed service is still running');
+
+      service = await startService(fixture.home, { env: fixture.env });
+      await waitFor(() => existsSync(rerunSaw), 60_000, 'the rerun of the check');
+      assert.equal(readFileSync(rerunSaw, 'utf8').trim(), 'gone', 'the rerun started beside the check of the dead service');
+      assert.equal(alive(pid), false, 'the check of the killed service is gone');
+
+      const stopped = logEntries(fixture.box).filter((entry) => entry['event'] === 'run.check_stopped');
+      assert.deepEqual(stopped.map((entry) => entry['groups']), [1], 'the start says which group it ended');
+    } finally {
+      if (pid > 1) {
+        try {
+          process.kill(-pid, 'SIGKILL');
+        } catch {
+          // Already gone.
+        }
+      }
+      await mcp.close();
+      await service.stop();
+      await fixture.dispose();
+    }
+  },
+);
