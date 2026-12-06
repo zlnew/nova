@@ -83,6 +83,7 @@ test('M2 a claimed task is disclosed on GitHub: pushed, opened as a pull request
     assert.deepEqual(
       ours.map((status) => status.state),
       ['pending', 'pending', 'success'],
+      JSON.stringify(ours.map((status) => [status.state, status.description])),
     );
     assert.match(ours[0]?.description ?? '', /^(L0|L1) queued #\d+:[0-9a-f]{12}$/);
     assert.match(ours[1]?.description ?? '', /^(L0|L1) verifying #\d+:[0-9a-f]{12}$/);

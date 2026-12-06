@@ -4,7 +4,7 @@ import { appendEvent } from '../../src/core/events.ts';
 import { withTx } from '../../src/store/db.ts';
 import { createGitHubApi } from '../../src/publish/client.ts';
 import { DESCRIPTION_LIMIT, anchorOf } from '../../src/publish/description.ts';
-import { publishOutcome, publishSubmission, publishVerifying } from '../../src/publish/publish.ts';
+import { publishOutcome, publishSubmission, publishVerifying, resumePublishing } from '../../src/publish/publish.ts';
 import { postVerifyStatus } from '../../src/publish/status.ts';
 import type { StatusRecord } from '../fake/state.ts';
 import { publishBox, type PublishBox } from './helpers.ts';
@@ -180,5 +180,32 @@ test('FR-409.2 a run that only a waiver let through says how many gates were wai
     assert.match(body, /config-change: WAIVED/);
   } finally {
     await box.close();
+  }
+});
+
+test('FR-603.1 two publishes of one pull request at once take turns: one pull request, one queued status, and verifying stays last', async () => {
+  for (const stagger of [0, 25, 50, 75, 100, 150, 200, 300]) {
+    const box = await publishBox();
+    try {
+      const work = await box.work();
+      // The worker and the poll cycle both find the pull request without a number.
+      const worker = publishSubmission(box.deps(), work.claimed);
+      const cycle = new Promise<Awaited<ReturnType<typeof resumePublishing>>>((resolve) => {
+        setTimeout(() => {
+          resolve(resumePublishing(box.deps()));
+        }, stagger);
+      });
+      assert.equal((await worker).kind, 'published');
+      assert.equal((await publishVerifying(box.deps(), work.claimed)).kind, 'status');
+      const cycled = await cycle;
+      assert.ok(cycled.length <= 2);
+
+      const pulls = box.repo.pulls.filter((pull) => pull.head_ref === 'feature/one');
+      assert.equal(pulls.length, 1, 'one pull request');
+      const words = statusesOf(box, work.commit).map((status) => status.description.replace(/ #\d+:[0-9a-f]{12}$/, ''));
+      assert.deepEqual(words, ['L0 queued', 'L0 verifying'], 'queued, then verifying, and never queued again after it');
+    } finally {
+      await box.close();
+    }
   }
 });

@@ -29,7 +29,7 @@ import { findTaskById, type TaskRow } from '../tasks/store.ts';
 import { approvedRequirements } from '../specs/approved.ts';
 import { WAIVABLE_GATES, waivedGates } from '../waivers/live.ts';
 import { composeBody, novaSection, type BodyFacts, type BodyGate, type BodyRule } from './body.ts';
-import { createGitHubApi, type GitHubApi, type GitHubFailure } from './client.ts';
+import { createGitHubApi, serialize, type GitHubApi, type GitHubFailure } from './client.ts';
 import { systemClock, type GitHubLimiter, type LimiterClock } from './limiter.ts';
 import { ensurePull, closePull } from './pr.ts';
 import { pushCommit } from './push.ts';
@@ -219,7 +219,11 @@ function note(deps: PublishDeps, event: string, detail: Record<string, unknown>)
  * not be read: a GitHub action that cannot authenticate waits for the next cycle rather than
  * guessing, and the run goes on locally either way.
  */
-export async function publishSubmission(deps: PublishDeps, subject: RunSubject): Promise<PublishOutcome> {
+export function publishSubmission(deps: PublishDeps, subject: RunSubject): Promise<PublishOutcome> {
+  return exclusively(subject.pr.id, () => submission(deps, subject));
+}
+
+async function submission(deps: PublishDeps, subject: RunSubject): Promise<PublishOutcome> {
   const now = deps.now?.() ?? new Date();
   const repo = repoOf(deps.db, subject.pr.repo_id);
   if (repo === undefined) return { kind: 'failed', cause: 'the pull request points at a repo that does not exist' };
@@ -281,7 +285,11 @@ export async function publishSubmission(deps: PublishDeps, subject: RunSubject):
 }
 
 /** The run has started: the status on the head says so. */
-export async function publishVerifying(deps: PublishDeps, subject: RunSubject): Promise<PublishOutcome> {
+export function publishVerifying(deps: PublishDeps, subject: RunSubject): Promise<PublishOutcome> {
+  return exclusively(subject.pr.id, () => verifying(deps, subject));
+}
+
+async function verifying(deps: PublishDeps, subject: RunSubject): Promise<PublishOutcome> {
   const now = deps.now?.() ?? new Date();
   const repo = repoOf(deps.db, subject.pr.repo_id);
   if (repo === undefined) return { kind: 'failed', cause: 'the pull request points at a repo that does not exist' };
@@ -310,7 +318,11 @@ export async function publishVerifying(deps: PublishDeps, subject: RunSubject): 
  * never PASS. A run that was interrupted or dropped left its pull request where it was, and
  * nothing is rewritten for it beyond what its own state already says.
  */
-export async function publishOutcome(deps: PublishDeps, subject: RunSubject): Promise<PublishOutcome> {
+export function publishOutcome(deps: PublishDeps, subject: RunSubject): Promise<PublishOutcome> {
+  return exclusively(subject.pr.id, () => settled(deps, subject));
+}
+
+async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishOutcome> {
   const now = deps.now?.() ?? new Date();
   const repo = repoOf(deps.db, subject.pr.repo_id);
   if (repo === undefined) return { kind: 'failed', cause: 'the pull request points at a repo that does not exist' };
@@ -366,42 +378,56 @@ export async function publishOutcome(deps: PublishDeps, subject: RunSubject): Pr
  * a cycle that runs this and finds nothing to do makes no request at all.
  */
 export async function resumePublishing(deps: PublishDeps): Promise<PublishOutcome[]> {
-  const rows = deps.db
-    .prepare(
-      `SELECT p.id AS id, p.repo_id AS repo_id, p.number AS number, p.head_sha AS head_sha, p.state AS state,
+  const rows = deps.db.prepare(`${PENDING_PUBLISH} ORDER BY p.created_at, p.rowid`).all() as Array<Record<string, unknown>>;
+
+  const outcomes: PublishOutcome[] = [];
+  for (const row of rows) {
+    // The worker may be publishing this very pull request, and what it has done by the time the
+    // turn comes is what counts: the question is asked again inside it.
+    const done = await exclusively(String(row['id']), async (): Promise<PublishOutcome[]> => {
+      const still = deps.db.prepare(`${PENDING_PUBLISH} AND p.id = ?`).get(String(row['id']));
+      if (still === undefined) return [];
+      const pr = findManagedPr(deps.db, String(row['id']));
+      const task = pr?.task_id === null || pr?.task_id === undefined ? undefined : findTaskById(deps.db, pr.task_id);
+      if (pr === undefined || task === undefined) return [];
+      const run = newestRun(deps.db, pr.id);
+      if (run === undefined) return [];
+
+      const subject: RunSubject = { run, pr, task };
+      if (pr.number !== null) {
+        // The body's marked section and the status travel together, so a cycle that restores one
+        // never leaves the other behind.
+        return [await settled(deps, subject)];
+      }
+      // The pull request never got opened: the whole step is done again, and the status that
+      // follows it says what the run it belongs to came to.
+      const published = await submission(deps, subject);
+      return published.kind === 'published' ? [published, await settled(deps, subject)] : [published];
+    });
+    outcomes.push(...done);
+  }
+  return outcomes;
+}
+
+/** The pull requests whose GitHub side has not happened yet, as one query that more can be added to. */
+const PENDING_PUBLISH = `SELECT p.id AS id, p.repo_id AS repo_id, p.number AS number, p.head_sha AS head_sha, p.state AS state,
               t.id AS task_id
          FROM managed_prs p JOIN tasks t ON t.id = p.task_id
         WHERE p.head_sha IS NOT NULL AND p.state != 'closed'
           AND t.state NOT IN ('PROPOSED', 'READY', 'IN_PROGRESS', 'CANCELLED')
           AND (p.number IS NULL
                OR NOT EXISTS (SELECT 1 FROM statuses s
-                               WHERE s.repo_id = p.repo_id AND s.sha = p.head_sha AND s.outcome = 'posted'))
-        ORDER BY p.created_at, p.rowid`,
-    )
-    .all() as Array<Record<string, unknown>>;
+                               WHERE s.repo_id = p.repo_id AND s.sha = p.head_sha AND s.outcome = 'posted'))`;
 
-  const outcomes: PublishOutcome[] = [];
-  for (const row of rows) {
-    const pr = findManagedPr(deps.db, String(row['id']));
-    const task = pr?.task_id === null || pr?.task_id === undefined ? undefined : findTaskById(deps.db, pr.task_id);
-    if (pr === undefined || task === undefined) continue;
-    const run = newestRun(deps.db, pr.id);
-    if (run === undefined) continue;
-
-    const subject: RunSubject = { run, pr, task };
-    if (pr.number !== null) {
-      // The body's marked section and the status travel together, so a cycle that restores one
-      // never leaves the other behind.
-      outcomes.push(await publishOutcome(deps, subject));
-      continue;
-    }
-    // The pull request never got opened: the whole step is done again, and the status that
-    // follows it says what the run it belongs to came to.
-    const published = await publishSubmission(deps, subject);
-    outcomes.push(published);
-    if (published.kind === 'published') outcomes.push(await publishOutcome(deps, subject));
-  }
-  return outcomes;
+/**
+ * Runs one step of publishing a pull request while no other step of it runs.
+ *
+ * The worker that verifies a task and the poll cycle that retries what GitHub did not get both
+ * publish the same pull request; without turns, a cycle that found it half done could post the
+ * queued status again after the run had started.
+ */
+function exclusively<T>(prId: string, work: () => Promise<T>): Promise<T> {
+  return serialize(`publish:${prId}`, work);
 }
 
 /** The newest run of one pull request, whatever state it came to. */
