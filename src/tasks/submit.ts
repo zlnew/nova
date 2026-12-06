@@ -8,9 +8,11 @@
  * does not have, and not an argument that could be read as a git option.
  *
  * The lease is checked twice: once before the fetch, so a caller that lost the task is told so
- * at once, and again inside the transaction that records the submission, because a release or
- * a fresh claim can happen while the fetch runs. Only the second check decides, and a lease
- * that is no longer held writes nothing — not a submission, not a run, not a task state.
+ * at once, and again inside the transaction that records the submission, because a release, a
+ * fresh claim or a lease running out can happen while the fetch runs. The second check reads
+ * the clock again rather than the one the first read, so a lease that expired during the fetch
+ * is refused like one that was released. Only the second check decides, and a lease that is no
+ * longer held writes nothing — not a submission, not a run, not a task state.
  *
  * Everything that follows the fetch is one transaction: the pull request row, the submission,
  * the end of the lease, the task's move to SUBMITTED and the run that is queued for it. A
@@ -57,7 +59,10 @@ export interface SubmitInput {
   readonly summary?: string | undefined;
   /** `terminal` or `mcp`, as the transition records it. */
   readonly route: string;
+  /** The instant the call started, which the first lease check reads; a test fixes it. */
   readonly now?: Date | undefined;
+  /** The clock the transaction reads again; defaults to the system clock. */
+  readonly clock?: (() => Date) | undefined;
   readonly env: DecisionEnv;
   readonly layout: StateLayout;
   readonly git: SubmitGit;
@@ -183,7 +188,9 @@ function prFor(
  * lease is read again inside it, and everything the submission writes commits together.
  */
 export async function submitTask(db: DatabaseSync, input: SubmitInput): Promise<Submitted> {
-  const now = input.now ?? new Date();
+  // Read again inside the transaction: the fetch can outlast the lease (see below).
+  const clock = (): Date => input.clock?.() ?? input.now ?? new Date();
+  const now = clock();
   const leaseId = input.lease_id.trim();
   const commit = commitOf(input.commit);
   const summary = summaryOf(input.summary);
@@ -241,9 +248,11 @@ export async function submitTask(db: DatabaseSync, input: SubmitInput): Promise<
   assertBeforeDeadline(input.deadline);
 
   withTx(db, (tx) => {
-    // The fetch is where a release or a fresh claim slips in, so the holder is proven again
-    // inside the transaction that would record the submission.
-    const held = requireHeldLease(tx, input.key, leaseId, now);
+    // The fetch is where a release, a fresh claim or the end of the lease slips in, so the
+    // holder is proven again inside the transaction that would record the submission, against
+    // the clock as it is now and not as it was before the fetch.
+    const at = clock();
+    const held = requireHeldLease(tx, input.key, leaseId, at);
     assertBeforeDeadline(input.deadline);
 
     const approved = approvedConfig(tx, input.env, held.repo_id);
@@ -254,19 +263,19 @@ export async function submitTask(db: DatabaseSync, input: SubmitInput): Promise<
       );
     }
     const rule = matchRule(approved.config, held.source, held.target);
-    const pr = prFor(tx, held, rule, commit, now);
+    const pr = prFor(tx, held, rule, commit, at);
     tx.prepare('UPDATE tasks SET pr_id = ? WHERE id = ?').run(pr.id, held.id);
 
     tx.prepare('INSERT INTO submissions (id, task_id, commit_sha, summary, agent, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(
-      ulid(now.getTime()),
+      ulid(at.getTime()),
       held.id,
       commit,
       summary,
       held.lease_holder ?? 'agent',
-      now.toISOString(),
+      at.toISOString(),
     );
 
-    const run = enqueueRun(tx, { pr_id: pr.id, head: commit, config_digest: approved.version.digest, now });
+    const run = enqueueRun(tx, { pr_id: pr.id, head: commit, config_digest: approved.version.digest, now: at });
 
     const outcome = transition(tx, {
       key: held.key,
@@ -274,7 +283,7 @@ export async function submitTask(db: DatabaseSync, input: SubmitInput): Promise<
       by: 'agent',
       actor: `agent:${held.lease_holder ?? 'agent'}`,
       route: input.route,
-      now,
+      now: at,
       // The lease id is the holder's proof: the event says which commit was submitted and
       // which run was queued, never which id it was told.
       data: { commit, run: run.id, agent: held.lease_holder, summary },

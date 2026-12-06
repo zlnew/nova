@@ -363,9 +363,9 @@ checkout, while its fetch of `origin` is a turn of its own, so a slow or unreach
 delays the runs queued behind it and never a submission.
 
 The lease is proven once before the fetch and again inside the transaction that records the
-submission, because a release or a fresh claim can happen while the fetch runs. A submission
-that names a lease its caller no longer holds writes nothing: no submission, no run, no state
-change. The write itself is one transaction — the pull request row, the submission, the end of
+submission, because a release, a fresh claim — or the lease running out — can happen while the
+fetch runs; the transaction reads the clock again for that last one. A submission that names a
+lease its caller no longer holds writes nothing: no submission, no run, no state change. The write itself is one transaction — the pull request row, the submission, the end of
 the lease, the task's move to SUBMITTED and the run queued for it — and the call returns as
 soon as it commits. A caller that gave up before then, measured by the deadline it sent, leaves
 nothing half-made behind.
