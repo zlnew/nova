@@ -58,8 +58,12 @@ const INVISIBLE_MARKS = /[\\*_`~]|\p{Cf}/gu;
 /** The dashes a hyphen is easily replaced by. */
 const OTHER_DASHES = /[\u2010-\u2015\u2212]/g;
 const CODE_SPAN = /`[^`]*`/g;
-/** The Verify marker anywhere on a line, emphasised or not. */
-const VERIFY_NAMED = /(?:^|[^A-Za-z0-9])Verify[*_]{0,2}:/;
+/**
+ * The Verify marker anywhere on a line, however it is dressed: emphasised, spaced before the
+ * colon, or in another case. A marker is never a pointer: it says how a criterion is proven, so
+ * a line that carries one is read for it or refused, never approved with no pointer.
+ */
+const VERIFY_NAMED = /(?:^|[^A-Za-z0-9])Verify[*_]{0,2}[ \t]*:/i;
 /** A code fence: up to three spaces, then the mark and what follows it. */
 const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 /** The Verify marker and the pointers after it, on the AC's own line. */
@@ -426,6 +430,14 @@ export function parseSpec(text: string): ParsedSpec {
       remember(acIds, id, number, 'AC', problems);
       if (requirement !== open.id) {
         problems.push({ line: number, message: `AC ${id} does not start with the requirement id ${open.id}` });
+      }
+      // A marker the exact form does not read is not silently dropped: the pointers after it
+      // would never be seen, so a check it names could go unchecked.
+      if (namesVerify(text)) {
+        problems.push({
+          line: number,
+          message: `AC ${id} has a Verify marker that is not written \`Verify: <pointer>\``,
+        });
       }
       for (const pointer of pointers) {
         const why = pointerProblem(pointer);
