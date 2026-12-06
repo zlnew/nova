@@ -118,13 +118,27 @@ export function taskRows(): TaskRows {
     projectId,
     repoId,
     prefix: 'APP',
-    insert: taskInserter(db, projectId, repoId),
+    insert: taskInserter(db, projectId, repoId, branchHandout()),
     close: () => {
       db.close();
       rmSync(root, { recursive: true, force: true });
     },
   };
   return rows;
+}
+
+/**
+ * The branches the sandbox hands out: one per task, so no two tasks it makes share a branch.
+ *
+ * A second live task on one source branch is refused, so a fixture that needs several tasks
+ * gives each of them a branch of its own. The first is the branch the seed remote carries.
+ */
+function branchHandout(): () => string {
+  let handed = 0;
+  return () => {
+    handed += 1;
+    return handed === 1 ? 'feature/one' : `feature/one-${String(handed)}`;
+  };
 }
 
 export interface InsertOptions {
@@ -139,6 +153,7 @@ function taskInserter(
   db: DatabaseSync,
   projectId: string,
   repoId: string,
+  nextSource: () => string,
 ): (state: string, options?: InsertOptions) => string {
   return (state, options = {}) => {
     let key = options.key;
@@ -165,7 +180,7 @@ function taskInserter(
       'an objective',
       options.maintenance ?? null,
       JSON.stringify(options.reqIds ?? []),
-      'feature/one',
+      nextSource(),
       null,
       'main',
       '[]',
@@ -263,6 +278,7 @@ export function taskSandbox(options: TaskSandboxOptions = {}): TaskSandbox {
   const { projectId, repoId } = registerRows(db, root, seeded.clone);
   const blobsRoot = join(root, 'blobs');
   const decisionEnv: DecisionEnv = { blobs: createBlobStore(blobsRoot) };
+  const nextSource = branchHandout();
   const kinds = createDecisionKinds([
     configApproveKind,
     specApproveKind,
@@ -286,7 +302,7 @@ export function taskSandbox(options: TaskSandboxOptions = {}): TaskSandbox {
     kinds,
     git: { env, timeoutMs: 30_000 },
     now: NOW,
-    insertTask: taskInserter(db, projectId, repoId),
+    insertTask: taskInserter(db, projectId, repoId, nextSource),
     main: seeded.main,
     feature: seeded.feature,
     write: (path, text) => {
@@ -330,7 +346,7 @@ export function taskSandbox(options: TaskSandboxOptions = {}): TaskSandbox {
         cwd: seeded.clone,
         objective: 'add a widget',
         req_ids: ['FR-101'],
-        source: 'feature/one',
+        source: nextSource(),
         target: 'main',
         actor: 'owner',
         route: 'terminal',

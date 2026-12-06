@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
 import { publishSubmission } from '../../src/publish/publish.ts';
+import { loadTask } from '../../src/tasks/store.ts';
 import { waitFor } from '../process/helpers.ts';
 import { publishBox } from '../publish/helpers.ts';
 import { dataOf, m2Rig, type M2Rig } from './m2-rig.ts';
@@ -84,7 +85,11 @@ test('F4 a second task on the source branch of a live task does not overwrite it
   const box = await publishBox();
   try {
     const a = await box.box.create({ source: 'feature/shared', objective: 'task A' });
-    const b = await box.box.create({ source: 'feature/shared', objective: 'task B' });
+    // A second live task on that branch is refused at creation, so B is put there the only other
+    // way a row comes to exist: written into the store.
+    const made = await box.box.create({ source: 'feature/other', objective: 'task B' });
+    box.db.prepare('UPDATE tasks SET source = ? WHERE id = ?').run('feature/shared', made.id);
+    const b = loadTask(box.db, made.key);
     const wa = await box.work({ task: a });
     assert.equal((await publishSubmission(box.deps(), wa.claimed)).kind, 'published');
     const wb = await box.work({ task: b, from: 'target' });

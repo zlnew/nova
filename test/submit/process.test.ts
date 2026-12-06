@@ -282,7 +282,8 @@ test('NFR-06.2 NFR-06.3 a submission does not wait for another run to fetch a sl
       cwd: fixture.clone,
       objective: 'more work while another run fetches',
       req_ids: ['FR-101'],
-      source: 'feature/one',
+      // A branch of its own: a second live task may not share one.
+      source: 'feature/two',
       target: 'main',
       actor: 'owner',
       route: 'terminal',
