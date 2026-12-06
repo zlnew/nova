@@ -198,6 +198,21 @@ test('closing a suite that was never opened does not end the suite around it', (
   );
 });
 
+test('a few megabytes of hostile report are read in one pass', () => {
+  const parts: string[] = ['<testsuites>'];
+  // Unclosed suites, ampersands that end no entity, a long comment and junk tags, all at once.
+  parts.push('<!--' + 'c'.repeat(500_000) + '-->');
+  parts.push('<testcase name="' + '&a'.repeat(700_000) + '"/>');
+  for (let index = 0; index < 4_000; index += 1) parts.push('<testsuite name="&nope; a > b"></x>');
+  parts.push('</testsuites>');
+  const report = parts.join('');
+  const started = Date.now();
+  const parsed = parseJunit(Buffer.from(report, 'utf8'));
+  const took = Date.now() - started;
+  assert.ok(took < 4_000, `reading ${String(report.length)} bytes took ${String(took)} ms`);
+  assert.notEqual(parsed.problem, null, 'the report is refused for its nesting, and said so');
+});
+
 test('a report over the byte limit is refused before it is decoded', () => {
   const overLimit = Buffer.alloc(8 * 1024 * 1024 + 1, 0x3c);
   const parsed = parseJunit(overLimit);
