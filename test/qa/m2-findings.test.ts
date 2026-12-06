@@ -41,7 +41,7 @@ test('F1 a task objective with the Nova markers cannot add or move a marked sect
   }
 });
 
-test('F2 the pull request title is one line of at most 256 characters, whatever the objective', on, async () => {
+test('F2 the pull request title is one line of at most 256 characters, whatever the objective', async () => {
   const r = await m2Rig();
   try {
     const key = await propose(r, { objective: `${'long objective '.repeat(30)}\nsecond line` });

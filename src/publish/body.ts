@@ -11,6 +11,8 @@
  * section is added or replaced, so what a person wrote around it stays exactly as it was.
  */
 
+import { oneLine } from './title.ts';
+
 /** The marker the section a run writes starts with. */
 export const NOVA_START = '<!-- nova -->';
 
@@ -102,7 +104,7 @@ function ruleLine(rule: BodyRule): string {
 /** The generated half: everything a reader needs to know what this pull request is. */
 function generatedHalf(facts: BodyFacts): string {
   const objective = readableText(facts.objective);
-  const lines = [`# ${facts.key}: ${objective}`, '', '## Objective', objective, ''];
+  const lines = [`# ${facts.key}: ${oneLine(objective)}`, '', '## Objective', objective, ''];
 
   if (facts.maintenance_reason !== null && facts.maintenance_reason.trim() !== '') {
     lines.push('## Maintenance reason', readableText(facts.maintenance_reason), '');

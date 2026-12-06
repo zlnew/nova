@@ -34,6 +34,7 @@ import { systemClock, type GitHubLimiter, type LimiterClock } from './limiter.ts
 import { ensurePull, closePull } from './pr.ts';
 import { pushCommit } from './push.ts';
 import { postVerifyStatus, type StatusResult } from './status.ts';
+import { pullTitle } from './title.ts';
 
 /**
  * The longest a publishing step — the one before a run in particular — may spend waiting on
@@ -313,7 +314,7 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
     pr,
     body: composeBody(facts, section),
     section,
-    title: `${task.key}: ${task.objective}`,
+    title: pullTitle(task.key, task.objective),
   });
   if (!ensured.ok) return failureOf(ensured);
 
@@ -403,7 +404,7 @@ async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishO
     pr,
     body: composeBody(facts, section),
     section,
-    title: `${task.key}: ${task.objective}`,
+    title: pullTitle(task.key, task.objective),
   });
   if (!ensured.ok) return failureOf(ensured);
 
