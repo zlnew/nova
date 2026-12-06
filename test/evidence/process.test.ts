@@ -237,3 +237,68 @@ test('a commit that shares no history with the target is judged once, and no lat
     await fixture.dispose();
   }
 });
+
+/** Gives `main` a history and replaces the owner's copy with a shallow clone of the remote. */
+function makeOwnerShallow(fixture: SubmitFixture): void {
+  const git = (cwd: string, args: readonly string[]): string =>
+    execFileSync('git', ['-C', cwd, ...args], { env: fixture.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const remote = join(fixture.box.root, 'remotes', 'app.git');
+  const seed = join(fixture.box.root, 'seed');
+  git(seed, ['checkout', '--quiet', 'main']);
+  git(seed, ['-c', 'user.name=Owner', '-c', 'user.email=owner@example.test', 'commit', '--quiet', '--allow-empty', '-m', 'later']);
+  git(seed, ['push', '--quiet', remote, 'main']);
+
+  rmSync(fixture.clone, { recursive: true, force: true });
+  git(fixture.box.root, ['clone', '--quiet', '--depth', '1', '--no-single-branch', `file://${remote}`, fixture.clone]);
+  git(fixture.clone, ['remote', 'set-url', 'origin', 'git@github.com:acme/app.git']);
+  assert.equal(git(fixture.clone, ['rev-parse', '--is-shallow-repository']), 'true');
+}
+
+test("a shallow owner's copy still gets a verdict, for unrelated work and for work on the target", async () => {
+  const fixture = await submitFixture();
+  makeOwnerShallow(fixture);
+  const env = { ...fixture.env, NOVA_POLL_MS: '100' };
+  const service = await startService(fixture.home, { env });
+  const mcp = await connectMcp(fixture.home, env);
+
+  const submit = async (commit: string): Promise<void> => {
+    const claimed = dataOf(await mcp.call('nova_claim', { task: fixture.taskKey, agent: 'claude' }));
+    dataOf(
+      await mcp.call('nova_submit', {
+        task: fixture.taskKey,
+        lease_id: String(claimed['lease_id']),
+        commit,
+        summary: 'work from a shallow copy',
+      }),
+    );
+  };
+  const outcomeOf = async (commit: string): Promise<unknown> => {
+    let outcome: unknown;
+    await waitFor(() => {
+      const db = fixture.readOnly();
+      try {
+        const row = db.prepare("SELECT outcome FROM runs WHERE head = ? AND state = 'done'").get(commit);
+        outcome = row?.['outcome'];
+        return row !== undefined;
+      } finally {
+        db.close();
+      }
+    }, 20_000, `the run of ${commit}`);
+    return outcome;
+  };
+
+  try {
+    const unrelated = orphanCommit(fixture);
+    await submit(unrelated);
+    assert.equal(await outcomeOf(unrelated), 'changes_requested');
+
+    const related = fixture.commit({ add: { 'src/ok.txt': 'ok\n' } });
+    await waitForState(mcp, fixture.taskKey, ['CHANGES_REQUESTED']);
+    await submit(related);
+    assert.equal(await outcomeOf(related), 'verified');
+  } finally {
+    await mcp.close().catch(() => undefined);
+    await service.stop().catch(() => undefined);
+    await fixture.dispose();
+  }
+});

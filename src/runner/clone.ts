@@ -372,9 +372,19 @@ export async function refreshClone(options: RefreshOptions): Promise<void> {
     '-c',
     'remote.origin.uploadpack=git-upload-pack',
   ];
+  // A clone seeded from a shallow working copy is shallow too, and a plain fetch leaves it so:
+  // the missing history would hide what a submission and the target share.
+  const shallow = await runGit(['rev-parse', '--is-shallow-repository'], {
+    cwd: options.clone,
+    env: localGitEnv(options.env),
+    timeoutMs,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+  const deepen = shallow.failure === null && shallow.stdout.trim() === 'true' ? ['--unshallow'] : [];
+
   const fetched = await runCommand(
     'git',
-    [...GIT_HARDENED_ARGS, ...pinned, '-C', options.clone, 'fetch', '--prune', 'origin'],
+    [...GIT_HARDENED_ARGS, ...pinned, '-C', options.clone, 'fetch', '--prune', ...deepen, 'origin'],
     {
       env,
       timeoutMs,

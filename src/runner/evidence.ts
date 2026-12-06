@@ -154,7 +154,8 @@ export function gateResults(result: RunResult): { rows: EvidenceRow[]; verdicts:
         text: 'the merge could not decide this path',
       }),
     );
-    const summary = `the merge conflicts in ${pathsText(result.merge.paths)}`;    return {
+    const summary = `the merge conflicts in ${pathsText(result.merge.paths)}`;
+    return {
       rows: [
         {
           gate: 'merge',

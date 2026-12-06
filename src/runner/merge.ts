@@ -12,6 +12,8 @@
  * is the merge result. A head that shares no commit with the target is not merged either: it
  * comes back as an `unrelated` outcome, which is a verdict about the change, not a failure.
  */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { GIT_TIMEOUT_MS, gitCause, localGitEnv, runGit } from './git.ts';
 import type { CommandResult } from '../process/command.ts';
 import type { MergeOutcome } from './types.ts';
@@ -91,12 +93,12 @@ export async function checkoutAndMerge(options: CheckoutOptions): Promise<Checko
     return { outcome: null, failure: `the head and the target tip could not be compared: ${gitCause(base)}` };
   }
 
-  // Exit 1 is no common commit, unless the clone is shallow: there a commit that was never
-  // fetched is missing from the history too. Only a complete clone decides.
-  const shallow = await ask(options, options.worktree, ['rev-parse', '--is-shallow-repository']);
-  if (shallow.failure !== null) return { outcome: null, failure: `git could not run: ${shallow.failure}` };
-  if (shallow.code !== 0) return { outcome: null, failure: `the clone could not be read: ${gitCause(shallow)}` };
-  if (shallow.stdout.trim() !== 'false') {
+  // Exit 1 is no common commit, unless one of the two histories is cut short: there a parent
+  // that was never fetched hides whatever lay beyond it. Only whole histories decide, and a cut
+  // somewhere neither of them reaches changes nothing.
+  const cut = await historyCut(options);
+  if (cut.failure !== null) return { outcome: null, failure: cut.failure };
+  if (cut.cut) {
     return {
       outcome: null,
       failure: 'the head and the target tip share no commit, and a shallow clone cannot tell a history it never fetched from one that does not exist',
@@ -104,6 +106,33 @@ export async function checkoutAndMerge(options: CheckoutOptions): Promise<Checko
   }
 
   return { outcome: { kind: 'unrelated' }, failure: null };
+}
+
+/**
+ * True when the history of the head or of the target tip stops at a boundary of a shallow
+ * clone: git lists such a commit among the roots, and the clone's `shallow` file names it.
+ */
+async function historyCut(
+  options: CheckoutOptions,
+): Promise<{ readonly cut: boolean; readonly failure: null } | { readonly cut: false; readonly failure: string }> {
+  const unreadable = (cause: string) => ({ cut: false, failure: `the history could not be read: ${cause}` }) as const;
+
+  const path = await ask(options, options.worktree, ['rev-parse', '--git-path', 'shallow']);
+  if (path.failure !== null) return unreadable(path.failure);
+  if (path.code !== 0) return unreadable(gitCause(path));
+  let boundaries: Set<string>;
+  try {
+    boundaries = new Set(readFileSync(resolve(options.worktree, path.stdout.trim()), 'utf8').split('\n').filter((line) => line !== ''));
+  } catch (error) {
+    // No such file is a whole clone; anything else leaves the question open.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { cut: false, failure: null };
+    return unreadable((error as Error).message);
+  }
+
+  const roots = await ask(options, options.worktree, ['rev-list', '--max-parents=0', options.targetTip, options.head]);
+  if (roots.failure !== null) return unreadable(roots.failure);
+  if (roots.code !== 0) return unreadable(gitCause(roots));
+  return { cut: roots.stdout.split('\n').some((root) => boundaries.has(root)), failure: null };
 }
 
 /** Runs one git call in the checkout and hands back its result, whatever its exit code. */

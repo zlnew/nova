@@ -233,3 +233,36 @@ test('a shallow clone does not turn a history it never fetched into an unrelated
     rmSync(world.root, { recursive: true, force: true });
   }
 });
+
+test('a boundary outside both histories does not stop an unrelated verdict', async () => {
+  const world = unrelatedWorld();
+  try {
+    world.git(world.seed, ['checkout', '--quiet', '--orphan', 'stale']);
+    for (const text of ['one', 'two']) {
+      writeFileSync(join(world.seed, 'stale.txt'), `${text}\n`);
+      world.git(world.seed, [...GIT_IDENTITY, 'add', '-A']);
+      world.git(world.seed, [...GIT_IDENTITY, 'commit', '--quiet', '-m', `stale ${text}`]);
+    }
+    world.git(world.seed, ['checkout', '--quiet', 'main']);
+
+    const clone = join(world.root, 'partly');
+    world.git(world.root, ['clone', '--quiet', '--single-branch', '--branch', 'main', `file://${world.seed}`, clone]);
+    world.git(clone, ['fetch', '--quiet', 'origin', 'unrelated']);
+    world.git(clone, ['fetch', '--quiet', '--depth', '1', 'origin', 'stale']);
+    assert.equal(world.git(clone, ['rev-parse', '--is-shallow-repository']), 'true');
+
+    const result = await checkoutAndMerge({
+      clone,
+      worktree: join(world.root, 'wt'),
+      head: world.orphan,
+      targetTip: world.main,
+      env: world.env,
+      timeoutMs: 30_000,
+    });
+
+    assert.equal(result.failure, null, 'both histories are complete, so the question has an answer');
+    assert.equal(result.outcome?.kind, 'unrelated');
+  } finally {
+    rmSync(world.root, { recursive: true, force: true });
+  }
+});
