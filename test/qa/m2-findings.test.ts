@@ -60,12 +60,20 @@ test('F3 a task whose source is another branch of the repo (here main) never has
   try {
     const mainBefore = r.tip('main');
     assert.ok(mainBefore !== null);
-    // The agent proposes it: source `main`, target `feature/one`. The approved requirement starts it READY.
-    const key = await propose(r, { objective: 'work on main', source: 'main', target: 'feature/one' });
-    // A commit that fails the check (it adds no src/ok.txt).
-    const { commit } = await r.work(key, { files: { 'src/other.txt': 'x\n' } });
-    assert.equal((await r.settled(key))['state'], 'CHANGES_REQUESTED');
-    assert.notEqual(r.tip('main'), commit, 'main now holds the failing commit');
+    // The agent proposes it: source `main`, target `feature/one`. `main` is a branch a live task
+    // merges into, so it is not a branch a task may work on, and the proposal is refused with a
+    // typed refusal that names the field and the fact that closes it.
+    const refused = await r.mcp.call('nova_propose', {
+      repo: r.fixture.repoId,
+      objective: 'work on main',
+      req_ids: ['FR-101'],
+      source: 'main',
+      target: 'feature/one',
+    });
+    assert.equal(refused.isError, true, `the proposal was accepted: ${JSON.stringify(refused.content)}`);
+    assert.match(JSON.stringify(refused.content), /REFUSED/);
+    assert.equal(r.rows('SELECT key FROM tasks WHERE source = ?', 'main').length, 0, 'a task on main was written');
+    // And no submission ever reaches it, so the branch holds what it held.
     assert.equal(r.tip('main'), mainBefore, 'main must not move');
   } finally {
     await r.close();

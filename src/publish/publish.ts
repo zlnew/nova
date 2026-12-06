@@ -301,6 +301,9 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
     branch: live.pr.source,
     commit: subject.run.head,
     now,
+    // The approved rules say which branches are shared, so the push step reads them: a branch a
+    // rule merges into is never a branch a task pushes its own commit to.
+    decisions: { blobs: deps.blobs ?? createBlobStore(deps.layout.blobs) } satisfies DecisionEnv,
     env: deps.env,
     ...(deps.signal === undefined ? {} : { signal: deps.signal }),
     ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),

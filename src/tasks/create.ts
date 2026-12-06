@@ -4,9 +4,9 @@
  * A task names a repo (and so its project), an objective, requirement ids or a maintenance
  * reason, a source branch, a target branch, and optionally the tasks it depends on and the
  * paths it may touch. Everything is checked before the row exists: an unknown project, repo or
- * requirement id, a target branch the remote does not have, and an allowed path outside the
- * profile the repo's own rule names are all refused with the field named, so a task that is
- * written is one that can later run.
+ * requirement id, a source branch no task may work on, a target branch the remote does not have,
+ * and an allowed path outside the profile the repo's own rule names are all refused with the
+ * field named, so a task that is written is one that can later run.
  *
  * A task starts PROPOSED and moves to READY by itself when it cites only approved requirement
  * ids and every dependency has completed; a maintenance reason waits for the owner's approval.
@@ -15,11 +15,14 @@
  *
  * Two reads reach outside the database: the source branch's tip, which is stored as
  * `source_base`, and the target's existence. Both come from one `git ls-remote` through the
- * clone's own credentials, so a task records what the remote held when it was created.
+ * clone's own credentials, so a task records what the remote held when it was created. That
+ * read also names the branch the remote's own HEAD reads from, which is one of the branches a
+ * task may not work on.
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
 import { matchRule } from '../config/rules.ts';
+import type { Config } from '../config/model.ts';
 import { NOT_FOUND, isNovaError, refusedError, usageError } from '../core/errors.ts';
 import type { DecisionEnv } from '../decisions/kinds.ts';
 import { firstLine, runCommand } from '../process/command.ts';
@@ -29,6 +32,7 @@ import type { ProjectRow, RepoRow } from '../registry/types.ts';
 import { approvedRequirementIds } from '../specs/approved.ts';
 import { globBudget, pathGlobContains } from '../specs/paths.ts';
 import { withTx } from '../store/db.ts';
+import { branchTaken, type BranchCheck } from './branches.ts';
 import { ulid } from '../store/id.ts';
 import { appendTransitionEvent, settleReady, type TransitionBy } from './states.ts';
 import { findTask, loadTask, type TaskRow } from './store.ts';
@@ -171,11 +175,20 @@ function allowedPath(glob: string): string {
   return trimmed;
 }
 
-/** The branch tip of every head the remote has, read without a prompt and without a shell. */
-async function remoteHeads(repo: RepoRow, git: GitCall): Promise<Map<string, string>> {
+/**
+ * The branch tip of every head the remote has, and the branch its own HEAD reads from.
+ *
+ * Both come from one read. The symref line git prints for `HEAD` is the remote's default branch,
+ * which is the one branch a task may never work on; a remote whose HEAD points at nothing has
+ * none, and then only the store and the rules can say a branch is taken.
+ */
+async function remoteHeads(repo: RepoRow, git: GitCall): Promise<{ heads: Map<string, string>; defaultBranch: string | null }> {
   const name = `${repo.gh_owner}/${repo.gh_name}`;
   const env = await remoteGitEnv(repo.local_path, git);
-  const result = await runCommand('git', [...GIT_NO_PROMPT_ARGS, '-C', repo.local_path, 'ls-remote', '--heads', 'origin'], {
+  const result = await runCommand(
+    'git',
+    [...GIT_NO_PROMPT_ARGS, '-C', repo.local_path, 'ls-remote', '--symref', 'origin', 'refs/heads/*', 'HEAD'],
+    {
     env,
     timeoutMs: git.timeoutMs ?? 20_000,
     ...(git.signal === undefined ? {} : { signal: git.signal }),
@@ -197,13 +210,21 @@ async function remoteHeads(repo: RepoRow, git: GitCall): Promise<Map<string, str
   }
 
   const heads = new Map<string, string>();
+  let defaultBranch: string | null = null;
   for (const line of result.stdout.split('\n')) {
-    const [sha, ref] = line.trim().split(/\s+/);
+    const trimmed = line.trim();
+    // `ref: refs/heads/main\tHEAD` is git's answer for the branch `HEAD` reads from.
+    if (trimmed.startsWith('ref:')) {
+      const ref = trimmed.split(/\s+/)[1] ?? '';
+      if (ref.startsWith('refs/heads/')) defaultBranch = ref.slice('refs/heads/'.length);
+      continue;
+    }
+    const [sha, ref] = trimmed.split(/\s+/);
     if (sha === undefined || ref === undefined) continue;
     if (!ref.startsWith('refs/heads/')) continue;
     heads.set(ref.slice('refs/heads/'.length), sha);
   }
-  return heads;
+  return { heads, defaultBranch };
 }
 
 /**
@@ -218,6 +239,19 @@ function assertBeforeDeadline(deadline: number | undefined): void {
     'The request ran out of time before the task was written, so nothing was written.',
     'Call again; a slow remote leaves no half-made task behind.',
   );
+}
+
+/**
+ * A source branch the task may not have, refused with the field and the fact that closes it.
+ *
+ * The default branch is read here rather than stored, so the first call — before the remote is
+ * read — refuses what the store and the approved rules already say, and the second, once the
+ * branch list is in, refuses the branch the repo reads from.
+ */
+function refuseTakenSource(db: DatabaseSync, check: BranchCheck): void {
+  const taken = branchTaken(db, check);
+  if (taken === null) return;
+  throw refusedError(`--source ${check.branch} ${taken.cause}.`, taken.hint);
 }
 
 /** The repo and project the task hangs from, with the field named when either is unknown. */
@@ -258,8 +292,7 @@ function resolveTarget(db: DatabaseSync, input: CreateTaskInput): { repo: RepoRo
  * rather than assumed. A profile that allows every path restricts nothing.
  */
 function checkAllowedPaths(
-  db: DatabaseSync,
-  env: DecisionEnv,
+  binds: { readonly config: Config } | undefined,
   repo: RepoRow,
   project: ProjectRow,
   source: string,
@@ -268,16 +301,15 @@ function checkAllowedPaths(
 ): void {
   if (allowedPaths.length === 0) return;
   const name = `${repo.gh_owner}/${repo.gh_name}`;
-  const approved = approvedConfig(db, env, repo.id);
-  if (approved === undefined) {
+  if (binds === undefined) {
     throw refusedError(
       `No nova.yaml version is approved for ${name}.`,
       'Approve one in your terminal with "nova config approve": it says which paths each profile allows.',
     );
   }
 
-  const rule = matchRule(approved.config, source, target);
-  const profile = approved.config.profiles[rule.profile];
+  const rule = matchRule(binds.config, source, target);
+  const profile = binds.config.profiles[rule.profile];
   if (profile === undefined) {
     throw refusedError(
       `The rule that matches ${source} -> ${target} names the profile "${rule.profile}", which the approved nova.yaml does not declare.`,
@@ -381,19 +413,28 @@ export async function createTask(db: DatabaseSync, input: CreateTaskInput): Prom
     );
   }
 
-  checkAllowedPaths(db, input.env, repo, project, source, target, allowedPaths);
+  // The version of the config that binds, read once: the allowed paths, the rules and the
+  // branches they merge into all come from it.
+  const binds = approvedConfig(db, input.env, repo.id);
+  checkAllowedPaths(binds, repo, project, source, target, allowedPaths);
+
+  // A branch that is the target of a live task or of a rule is shared: it is where work lands,
+  // never where it is made. The store and the approved rules answer without the remote, so a
+  // source that can never be a task's own is refused before anything is fetched.
+  refuseTakenSource(db, { repoId: repo.id, branch: source, config: binds?.config });
 
   const heads = await remoteHeads(repo, input.git);
+  refuseTakenSource(db, { repoId: repo.id, branch: source, config: binds?.config, defaultBranch: heads.defaultBranch });
   // The read that reaches the remote is the only wait before the write; a caller that has
   // given up by now must not see a task appear afterwards.
   assertBeforeDeadline(input.deadline);
-  if (!heads.has(target)) {
+  if (!heads.heads.has(target)) {
     throw refusedError(
       `--target ${target} is not a branch on the remote of ${repo.gh_owner}/${repo.gh_name}.`,
       'Push the branch the task merges into, or name one the remote already has.',
     );
   }
-  const sourceBase = heads.get(source) ?? null;
+  const sourceBase = heads.heads.get(source) ?? null;
 
   const dependencies = dependenciesOf(db, dependencyKeys);
 
