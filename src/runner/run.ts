@@ -5,9 +5,9 @@
  * checks of the profile that has been approved for it. It refreshes the bare clone, makes a
  * fresh checkout, builds the merge result, runs the checks in the order the profile declares
  * and hands back what each of them came to. Its static gates are the caller's own: it decides
- * `allowed-paths` and `config-change` on the merge result when it is given them, and it never
- * decides an outcome, a status or a record — the caller stores the evidence and turns it into a
- * verdict, and the checks of the caller's own gates are not run here.
+ * `allowed-paths`, `config-change` and `test-integrity` on the merge result when it is given
+ * them, and it never decides an outcome, a status or a record — the caller stores the evidence
+ * and turns it into a verdict, and the checks of the caller's own gates are not run here.
  *
  * The checkout is gone when the run returns, and it is never the place to read the result from:
  * a check may have changed the worktree and its HEAD while it ran. What was judged is the merge
@@ -32,6 +32,7 @@ import { ensureBareClone, branchTip, refreshClone, restoreClone, type CloneResto
 import { removeRun } from './cleanup.ts';
 import { checkEnvironment } from './env.ts';
 import { runStaticGates, type GateInputs } from './gates.ts';
+import { runTestIntegrityGate } from './integrity.ts';
 import { cloneLocks, type CloneLocks } from './lock.ts';
 import { checkoutAndMerge, type CheckoutResult } from './merge.ts';
 import { bareClonePath, checkName, commitId, pathId, runPaths } from './paths.ts';
@@ -254,7 +255,18 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
                     ...(deps.signal === undefined ? {} : { signal: deps.signal }),
                     ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
                   });
-                  return { ...merged, gates: decided };
+                  // The third gate reads its own diff, one file at a time, so it judges the change's
+                  // own work rather than the merge result's paths.
+                  const integrity = await runTestIntegrityGate({
+                    clone: clonePath,
+                    head,
+                    target_tip: tip,
+                    patterns: request.gates.test_patterns ?? {},
+                    env: deps.env,
+                    ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+                    ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
+                  });
+                  return { ...merged, gates: [...decided, integrity] };
                 });
 
         merge = checked.outcome;

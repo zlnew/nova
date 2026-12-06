@@ -43,6 +43,7 @@ test('FR-407.1 a diff touching a path outside the allowed paths fails and lists 
       [
         ['allowed-paths', 'FAIL'],
         ['config-change', 'PASS'],
+        ['test-integrity', 'PASS'],
       ],
     );
     const refused = decided[0]?.findings ?? [];

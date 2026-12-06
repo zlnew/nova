@@ -76,12 +76,13 @@ export interface GateVerdict {
  * Who can answer a static gate's failure.
  *
  * A path nobody allowed is the change's to fix, so it goes back to the agent. A config version
- * the owner has not approved, or a file a check declares, is the owner's to decide: approve the
- * version from the run, or waive the gate.
+ * the owner has not approved, a file a check declares, or a test the change weakened is the
+ * owner's to decide: approve the version from the run, waive the gate, or request changes.
  */
 const STATIC_GATE_KINDS: Readonly<Record<string, 'code' | 'owner'>> = {
   'allowed-paths': 'code',
   'config-change': 'owner',
+  'test-integrity': 'owner',
 };
 
 /** How many conflicting paths one summary names before it says how many are left. */

@@ -310,6 +310,7 @@ function claimOne(db: DatabaseSync, run: RunRow, options: ClaimOptions): Claimed
     allowed_paths: profile.allowed_paths === null ? [] : [...profile.allowed_paths],
     task_allowed_paths: [...task.allowed_paths],
     check_files: files,
+    test_patterns: { ...profile.test_patterns },
   };
   const digests = specDigests(db, pr.repo_id);
   const repo = runnerRepo(db, pr.repo_id);

@@ -178,6 +178,7 @@ test('each check is recorded as it ran: pass, fail, timeout and a signal', async
       [
         [null, 'PASS', null],
         [null, 'PASS', null],
+        [null, 'PASS', null],
         ['good', 'PASS', 0],
         ['bad', 'FAIL', 7],
         ['slow', 'INCONCLUSIVE', null],

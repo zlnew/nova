@@ -1,10 +1,14 @@
 /**
- * The two static gates a run decides after the merge and before any check.
+ * The two static gates a run decides from the changed paths, after the merge and before any
+ * check.
  *
  * `allowed-paths` reads the changed paths of the diff and refuses one the profile — or the
  * task's narrower list — does not allow. `config-change` refuses a changed `nova.yaml` unless
  * the bytes in the merge result are the bytes that were approved, and refuses a change to a
  * file a check declares in `files`, which only a waiver may pass.
+ *
+ * The third static gate reads one diff per file rather than one list of paths, so it lives in
+ * its own module (`./integrity.ts`); a run decides the three in the order the run prescribes.
  *
  * Everything here is read from the merge result by its commit, through the clone: the diff is
  * `git diff <target tip>...<head>` (the merge base against the head, the shape step 3 of the
@@ -44,6 +48,11 @@ export interface GateInputs {
   readonly task_allowed_paths: readonly string[];
   /** Every `files` glob the checks the profile runs declare, in declared order. */
   readonly check_files: readonly string[];
+  /**
+   * The profile's per-language test patterns, keyed as the pattern table names a language. A
+   * language it does not name uses that row's default, so this is empty for most profiles.
+   */
+  readonly test_patterns?: Readonly<Record<string, unknown>> | undefined;
 }
 
 export interface StaticGateOptions {

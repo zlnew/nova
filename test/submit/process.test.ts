@@ -159,6 +159,7 @@ test('FR-401.1 FR-401.2 FR-404.2 claim through MCP, submit, and the run stores i
         [
           ['allowed-paths', null, 'PASS'],
           ['config-change', null, 'PASS'],
+          ['test-integrity', null, 'PASS'],
           ['checks', 'unit', 'PASS'],
         ],
       );
@@ -251,6 +252,7 @@ test('FR-404.3 a failing check is FAIL evidence, and the next status and package
         [
           ['allowed-paths', null, 'PASS', null],
           ['config-change', null, 'FAIL', null],
+          ['test-integrity', null, 'PASS', null],
           ['checks', 'unit', 'FAIL', 1],
         ],
       );
