@@ -15,6 +15,13 @@ export type Merger = 'nova' | 'owner';
 /** How a PR is merged. Only a rule that names Nova has to say. */
 export type MergeMethod = 'merge' | 'squash' | 'rebase';
 
+/** The waiver expiry a config that names none binds: fourteen days. */
+export const DEFAULT_WAIVER_DAYS = 14;
+
+/** The shortest and longest waiver expiry a config may name, in days. */
+export const MIN_WAIVER_DAYS = 1;
+export const MAX_WAIVER_DAYS = 90;
+
 /** How a check's report is read back. */
 export type ReportFormat = 'junit' | 'go-test-json' | 'none';
 
