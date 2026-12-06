@@ -78,7 +78,7 @@ test('FR-406.1 a changed nova.yaml fails unless its bytes in the merge result ar
   }
 });
 
-test('FR-406.1 a diff changing a file a check declares in files fails, and only a waiver passes it', async () => {
+test('FR-406.1 a diff changing a file a check declares in files fails the gate', async () => {
   const f = fixture();
   try {
     const base = f.rev('main');

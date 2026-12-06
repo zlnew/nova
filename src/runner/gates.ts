@@ -110,10 +110,15 @@ async function changedPaths(options: StaticGateOptions): Promise<DiffRead> {
     },
   );
   if (result.failure !== null) {
+    // Only an overrun of the byte bound is a diff that is too large; a timeout, a stop or a
+    // git that could not start say what they are.
+    const tooLarge = result.failure.startsWith('output over ');
     return {
       kind: 'unreadable',
-      kindOfFinding: 'diff_too_large',
-      text: `git could not print the diff within ${String(MAX_DIFF_BYTES)} bytes: ${result.failure}`,
+      kindOfFinding: tooLarge ? 'diff_too_large' : 'diff_unreadable',
+      text: tooLarge
+        ? `git could not print the diff within ${String(MAX_DIFF_BYTES)} bytes: ${result.failure}`
+        : `the diff could not be read: ${result.failure}`,
     };
   }
   if (result.code !== 0) {

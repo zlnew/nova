@@ -197,3 +197,32 @@ test('FR-407.1 a diff naming more than the bound is a finding, not a hang', asyn
     f.dispose();
   }
 });
+
+test('FR-407.1 a diff that could not be read because the run was stopped is not called too large', async () => {
+  const f = fixture();
+  try {
+    const base = f.rev('main');
+    const head = f.commit('feature/stopped', base, { 'src/a.ts': 'a\n' }, 'one file');
+    const stopped = new AbortController();
+    stopped.abort();
+
+    const decided = await runStaticGates({
+      clone: f.upstream,
+      head,
+      target_tip: base,
+      merge: head,
+      inputs: gates({ allowed_paths: ['src/**'] }),
+      blobs: f.blobs,
+      env: f.env,
+      signal: stopped.signal,
+    });
+
+    assert.equal(decided[0]?.result, 'INCONCLUSIVE');
+    assert.deepEqual(
+      decided[0]?.findings.map((finding) => finding.kind),
+      ['diff_unreadable'],
+    );
+  } finally {
+    f.dispose();
+  }
+});
