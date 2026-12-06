@@ -65,25 +65,12 @@ export function containsToken(name: string, token: string): boolean {
   }
 }
 
-/** The test ids one Verify pointer cites, as whole tokens of their own. */
+/** A test id as the spec grammar writes one, and as a pointer must be written to name it. */
+const TEST_ID = /^T-[A-Z0-9-]+$/;
+
+/** The test id one Verify pointer is, or nothing when the pointer is prose that mentions one. */
 export function testIdsOf(pointer: string): string[] {
-  const found: string[] = [];
-  let from = 0;
-  for (;;) {
-    const at = pointer.indexOf('T-', from);
-    if (at < 0) return found;
-    if (isWordChar(at === 0 ? '' : pointer.charAt(at - 1))) {
-      from = at + 2;
-      continue;
-    }
-    let end = at + 2;
-    while (end < pointer.length && isWordChar(pointer.charAt(end))) end += 1;
-    // A trailing `-` belongs to the prose, not to the id.
-    let stop = end;
-    while (stop > at + 2 && pointer.charAt(stop - 1) === '-') stop -= 1;
-    if (stop > at + 2) found.push(pointer.slice(at, stop));
-    from = Math.max(end, at + 2);
-  }
+  return TEST_ID.test(pointer) ? [pointer] : [];
 }
 
 /** Whether one criterion lets the named check prove it. */

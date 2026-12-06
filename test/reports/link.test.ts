@@ -39,7 +39,8 @@ test('FR-403.3 two ids in one name each link, and a suite name links its cases',
 test('FR-403.3 a test id a criterion cites links it, as a whole token', () => {
   assert.deepEqual(testIdsOf('auto'), []);
   assert.deepEqual(testIdsOf('T-SPEC-7'), ['T-SPEC-7']);
-  assert.deepEqual(testIdsOf('auto; T-SPEC-7; T-GH-04'), ['T-SPEC-7', 'T-GH-04']);
+  assert.deepEqual(testIdsOf('T-SPEC-7'), ['T-SPEC-7']);
+  assert.deepEqual(testIdsOf('auto; T-SPEC-7'), []);
   assert.deepEqual(testIdsOf('exit T- is not an id'), []);
 
   const linked = linkTests(
@@ -47,12 +48,21 @@ test('FR-403.3 a test id a criterion cites links it, as a whole token', () => {
       { name: 'T-GH-04 a direct push of a green head', outcome: 'passed' },
       { name: 'T-GH-040 is another id', outcome: 'passed' },
     ],
-    [{ id: 'FR-608.2', test_ids: testIdsOf('auto; T-GH-04') }],
+    [{ id: 'FR-608.2', test_ids: testIdsOf('T-GH-04') }],
   );
   assert.deepEqual(
     linked.map((entry) => entry.acs),
     [['FR-608.2'], []],
   );
+});
+
+test('a test id counts only when the whole pointer is one, as the spec grammar reads it', () => {
+  assert.deepEqual(testIdsOf('T-SPEC-7'), ['T-SPEC-7']);
+  assert.deepEqual(testIdsOf('exit T-1 is a free-text pointer'), []);
+  assert.deepEqual(testIdsOf('T-1 is not the whole pointer'), []);
+  assert.deepEqual(testIdsOf('t-spec-7 is not upper case'), []);
+  assert.deepEqual(testIdsOf('auto'), []);
+  assert.deepEqual(testIdsOf('manual'), []);
 });
 
 test('FR-403.3 a criterion links from a check its pointers name', () => {
