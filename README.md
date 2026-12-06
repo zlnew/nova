@@ -301,8 +301,8 @@ its command in one timeout. A check gets its declared variables, `PATH`, `HOME`,
 `TMPDIR` and the `NOVA_*` names — not the service's environment, so no token is passed on — and
 `NOVA_REPORT` names the file it may write. Output is kept bounded, and every non-empty declared
 value is replaced by `***` before a byte is stored, even when a value was written in two parts.
-Exit 0 is PASS and any other exit is FAIL; a timeout, a command that cannot start and a
-cancellation are INCONCLUSIVE, never a pass. Either way the stop reaches the check's whole
+Exit 0 is PASS and any other exit is FAIL; a timeout, a command that cannot start — a missing
+program included — and a cancellation are INCONCLUSIVE, never a pass. Either way the stop reaches the check's whole
 process group, SIGTERM first and SIGKILL ten seconds later, and nothing a check started in
 that group outlives it. A process a check puts in a session of its own — `setsid` — is not
 reached by that signal: it can outlive the run, and the run then reports the folder it could

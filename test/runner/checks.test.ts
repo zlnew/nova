@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -203,6 +203,58 @@ test('FR-403.2 a check that cannot start is undecided rather than failed', async
 
     assert.equal(evidence.result, 'INCONCLUSIVE');
     assert.match(evidence.notes.join(' '), /could not start/);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-403.2 a check whose program does not exist is undecided, not failed', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [check('unit', 'definitely-not-a-tool-xyz')],
+      deps: { graceMs: 100 },
+    });
+
+    assert.equal(result.failure, null);
+    assert.equal(result.checks[0]?.result, 'INCONCLUSIVE');
+    assert.equal(result.checks[0]?.exit_code, 127);
+    assert.match(result.checks[0]?.notes.join(' ') ?? '', /could not start/);
+    assert.match(result.checks[0]?.notes.join(' ') ?? '', /127/);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-403.2 a set-up whose program does not exist leaves its command unstarted', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+
+    let ran = '';
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [
+        check('unit', 'echo ran >> "$(dirname "$NOVA_REPORT")/ran.txt"', { setup: 'definitely-not-a-tool-xyz' }),
+      ],
+      deps: {
+        graceMs: 100,
+        store: (evidence) => {
+          const path = join(f.layout.runs, evidence.run_id, 'out', 'ran.txt');
+          ran = existsSync(path) ? readFileSync(path, 'utf8') : '';
+        },
+      },
+    });
+
+    assert.equal(result.checks[0]?.result, 'INCONCLUSIVE');
+    assert.match(result.checks[0]?.notes.join(' ') ?? '', /setup could not start/);
+    assert.equal(ran, '', 'the command of a setup that could not start is not run');
   } finally {
     f.dispose();
   }

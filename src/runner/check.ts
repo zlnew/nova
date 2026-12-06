@@ -7,8 +7,9 @@
  * that hangs is as much a stuck verification as a test that hangs.
  *
  * The result is about the code, not about the machine: exit 0 is PASS, any other exit is FAIL,
- * and a check that could not be decided — it timed out, it could not start, the run was
- * cancelled, the command was killed by a signal — is INCONCLUSIVE, which is never a pass.
+ * and a check that could not be decided — it timed out, it could not start, the program it names
+ * is not on the machine, the run was cancelled, the command was killed by a signal — is
+ * INCONCLUSIVE, which is never a pass.
  * Whatever it printed is kept, masked and bounded, and the report it wrote is read only when
  * it is a plain file of a sane size: a link is never followed and a pipe is never waited on.
  *
@@ -170,6 +171,15 @@ function applyStep(
       if (outcome.code === null) {
         notes.push(`the ${phase} was killed by a signal rather than exiting, so the check is undecided`);
         return { result: 'INCONCLUSIVE', exitCode: null, stopped: false };
+      }
+      // A shell answers 127 for a command it could not run at all: the program it names is not
+      // there, so the check never started (FR-403.2). A program that ran and failed is a FAIL,
+      // whatever it exited with, and that is decided by its code alone.
+      if (outcome.code === 127) {
+        notes.push(
+          `the ${phase} could not start: the program it names was not found (exit code 127), so the check is undecided`,
+        );
+        return { result: 'INCONCLUSIVE', exitCode: 127, stopped: true };
       }
       return {
         result: outcome.code === 0 ? 'PASS' : 'FAIL',
