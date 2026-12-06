@@ -6,7 +6,6 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
 import { publishSubmission } from '../../src/publish/publish.ts';
-import { loadTask } from '../../src/tasks/store.ts';
 import { waitFor } from '../process/helpers.ts';
 import { publishBox } from '../publish/helpers.ts';
 import { openDatabase } from '../../src/store/db.ts';
@@ -103,23 +102,59 @@ test('F3 a proposal whose source is the branch work lands in is refused at creat
   }
 });
 
-test('F4 a second task on the source branch of a live task does not overwrite its push or share its pull request', async () => {
+test('F4 a second task on the source branch of a live task whose commit does not descend from its head is not pushed', async () => {
   const box = await publishBox();
   try {
     const a = await box.box.create({ source: 'feature/shared', objective: 'task A' });
-    // A second live task on that branch is refused at creation, so B is put there the only other
-    // way a row comes to exist: written into the store.
-    const made = await box.box.create({ source: 'feature/other', objective: 'task B' });
-    box.db.prepare('UPDATE tasks SET source = ? WHERE id = ?').run('feature/shared', made.id);
-    const b = loadTask(box.db, made.key);
+    const b = await box.box.create({ source: 'feature/shared', objective: 'task B' });
     const wa = await box.work({ task: a });
     assert.equal((await publishSubmission(box.deps(), wa.claimed)).kind, 'published');
+    const opened = box.repo.pulls.filter((pull) => pull.head_ref === 'feature/shared');
+    assert.equal(opened.length, 1, 'task A has no pull request');
+    const title = opened[0]?.title;
+    const body = opened[0]?.body;
+
+    // Task B's commit stands in front of what the branch holds instead of following it.
     const wb = await box.work({ task: b, from: 'target' });
-    await publishSubmission(box.deps(), wb.claimed);
+    const outcome = await publishSubmission(box.deps(), wb.claimed);
+    assert.equal(outcome.kind, 'push-failed', JSON.stringify(outcome));
+    assert.match(outcome.cause, /rebase onto feature\/shared/);
     const tip = execFileSync('git', ['-C', `${box.box.remotes}/app.git`, 'rev-parse', 'refs/heads/feature/shared'], { encoding: 'utf8', env: box.box.git.env }).trim();
     assert.equal(tip, wa.commit, 'task A (still verifying) lost its commit to task B');
-    const numbers = (box.db.prepare('SELECT number FROM managed_prs WHERE number IS NOT NULL').all() as Array<Record<string, unknown>>).map((row) => Number(row['number']));
-    assert.equal(new Set(numbers).size, numbers.length, `two tasks hold pull request ${JSON.stringify(numbers)}`);
+
+    // The pull request of the branch is still the one task A opened, saying what it said.
+    const after = box.repo.pulls.filter((pull) => pull.head_ref === 'feature/shared');
+    assert.equal(after.length, 1, 'a second pull request was opened for the shared branch');
+    assert.equal(after[0]?.title, title, 'task A lost the title of its pull request');
+    assert.equal(after[0]?.body, body, "task A's pull request was rewritten for task B");
+  } finally {
+    await box.close();
+  }
+});
+
+test('F4 a second task on the source branch of a live task whose commit follows its head is pushed as a fast-forward', async () => {
+  const box = await publishBox();
+  try {
+    const a = await box.box.create({ source: 'feature/shared', objective: 'task A' });
+    const b = await box.box.create({ source: 'feature/shared', objective: 'task B' });
+    const wa = await box.work({ task: a });
+    assert.equal((await publishSubmission(box.deps(), wa.claimed)).kind, 'published');
+
+    // Task B starts from what the branch holds, as an agent continuing there does.
+    const wb = await box.work({ task: b });
+    const outcome = await publishSubmission(box.deps(), wb.claimed);
+    assert.equal(outcome.kind, 'published', JSON.stringify(outcome));
+
+    const tip = execFileSync('git', ['-C', `${box.box.remotes}/app.git`, 'rev-parse', 'refs/heads/feature/shared'], { encoding: 'utf8', env: box.box.git.env }).trim();
+    assert.equal(tip, wb.commit, 'the branch did not move forward to task B\'s commit');
+    assert.doesNotThrow(
+      () =>
+        execFileSync('git', ['-C', `${box.box.remotes}/app.git`, 'merge-base', '--is-ancestor', wa.commit, wb.commit], {
+          stdio: 'ignore',
+          env: box.box.git.env,
+        }),
+      'task A\'s commit is no ancestor of the new head',
+    );
   } finally {
     await box.close();
   }
