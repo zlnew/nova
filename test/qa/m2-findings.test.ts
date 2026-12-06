@@ -159,7 +159,7 @@ test('F8 text GitHub sends back in an error is not written to the log with a tok
   }
 });
 
-test('F9 a status GitHub refused is logged with the reason it gave', on, async () => {
+test('F9 a status GitHub refused is logged with the reason it gave', async () => {
   const r = await m2Rig();
   try {
     r.proxy.rule({ match: (method, path) => method === 'POST' && /\/statuses\//.test(path), status: 422, body: { message: 'Validation Failed qa-reason' } });
