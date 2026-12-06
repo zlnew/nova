@@ -395,6 +395,9 @@ async function retryPublishing(log: ServiceLogger, signal: AbortSignal, publish:
   try {
     for (const outcome of await resumePublishing({ ...publish, signal, log })) {
       if (outcome.kind === 'published' || outcome.kind === 'status') {
+        if (outcome.kind === 'status' && outcome.result.kind === 'failed') {
+          log.write({ level: 'warn', event: 'pr.status_failed', cause: outcome.result.cause });
+        }
         log.write({ level: 'info', event: 'pr.resumed', kind: outcome.kind });
         continue;
       }

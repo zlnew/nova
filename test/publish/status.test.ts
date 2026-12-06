@@ -6,6 +6,7 @@ import { createGitHubApi } from '../../src/publish/client.ts';
 import { DESCRIPTION_LIMIT, anchorOf } from '../../src/publish/description.ts';
 import { publishOutcome, publishSubmission, publishVerifying, resumePublishing } from '../../src/publish/publish.ts';
 import { postVerifyStatus } from '../../src/publish/status.ts';
+import type { GitHubApi, PostStatusInput, StatusPayload } from '../../src/publish/client.ts';
 import type { StatusRecord } from '../fake/state.ts';
 import { publishBox, type PublishBox } from './helpers.ts';
 
@@ -301,6 +302,196 @@ test('FR-603.1 a row a crash left as an intent is posted again and reused, not d
     >;
     assert.equal(rows.filter((row) => row['outcome'] === 'intent').length, 0, 'no intent row is left behind');
     assert.equal(rows.at(-1)?.['outcome'], 'posted');
+  } finally {
+    await box.close();
+  }
+});
+
+/**
+ * An api whose status POST is answered by GitHub and whose answer never comes back, as a dropped
+ * connection or a gateway timeout leaves it: what GitHub holds is the only thing that can tell.
+ */
+function lostAnswer(options: { readonly land: boolean }): {
+  readonly api: GitHubApi;
+  readonly posts: string[];
+  readonly reads: number;
+} {
+  const held: StatusPayload[] = [];
+  const posts: string[] = [];
+  const counted = { reads: 0 };
+  const die = (): Promise<never> => Promise.reject(new Error('the process died'));
+  const api: GitHubApi = {
+    account: 'octocat',
+    listPulls: die,
+    createPull: die,
+    getPull: die,
+    patchPull: die,
+    postStatus: (sha: string, input: PostStatusInput) => {
+      posts.push(input.description);
+      if (options.land) held.push({ id: 41, state: input.state, context: input.context, description: input.description });
+      return Promise.resolve({ ok: false, kind: 'unreachable', status: 0, cause: `nothing answered for the status of ${sha}` });
+    },
+    listStatuses: () => {
+      counted.reads += 1;
+      return Promise.resolve({ ok: true, notModified: false, status: 200, body: [...held], etag: null });
+    },
+  };
+  return {
+    api,
+    posts,
+    get reads() {
+      return counted.reads;
+    },
+  };
+}
+
+test('FR-603.1 a status GitHub took whose answer was lost is read back, and never posted twice', async () => {
+  const box = await publishBox();
+  try {
+    const work = await box.work();
+    const stub = lostAnswer({ land: true });
+    const request = {
+      db: box.db,
+      api: stub.api,
+      repoId: box.box.repoId,
+      sha: work.commit,
+      state: 'queued',
+      trust: 'L1' as const,
+      now: new Date(box.clock.now()),
+    };
+
+    const first = await postVerifyStatus(request);
+    assert.equal(first.kind, 'posted', JSON.stringify(first));
+    assert.equal(stub.posts.length, 1, 'one POST, not a second copy of the same line');
+    assert.equal(stub.reads, 1, 'what GitHub holds decided it');
+    const rows = box.db.prepare('SELECT outcome, github_id FROM statuses WHERE sha = ? ORDER BY rowid').all(work.commit) as Array<
+      Record<string, unknown>
+    >;
+    assert.equal(rows.at(-1)?.['outcome'], 'posted');
+    assert.equal(String(rows.at(-1)?.['github_id']), '41');
+
+    // The next step of the same run asks for the same text again: it is already there.
+    const second = await postVerifyStatus(request);
+    assert.equal(second.kind, 'unchanged', JSON.stringify(second));
+    assert.equal(stub.posts.length, 1, 'the same text is posted once');
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-603.1 a status whose answer was lost and which GitHub does not hold is posted again, once', async () => {
+  const box = await publishBox();
+  try {
+    const work = await box.work();
+    const stub = lostAnswer({ land: false });
+    const request = {
+      db: box.db,
+      api: stub.api,
+      repoId: box.box.repoId,
+      sha: work.commit,
+      state: 'queued',
+      trust: 'L1' as const,
+      now: new Date(box.clock.now()),
+    };
+
+    const first = await postVerifyStatus(request);
+    assert.equal(first.kind, 'failed', JSON.stringify(first));
+    const rows = box.db.prepare('SELECT outcome FROM statuses WHERE sha = ? ORDER BY rowid').all(work.commit) as Array<
+      Record<string, unknown>
+    >;
+    assert.equal(rows.at(-1)?.['outcome'], 'failed', 'nothing landed, so nothing counts as posted');
+
+    // GitHub answers on the next cycle and holds none of the text: it is posted, and the row of
+    // the lost attempt is taken over rather than left beside it.
+    const landing = lostAnswer({ land: true });
+    const again = await postVerifyStatus({ ...request, api: landing.api });
+    assert.equal(again.kind, 'posted', JSON.stringify(again));
+    assert.equal(landing.posts.length, 1);
+    const after = box.db.prepare('SELECT outcome FROM statuses WHERE sha = ? ORDER BY rowid').all(work.commit) as Array<
+      Record<string, unknown>
+    >;
+    assert.equal(after.filter((row) => row['outcome'] === 'failed').length, 0);
+    assert.equal(after.at(-1)?.['outcome'], 'posted');
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-603.1 a retry of a status whose answer was lost and whose read-back failed reads back before it posts', async () => {
+  const box = await publishBox();
+  try {
+    const work = await box.work();
+    const held: StatusPayload[] = [];
+    const posts: string[] = [];
+    const die = (): Promise<never> => Promise.reject(new Error('the process died'));
+    const flaky = { reads: false };
+    const api: GitHubApi = {
+      account: 'octocat',
+      listPulls: die,
+      createPull: die,
+      getPull: die,
+      patchPull: die,
+      postStatus: (_sha: string, input: PostStatusInput) => {
+        posts.push(input.description);
+        if (posts.length === 1) {
+          held.push({ id: 7, state: input.state, context: input.context, description: input.description });
+          return Promise.resolve({ ok: false, kind: 'unreachable', status: 0, cause: 'nothing answered' });
+        }
+        held.push({ id: 8, state: input.state, context: input.context, description: input.description });
+        return Promise.resolve({ ok: true, notModified: false, status: 201, body: { id: 8, state: input.state, context: input.context, description: input.description }, etag: null });
+      },
+      listStatuses: () =>
+        flaky.reads
+          ? Promise.resolve({ ok: true, notModified: false, status: 200, body: [...held], etag: null })
+          : Promise.resolve({ ok: false, kind: 'unreachable', status: 0, cause: 'still flapping' }),
+    };
+    const request = {
+      db: box.db,
+      api,
+      repoId: box.box.repoId,
+      sha: work.commit,
+      state: 'queued',
+      trust: 'L1' as const,
+      now: new Date(box.clock.now()),
+    };
+
+    const first = await postVerifyStatus(request);
+    assert.equal(first.kind, 'failed', JSON.stringify(first));
+
+    // The network is back: GitHub holds the line the lost attempt put there, so it is not sent again.
+    flaky.reads = true;
+    const again = await postVerifyStatus(request);
+    assert.equal(again.kind, 'posted', JSON.stringify(again));
+    assert.equal(posts.length, 1, 'the line GitHub already holds is not posted a second time');
+    assert.equal(held.length, 1);
+  } finally {
+    await box.close();
+  }
+});
+
+test('NFR-02.1 a refusal whose message echoes the token carries no token into the cause', async () => {
+  const box = await publishBox();
+  try {
+    const work = await box.work();
+    const token = [...box.fake.state.accounts.keys()][0] ?? '';
+    assert.notEqual(token, '');
+    // A gateway in front of GitHub that quotes the credential back in its message.
+    box.fake.fail({ match: '/statuses/', status: 422, body: { message: `Validation Failed for ${token}` } });
+    const api = createGitHubApi({
+      env: box.env,
+      accounts: box.accounts,
+      account: 'octocat',
+      repo: { owner: 'acme', name: 'app' },
+      limiter: box.limiter,
+      clock: box.clock,
+    });
+
+    const answer = await api.postStatus(work.commit, { state: 'pending', context: 'nova/verify', description: 'L1 queued' });
+    assert.equal(answer.ok, false);
+    const cause = answer.ok ? '' : answer.cause;
+    assert.equal(cause.includes(token), false, cause);
+    assert.ok(cause.includes('Validation Failed for ***'), cause);
+    assert.ok(cause.includes('GitHub answered 422'), cause);
   } finally {
     await box.close();
   }

@@ -747,7 +747,7 @@ async function publishBeforeRun(options: RunPoolOptions, claimed: ClaimedRun, ab
         event: 'pr.publish_skipped',
         run: claimed.run.id,
         kind: published.kind,
-        cause: 'cause' in published ? published.cause : '',
+        cause: 'cause' in published ? published.cause : 'result' in published && published.result.kind === 'failed' ? published.result.cause : '',
       });
       return null;
     }

@@ -15,6 +15,10 @@
  * a refused POST, or an intent a crash left behind before the request went out — is taken over by
  * the next attempt at the same status: it is updated in place, so a head that keeps failing holds
  * one row per status rather than a pile of them, and no failure can be mistaken for a posting.
+ *
+ * An attempt whose answer never came is the one case a row cannot settle alone: GitHub may hold
+ * the status while the answer was lost on the way back. What GitHub holds is read before such an
+ * attempt is called lost, and a status it already carries counts as posted.
  */
 import type { DatabaseSync } from 'node:sqlite';
 import type { TrustLevel } from '../github/protection.ts';
@@ -103,6 +107,29 @@ function retake(
   ).run(input.state, input.description, input.seq, input.hash, input.now.toISOString(), id);
 }
 
+/**
+ * The id GitHub holds for a status with this text (the anchor aside), or null when it holds none.
+ *
+ * A status whose answer was lost is one GitHub may well have taken, and what it holds is the only
+ * thing that can tell. Reading it costs one GET, where sending the same line again would put it on
+ * the pull request twice.
+ */
+async function heldByGitHub(
+  api: GitHubApi,
+  sha: string,
+  wanted: { readonly context: string; readonly state: string; readonly description: string },
+): Promise<string | null> {
+  const listed = await api.listStatuses(sha);
+  if (!listed.ok || listed.notModified) return null;
+  const found = listed.body.find(
+    (status) =>
+      status.context === wanted.context &&
+      status.state === wanted.state &&
+      textBeforeAnchor(status.description) === textBeforeAnchor(wanted.description),
+  );
+  return found === undefined ? null : String(found.id);
+}
+
 /** The newest event of the chain, which is what the anchor names. */
 function chainHead(db: DatabaseSync): { readonly seq: number; readonly hash: string } | null {
   const row = db.prepare('SELECT seq, hash FROM events ORDER BY seq DESC LIMIT 1').get() as Record<string, unknown> | undefined;
@@ -164,8 +191,27 @@ async function decideAndPost(request: StatusRequest): Promise<StatusResult> {
     id = held;
   }
 
+  // A row taken over was tried before, and the line it tried may have landed with the answer lost
+  // and the read-back failing too: what GitHub holds decides it before the line is sent again.
+  if (held !== undefined) {
+    const already = await heldByGitHub(request.api, request.sha, { context, state: word.state, description });
+    if (already !== null) {
+      request.db.prepare("UPDATE statuses SET outcome = 'posted', github_id = ? WHERE id = ?").run(already, id);
+      return { kind: 'posted', state: word.state, description };
+    }
+  }
   const posted = await request.api.postStatus(request.sha, { state: word.state, context, description });
   if (!posted.ok) {
+    // Nothing answered, so the write may have landed: GitHub holds the status and the answer was
+    // lost on the way back. Posting it again would put the same line on the pull request twice,
+    // so what GitHub already carries is what decides it.
+    if (posted.status === 0) {
+      const held = await heldByGitHub(request.api, request.sha, { context, state: word.state, description });
+      if (held !== null) {
+        request.db.prepare("UPDATE statuses SET outcome = 'posted', github_id = ? WHERE id = ?").run(held, id);
+        return { kind: 'posted', state: word.state, description };
+      }
+    }
     request.db.prepare("UPDATE statuses SET outcome = 'failed' WHERE id = ?").run(id);
     return { kind: 'failed', cause: posted.cause, status: posted.status };
   }
