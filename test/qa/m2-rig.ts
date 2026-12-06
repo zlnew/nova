@@ -21,7 +21,7 @@ import { submitFixture, type SubmitFixture } from '../submit/fixture.ts';
 import { startProxy, type Proxy } from './m2-proxy.ts';
 
 /** A distinctive token that must never be written anywhere. */
-export const SECRET = 'ghp_QAM2distinctSECRET0123456789abcdefXYZ';
+export const SECRET = 'ghp_QAM2distinctSECRET';
 
 const IDENTITY = ['-c', 'user.name=Owner', '-c', 'user.email=owner@example.test'];
 
