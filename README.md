@@ -325,9 +325,17 @@ attributes, an alternates file, the pack caches (a commit-graph, a reverse index
 multi-pack-index), the `shallow` boundary file and every replacement ref it holds, loose or
 packed. The same calls are also told to ignore what a file could put in place of an object —
 no replacement ref, no graft, no commit-graph, no multi-pack-index — so a write that lands
-between the reset and the call changes nothing either. What a check writes into the clone is
-never what a later run reads, merges or checks out. The calls that reach `origin` are the
-owner's: they use your SSH or credential setup with every prompt turned off.
+between the reset and the call changes nothing either.
+
+What a run checks out is proved before it is checked out: every object reachable from the head
+and the target tip is read back and hashed to the id it is stored under. A file a check wrote
+under another object's name is removed and fetched again; one the remote no longer holds fails
+the run by its id, so nothing is judged on content that was not submitted. That proof covers the
+objects of a run, not the clone: a check runs as your user and can still damage it (an emptied
+object costs a refetch, a corrupted pack is not repaired), and a read of a merge result made
+outside a run is a plain git read that trusts the object it finds. Isolation between runs is a
+later layer. The calls that reach `origin` are the owner's: they use your SSH or credential
+setup with every prompt turned off.
 
 ## Submission and evidence
 
