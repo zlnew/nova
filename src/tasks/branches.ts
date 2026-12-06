@@ -17,6 +17,11 @@
  * already used the branch, which it has as soon as a push is recorded or a pull request row
  * exists, because a create is not the only way a row comes to exist, and two workers can meet.
  * Once the task is done, the branch is free again for a second attempt.
+ *
+ * The same branch may not be a task's target while it is a live task's source. A pull request
+ * that merges into it would land the work of one task on the branch of another, and that task's
+ * own next push would be refused every cycle after; the branch is a place to land again once the
+ * task on it is done.
  */
 import type { DatabaseSync } from 'node:sqlite';
 import type { Config } from '../config/model.ts';
@@ -113,6 +118,25 @@ function branchUserRefusal(user: BranchUser): BranchTaken {
   return {
     cause: `is the source branch of the live task ${user.key}${reached}`,
     hint: 'A branch belongs to the one live task that works on it; finish or cancel that task, or name a branch of its own.',
+  };
+}
+
+/**
+ * Whether this branch is the source of another live task of the repo, and why nothing may merge
+ * into it then.
+ *
+ * A task's work lives on its own source branch until it lands. A pull request into that branch
+ * would put two tasks' work in one place, and the task that works there would find its next push
+ * refused for as long as the other one is live.
+ */
+export function targetTaken(db: DatabaseSync, repoId: string, branch: string): BranchTaken | null {
+  const row = db
+    .prepare(`SELECT key FROM tasks WHERE repo_id = ? AND source = ? AND state NOT IN ${DEAD_STATES} ORDER BY created_at, rowid LIMIT 1`)
+    .get(repoId, branch) as Record<string, unknown> | undefined;
+  if (row === undefined) return null;
+  return {
+    cause: `is the source branch of the live task ${String(row['key'])}`,
+    hint: 'Work merges into a branch that outlives it; name the branch that task merges into, or wait until that task is done.',
   };
 }
 

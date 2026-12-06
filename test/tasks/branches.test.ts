@@ -80,6 +80,25 @@ test('a source branch a live task already works on is refused at create, and fre
   }
 });
 
+test('a target that is the branch a live task works on is refused at create', async () => {
+  const box = taskSandbox();
+  try {
+    const live = await box.create({ source: 'feature/one', target: 'main' });
+    await assert.rejects(box.create({ source: 'feature/two', target: 'feature/one' }), (error: Error) => {
+      assert.match(error.message, new RegExp(`--target feature/one is the source branch of the live task ${live.key}\\.`));
+      return true;
+    });
+    assert.equal(taskCount(box), 1, 'only the live task exists');
+
+    // The branch is a place to land again once that task is done.
+    box.db.prepare("UPDATE tasks SET state = 'CANCELLED' WHERE key = ?").run(live.key);
+    const second = await box.create({ source: 'feature/two', target: 'feature/one' });
+    assert.equal(second.target, 'feature/one');
+  } finally {
+    box.close();
+  }
+});
+
 test('two creates of one source branch at once cannot both take it', async () => {
   const box = taskSandbox();
   try {
