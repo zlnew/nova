@@ -9,6 +9,7 @@ import { publishSubmission } from '../../src/publish/publish.ts';
 import { loadTask } from '../../src/tasks/store.ts';
 import { waitFor } from '../process/helpers.ts';
 import { publishBox } from '../publish/helpers.ts';
+import { openDatabase } from '../../src/store/db.ts';
 import { dataOf, m2Rig, type M2Rig } from './m2-rig.ts';
 
 const NOVA_START = '<!-- nova -->';
@@ -54,6 +55,30 @@ test('F2 the pull request title is one line of at most 256 characters, whatever 
 });
 
 test('F3 a task whose source is another branch of the repo (here main) never has the unverified submission pushed to it', async () => {
+  const r = await m2Rig();
+  try {
+    const mainBefore = r.tip('main');
+    assert.ok(mainBefore !== null);
+    // Creation refuses a task on main, so the row is put there the only other way one comes to
+    // exist: written into the store. Its source is `main`, its target `feature/one`.
+    const key = await r.task({ objective: 'work on main', source: 'feature/placeholder', target: 'main' });
+    const db = openDatabase(r.fixture.database);
+    try {
+      db.prepare("UPDATE tasks SET source = 'main', target = 'feature/one' WHERE key = ?").run(key);
+    } finally {
+      db.close();
+    }
+    // A commit that fails the check (it adds no src/ok.txt).
+    const { commit } = await r.work(key, { files: { 'src/other.txt': 'x\n' } });
+    assert.equal((await r.settled(key))['state'], 'CHANGES_REQUESTED');
+    assert.notEqual(r.tip('main'), commit, 'main now holds the failing commit');
+    assert.equal(r.tip('main'), mainBefore, 'main must not move');
+  } finally {
+    await r.close();
+  }
+});
+
+test('F3 a proposal whose source is the branch work lands in is refused at creation', async () => {
   const r = await m2Rig();
   try {
     const mainBefore = r.tip('main');
