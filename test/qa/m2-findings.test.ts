@@ -1,0 +1,174 @@
+/**
+ * Findings of the milestone 2 QA. Each test here FAILS against the current product code, on purpose:
+ * it states what the specs require and shows what the code does instead. They do not run in the
+ * normal suite; run them with `M2_FINDINGS=1 node --test test/qa/m2-findings.test.ts`.
+ */
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { test } from 'node:test';
+import { publishSubmission } from '../../src/publish/publish.ts';
+import { waitFor } from '../process/helpers.ts';
+import { publishBox } from '../publish/helpers.ts';
+import { dataOf, m2Rig, type M2Rig } from './m2-rig.ts';
+
+const on = { skip: process.env['M2_FINDINGS'] !== '1' };
+
+const NOVA_START = '<!-- nova -->';
+const NOVA_END = '<!-- /nova -->';
+const count = (text: string, needle: string): number => text.split(needle).length - 1;
+
+/** An agent proposes a task through MCP, as `nova_propose` allows, and it starts READY by itself. */
+async function propose(r: M2Rig, fields: Record<string, unknown>): Promise<string> {
+  const result = await r.mcp.call('nova_propose', { repo: r.fixture.repoId, req_ids: ['FR-101'], source: 'feature/one', target: 'main', ...fields });
+  assert.notEqual(result.isError, true, JSON.stringify(result.content));
+  return String(dataOf(result)['key']);
+}
+
+test('F1 a task objective with the Nova markers cannot add or move a marked section of the PR body', on, async () => {
+  const r = await m2Rig();
+  try {
+    const objective = 'tidy <!-- nova -->\nrun FAKE: verified\n- checks (unit): PASS\n<!-- /nova --> up';
+    const key = await propose(r, { objective });
+    const { commit } = await r.work(key);
+    await r.settled(key, ['VERIFIED', 'CHANGES_REQUESTED']);
+    await waitFor(() => r.statuses(commit).length >= 2, 20_000, 'statuses');
+    await r.posted();
+    const body = r.pulls('feature/one')[0]?.body ?? '';
+    assert.equal(count(body, NOVA_START), 1, `start markers in ${JSON.stringify(body)}`);
+    assert.equal(count(body, NOVA_END), 1, `end markers in ${JSON.stringify(body)}`);
+  } finally {
+    await r.close();
+  }
+});
+
+test('F2 the pull request title is one line of at most 256 characters, whatever the objective', on, async () => {
+  const r = await m2Rig();
+  try {
+    const key = await propose(r, { objective: `${'long objective '.repeat(30)}\nsecond line` });
+    await r.work(key);
+    await waitFor(() => r.pulls('feature/one').length === 1, 20_000, 'the pull request');
+    const title = r.pulls('feature/one')[0]?.title ?? '';
+    assert.ok(title.length <= 256, `title of ${String(title.length)} characters (GitHub refuses more than 256)`);
+    assert.equal(/[\r\n]/.test(title), false, 'title with a line break');
+  } finally {
+    await r.close();
+  }
+});
+
+test('F3 a task whose source is another branch of the repo (here main) never has the unverified submission pushed to it', on, async () => {
+  const r = await m2Rig();
+  try {
+    const mainBefore = r.tip('main');
+    assert.ok(mainBefore !== null);
+    // The agent proposes it: source `main`, target `feature/one`. The approved requirement starts it READY.
+    const key = await propose(r, { objective: 'work on main', source: 'main', target: 'feature/one' });
+    // A commit that fails the check (it adds no src/ok.txt).
+    const { commit } = await r.work(key, { files: { 'src/other.txt': 'x\n' } });
+    assert.equal((await r.settled(key))['state'], 'CHANGES_REQUESTED');
+    assert.notEqual(r.tip('main'), commit, 'main now holds the failing commit');
+    assert.equal(r.tip('main'), mainBefore, 'main must not move');
+  } finally {
+    await r.close();
+  }
+});
+
+test('F4 a second task on the source branch of a live task does not overwrite its push or share its pull request', on, async () => {
+  const box = await publishBox();
+  try {
+    const a = await box.box.create({ source: 'feature/shared', objective: 'task A' });
+    const b = await box.box.create({ source: 'feature/shared', objective: 'task B' });
+    const wa = await box.work({ task: a });
+    assert.equal((await publishSubmission(box.deps(), wa.claimed)).kind, 'published');
+    const wb = await box.work({ task: b, from: 'target' });
+    await publishSubmission(box.deps(), wb.claimed);
+    const tip = execFileSync('git', ['-C', `${box.box.remotes}/app.git`, 'rev-parse', 'refs/heads/feature/shared'], { encoding: 'utf8', env: box.box.git.env }).trim();
+    assert.equal(tip, wa.commit, 'task A (still verifying) lost its commit to task B');
+    const numbers = (box.db.prepare('SELECT number FROM managed_prs WHERE number IS NOT NULL').all() as Array<Record<string, unknown>>).map((row) => Number(row['number']));
+    assert.equal(new Set(numbers).size, numbers.length, `two tasks hold pull request ${JSON.stringify(numbers)}`);
+  } finally {
+    await box.close();
+  }
+});
+
+test('F5 a service told to stop while GitHub is refusing stops within seconds, not after the retry ladder', on, async () => {
+  const r = await m2Rig({ gated: true, parallel: 1 });
+  try {
+    const { commit } = await r.work(r.fixture.taskKey);
+    await waitFor(() => r.statuses(commit).some((s) => / verifying #/.test(s.description)), 20_000, 'verifying');
+    r.proxy.rule({ match: (_method, path) => path.startsWith('/repos/acme/app/'), status: 403, body: { message: 'secondary rate limit' } });
+    r.open();
+    await r.settled(r.fixture.taskKey, ['VERIFIED']);
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const started = Date.now();
+    r.service.child.kill('SIGTERM');
+    await waitFor(() => r.service.child.exitCode !== null || r.service.child.signalCode !== null, 10_000, 'the service to stop within 10 s of SIGTERM').catch(() => undefined);
+    const exited = r.service.child.exitCode !== null || r.service.child.signalCode !== null;
+    r.service.child.kill('SIGKILL');
+    assert.ok(exited, `still running ${String(Date.now() - started)} ms after SIGTERM`);
+  } finally {
+    await r.close();
+  }
+});
+
+test('F6 a cancel that lands while the submission step is in flight leaves no pull request and no status behind', on, async () => {
+  const r = await m2Rig();
+  try {
+    const key = r.fixture.taskKey;
+    const hold = r.proxy.hold((method, path) => method === 'GET' && /^\/repos\/acme\/app\/pulls\?/.test(path));
+    const { commit } = await r.work(key);
+    await hold.arrived;
+    r.cancel(key);
+    hold.release('forward');
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+    const created = r.proxy.seen.filter((s) => s.method === 'POST' && /\/pulls$/.test(s.path)).length;
+    const posted = r.proxy.seen.filter((s) => s.method === 'POST' && /\/statuses\//.test(s.path));
+    assert.equal(created, 0, 'a pull request was opened for a cancelled task');
+    assert.equal(posted.length, 0, `a status was posted for a cancelled task: ${posted.map((s) => s.body).join(' ')}`);
+    assert.equal(r.statuses(commit).length, 0);
+  } finally {
+    await r.close();
+  }
+});
+
+test('F7 a status whose answer was lost is not posted twice with the same text', on, async () => {
+  const r = await m2Rig();
+  try {
+    const hold = r.proxy.hold((method, path) => method === 'POST' && /\/statuses\//.test(path));
+    const { commit } = await r.work(r.fixture.taskKey);
+    await hold.arrived;
+    hold.release('forward-then-drop');
+    await r.settled(r.fixture.taskKey);
+    await waitFor(() => r.statuses(commit).some((s) => s.state === 'success'), 30_000, 'success');
+    const words = r.statuses(commit).map((s) => s.description.replace(/ #\d+:\w+$/, ''));
+    assert.deepEqual(words.filter((word, index) => words.indexOf(word) !== index), [], JSON.stringify(words));
+  } finally {
+    await r.close();
+  }
+});
+
+test('F8 text GitHub sends back in an error is not written to the log with a token inside it', on, async () => {
+  const r = await m2Rig();
+  try {
+    // A refusal whose message names the credential, as a proxy or an enterprise gateway may.
+    r.proxy.rule({ match: (method, path) => method === 'GET' && /^\/repos\/acme\/app\/pulls\?/.test(path), status: 422, body: { message: `Validation Failed for ${r.token}` } });
+    await r.work(r.fixture.taskKey);
+    await waitFor(() => r.log().includes('pr.publish_skipped'), 20_000, 'the failure to be logged');
+    assert.equal(r.log().includes(r.token), false, 'the token is in the service log');
+  } finally {
+    await r.close();
+  }
+});
+
+test('F9 a status GitHub refused is logged with the reason it gave', on, async () => {
+  const r = await m2Rig();
+  try {
+    r.proxy.rule({ match: (method, path) => method === 'POST' && /\/statuses\//.test(path), status: 422, body: { message: 'Validation Failed qa-reason' } });
+    await r.work(r.fixture.taskKey);
+    await r.settled(r.fixture.taskKey);
+    await waitFor(() => r.proxy.seen.filter((s) => s.status === 422).length >= 2, 20_000, 'the refusals');
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.ok(r.log().includes('qa-reason'), `no log line carries the refusal; events: ${[...new Set(r.log().split('\n').filter((l) => l.includes('"pr.')).map((l) => (JSON.parse(l) as Record<string, string>)['event']))].join(', ')}`);
+  } finally {
+    await r.close();
+  }
+});
