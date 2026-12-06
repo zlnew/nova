@@ -416,3 +416,31 @@ test('FR-603.1 a status whose answer was lost and which GitHub does not hold is 
     await box.close();
   }
 });
+
+test('NFR-02.1 a refusal whose message echoes the token carries no token into the cause', async () => {
+  const box = await publishBox();
+  try {
+    const work = await box.work();
+    const token = [...box.fake.state.accounts.keys()][0] ?? '';
+    assert.notEqual(token, '');
+    // A gateway in front of GitHub that quotes the credential back in its message.
+    box.fake.fail({ match: '/statuses/', status: 422, body: { message: `Validation Failed for ${token}` } });
+    const api = createGitHubApi({
+      env: box.env,
+      accounts: box.accounts,
+      account: 'octocat',
+      repo: { owner: 'acme', name: 'app' },
+      limiter: box.limiter,
+      clock: box.clock,
+    });
+
+    const answer = await api.postStatus(work.commit, { state: 'pending', context: 'nova/verify', description: 'L1 queued' });
+    assert.equal(answer.ok, false);
+    const cause = answer.ok ? '' : answer.cause;
+    assert.equal(cause.includes(token), false, cause);
+    assert.ok(cause.includes('Validation Failed for ***'), cause);
+    assert.ok(cause.includes('GitHub answered 422'), cause);
+  } finally {
+    await box.close();
+  }
+});

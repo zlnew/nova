@@ -146,7 +146,7 @@ test('F7 a status whose answer was lost is not posted twice with the same text',
   }
 });
 
-test('F8 text GitHub sends back in an error is not written to the log with a token inside it', on, async () => {
+test('F8 text GitHub sends back in an error is not written to the log with a token inside it', async () => {
   const r = await m2Rig();
   try {
     // A refusal whose message names the credential, as a proxy or an enterprise gateway may.

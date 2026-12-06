@@ -13,6 +13,7 @@
  * and is tried again on the next cycle.
  */
 import { firstLine } from '../process/command.ts';
+import { maskBytes } from '../runner/mask.ts';
 import type { GitHubAccounts } from '../github/accounts.ts';
 import { apiEndpoint } from '../github/api.ts';
 import { createLimiter, systemClock, type GitHubLimiter, type LimiterClock } from './limiter.ts';
@@ -145,6 +146,15 @@ export async function serialize<T>(key: string, work: () => Promise<T>): Promise
   return started;
 }
 
+/**
+ * The text with every given value replaced by `***`, as a check's output is masked before it is
+ * stored. GitHub does not echo a credential, but the gateway or proxy in front of it may, and the
+ * message ends up in a cause, which ends up in the log.
+ */
+function masked(text: string, secrets: readonly string[]): string {
+  return maskBytes(Buffer.from(text, 'utf8'), secrets).toString('utf8');
+}
+
 /** A cause with the token never in it: only GitHub's own message, kept to one line. */
 function messageOf(text: string): string {
   try {
@@ -158,10 +168,10 @@ function messageOf(text: string): string {
   return '';
 }
 
-function refusal(kind: GitHubFailureKind, status: number, what: string, text: string): GitHubFailure {
+function refusal(kind: GitHubFailureKind, status: number, what: string, text: string, secrets: readonly string[]): GitHubFailure {
   const message = messageOf(text);
   const detail = message === '' ? '' : `: ${message}`;
-  return { ok: false, kind, status, cause: `GitHub answered ${String(status)} for ${what}${detail}` };
+  return { ok: false, kind, status, cause: masked(`GitHub answered ${String(status)} for ${what}${detail}`, secrets) };
 }
 
 /** The statuses one answer names, or a refusal when it is not a payload this build reads. */
@@ -310,7 +320,7 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
           // A token can be rotated in `gh` at any time; ask for it once more before refusing.
           options.accounts.forget(options.account);
           if (refetched) {
-            return { ok: false, kind: 'unauthenticated', status: 401, cause: refusal('unauthenticated', 401, call.what, text).cause };
+            return { ok: false, kind: 'unauthenticated', status: 401, cause: refusal('unauthenticated', 401, call.what, text, [token.token]).cause };
           }
           refetched = true;
           continue;
@@ -318,7 +328,7 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
 
         if (response.status === 403 || response.status === 429) {
           if (attempt + 1 >= maxAttempts) {
-            return { ok: false, kind: 'rate-limited', status: response.status, cause: refusal('rate-limited', response.status, call.what, text).cause };
+            return { ok: false, kind: 'rate-limited', status: response.status, cause: refusal('rate-limited', response.status, call.what, text, [token.token]).cause };
           }
           if (pause > 0 && !(await waitInside(pause))) return gaveUp(call, 'the pause GitHub asked for');
           continue;
@@ -326,15 +336,15 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
 
         if (response.status >= 500) {
           if (attempt + 1 >= maxAttempts) {
-            return { ok: false, kind: 'unreachable', status: response.status, cause: refusal('unreachable', response.status, call.what, text).cause };
+            return { ok: false, kind: 'unreachable', status: response.status, cause: refusal('unreachable', response.status, call.what, text, [token.token]).cause };
           }
           const backoff = RETRY_WAITS_MS[Math.min(attempt, RETRY_WAITS_MS.length - 1)] as number;
           if (!(await waitInside(backoff))) return gaveUp(call, 'the wait before the retry');
           continue;
         }
 
-        if (response.status === 404) return refusal('not-found', 404, call.what, text);
-        if (!response.ok) return refusal('refused', response.status, call.what, text);
+        if (response.status === 404) return refusal('not-found', 404, call.what, text, [token.token]);
+        if (!response.ok) return refusal('refused', response.status, call.what, text, [token.token]);
 
         let parsed: unknown = null;
         if (text.trim() !== '') {
