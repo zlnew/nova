@@ -667,17 +667,26 @@ function interrupt(
 }
 
 /**
- * How many runs of this pull request at this head already ended without a merge result.
+ * How many runs of this pull request at this head already ended without a merge result, since
+ * the owner last unblocked its task.
  *
  * A run that reached nothing wrote no evidence, so a head whose interrupted runs hold none is a
  * head that has never been judged: that is what the retry cap counts, and a new head starts over.
+ * An unblock is the owner's answer to the cap, so the runs before it are not counted again.
  */
-function unreachedAttempts(db: DatabaseSync, run: RunRow): number {
+export function unreachedAttempts(db: DatabaseSync, run: RunRow): number {
   const row = db
     .prepare(
       `SELECT COUNT(*) AS count FROM runs r
         WHERE r.pr_id = ? AND r.head = ? AND r.state = 'interrupted'
-          AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.run_id = r.id)`,
+          AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.run_id = r.id)
+          AND r.created_at > COALESCE(
+            (SELECT MAX(v.at) FROM events v
+              WHERE v.type = 'task.transition'
+                AND v.subject = (SELECT t.key FROM managed_prs p JOIN tasks t ON t.id = p.task_id WHERE p.id = r.pr_id)
+                AND json_extract(v.data_json, '$.from') = 'BLOCKED'
+                AND json_extract(v.data_json, '$.to') = 'READY'),
+            '')`,
     )
     .get(run.pr_id, run.head) as Record<string, unknown> | undefined;
   return Number(row?.['count'] ?? 0);

@@ -150,7 +150,7 @@ export function unblockFacts(db: DatabaseSync, key: string, _input: DecisionValu
     state: task.state,
     failures: task.failures,
     pr: prUrlOf(db, task),
-    effect: 'the task becomes READY with its failures reset to zero, and the next claim starts a fresh attempt',
+    effect: 'the task becomes READY with its failures reset to zero, and the next claim starts a fresh attempt, and runs before the unblock no longer count toward the cap on the same head',
   };
 }
 

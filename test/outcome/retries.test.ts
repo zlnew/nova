@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { needsDecisions } from '../../src/decisions/needs.ts';
-import { finishRun, gateResults, lastFailureOf, MAX_UNREACHED_ATTEMPTS, outcomeOf } from '../../src/runner/evidence.ts';
+import {
+  finishRun,
+  gateResults,
+  lastFailureOf,
+  MAX_UNREACHED_ATTEMPTS,
+  outcomeOf,
+  unreachedAttempts,
+} from '../../src/runner/evidence.ts';
 import { claimRun, queueSubmittedTasks, resumeNeedsApproval } from '../../src/runner/queue.ts';
 import type { CheckEvidence, GateEvidence, RunResult } from '../../src/runner/types.ts';
+import { applyTaskUnblock } from '../../src/tasks/kind.ts';
 import { claimTask } from '../../src/tasks/leases.ts';
 import { loadTask } from '../../src/tasks/store.ts';
 import { submitTask } from '../../src/tasks/submit.ts';
@@ -305,6 +313,17 @@ test('a run that cannot reach a merge result is retried, and past the cap it blo
 
     // Nothing queues it again: the cap is the end of the retries, not a pause between them.
     assert.deepEqual([...queueSubmittedTasks(box.db, { env: box.env, now: new Date() })], []);
+
+    // The owner unblocking the task gives the head its attempts back: a run that fails after it
+    // is the first of a new count, not the sixth of the old one.
+    assert.equal(unreachedAttempts(box.db, claimed.run), MAX_UNREACHED_ATTEMPTS);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    applyTaskUnblock(
+      box.db,
+      { subject: started.task.key, route: 'cli', at: new Date(), facts: { failures: 0 } } as never,
+      box.env,
+    );
+    assert.equal(unreachedAttempts(box.db, claimed.run), 0, 'attempts before the unblock no longer count');
     assert.deepEqual([...resumeNeedsApproval(box.db, { env: box.env, now: new Date() }).resumed], []);
   } finally {
     box.close();
