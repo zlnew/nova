@@ -93,9 +93,9 @@ function assertKnownVersion(version: number): void {
  *
  * A migration that rebuilds a referenced table needs foreign keys off while it runs, because
  * the old table is dropped and a new one takes its name; SQLite cannot hold a transaction and a
- * change to that setting at once, so it is set around the transaction and every reference is
- * checked inside it before the commit. A setting that is already off before this call is left
- * as it was.
+ * change to that setting at once, so it is turned off around the transaction and every reference
+ * is checked inside it before the commit, and it is turned on again afterwards, whatever it was
+ * before: every connection this module opens holds foreign keys on.
  */
 export function migrate(db: DatabaseSync): MigrationResult {
   const current = readSchemaVersion(db);
