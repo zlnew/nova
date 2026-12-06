@@ -30,7 +30,7 @@ import { approvedRequirements } from '../specs/approved.ts';
 import { WAIVABLE_GATES, waivedGates } from '../waivers/live.ts';
 import { composeBody, novaSection, type BodyFacts, type BodyGate, type BodyRule } from './body.ts';
 import { createGitHubApi, type GitHubApi, type GitHubFailure } from './client.ts';
-import { createLimiter, systemClock, type GitHubLimiter, type LimiterClock } from './limiter.ts';
+import { systemClock, type GitHubLimiter, type LimiterClock } from './limiter.ts';
 import { ensurePull, closePull } from './pr.ts';
 import { pushCommit } from './push.ts';
 import { postVerifyStatus, type StatusResult } from './status.ts';
@@ -42,7 +42,7 @@ export interface PublishDeps {
   readonly env: NodeJS.ProcessEnv;
   readonly accounts: GitHubAccounts;
   /** The process-wide limiter; one limiter is one budget (NFR-09.2). */
-  readonly limiter?: GitHubLimiter | undefined;
+  readonly limiter: GitHubLimiter;
   readonly clock?: LimiterClock | undefined;
   readonly blobs?: BlobStore | undefined;
   readonly log?: ServiceLogger | undefined;
@@ -195,7 +195,7 @@ function apiFor(deps: PublishDeps, repo: RepoRowForPublish): { readonly api: Git
       accounts: deps.accounts,
       account: repo.account,
       repo: { owner: repo.gh_owner, name: repo.gh_name },
-      limiter: deps.limiter ?? createLimiter(clock),
+      limiter: deps.limiter,
       clock,
       ...(deps.signal === undefined ? {} : { signal: deps.signal }),
     }),
