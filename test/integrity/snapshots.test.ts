@@ -91,3 +91,21 @@ test('FR-405.1 a snapshot at the repository root is judged too', async () => {
     f.dispose();
   }
 });
+
+test('FR-405.3 a snapshot row written with more than one leading prefix still names the root', async () => {
+  const f = fixture();
+  try {
+    const base = baseWith(f, { 'x.snap': SNAP });
+    const changed = commitChange(f, 'feature/doubled', base, 'change the root snapshot', (seed) => {
+      write(seed, 'x.snap', 'other output\n');
+    });
+
+    // The default row does not name a file at the root, so a declared row written that way is
+    // dropped one prefix at a time until what is left names it.
+    const declared = await integrity(f, changed, base, { patterns: { all: { files: ['**/**/*.snap'] } } });
+    assert.equal(declared.result, 'FAIL');
+    assert.deepEqual(pairs(declared), [['x.snap', 'snapshot_changed']]);
+  } finally {
+    f.dispose();
+  }
+});

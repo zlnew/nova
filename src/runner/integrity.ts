@@ -177,15 +177,18 @@ const ROOT_PREFIX = '**/';
  * The shared matcher lets a double star cross a slash but not stand for nothing before one, so
  * a pattern that begins with one and a slash names `a/b.test.ts` and never `b.test.ts`. Every
  * table here is written that way because its files live at any depth, so each such pattern is
- * tried a second time without the prefix and a test or a snapshot at the top of the repository
- * is judged too. A pattern that would be left with nothing to match keeps its prefix.
+ * tried again and again without one more leading prefix, and a test or a snapshot at the top of
+ * the repository is judged too. A pattern is never left with nothing to match.
  */
 function matchesAnyPattern(globs: readonly string[], path: string): boolean {
   return globs.some((glob) => {
-    if (anyPathMatches([glob], path)) return true;
-    if (!glob.startsWith(ROOT_PREFIX)) return false;
-    const atRoot = glob.slice(ROOT_PREFIX.length);
-    return atRoot !== '' && anyPathMatches([atRoot], path);
+    let pattern = glob;
+    while (pattern !== '') {
+      if (anyPathMatches([pattern], path)) return true;
+      if (!pattern.startsWith(ROOT_PREFIX)) return false;
+      pattern = pattern.slice(ROOT_PREFIX.length);
+    }
+    return false;
   });
 }
 
