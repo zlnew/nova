@@ -1,0 +1,222 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { commitDecision, prepareDecision } from '../../src/decisions/challenge.ts';
+import { finishRun } from '../../src/runner/evidence.ts';
+import type { ClaimedRun } from '../../src/runner/queue.ts';
+import type { CheckEvidence, CheckResult, RunResult } from '../../src/runner/types.ts';
+import { SPEC_APPROVE_KIND } from '../../src/specs/names.ts';
+import { taskSandbox, type TaskSandbox } from '../tasks/helpers.ts';
+import { checkEvidence, runResult, startedRun } from './helpers.ts';
+
+const SPEC_PATH = 'docs/specs/requirements.md';
+
+/**
+ * A spec whose criteria split the ways a pointer can: every check, one named check, an exit
+ * test, a test id, and one no report can prove.
+ */
+const SPEC = `---
+id: app-v1
+phase: 1
+---
+
+### FR-101 Read requirements from files · business-rule
+Source: an owner note
+- FR-101.1 WHEN Nova reads a spec folder, it SHALL list every requirement. Verify: auto
+- FR-101.2 WHEN a check writes a report, Nova SHALL read it per test. Verify: check:unit
+- FR-101.3 A pointer naming another check SHALL not link this one. Verify: check:lint
+- FR-101.4 The exit test SHALL prove the rules. Verify: exit E1
+- FR-101.5 The unit report SHALL cite its own test id. Verify: T-SPEC-7
+
+### FR-102 Evidence · technical
+- FR-102.1 Evidence SHALL hold per-test results, linked to criteria. Verify: auto
+`;
+
+/** One check's evidence, carrying the tests its report named. */
+function checkWithTests(
+  box: TaskSandbox,
+  name: string,
+  result: CheckResult,
+  tests: readonly { readonly name: string; readonly outcome: 'passed' | 'failed' | 'skipped' }[],
+): CheckEvidence {
+  const base = checkEvidence(box, name, result);
+  return {
+    ...base,
+    tests: { format: 'junit', tests: [...tests], failed_packages: [], problem: null },
+  };
+}
+
+/** Approves a spec file the way the owner approves one, through its own challenge. */
+function approveSpecText(box: TaskSandbox, text: string): void {
+  box.write(SPEC_PATH, text);
+  const prepared = prepareDecision(
+    box.kinds,
+    box.db,
+    { kind: SPEC_APPROVE_KIND, subject: box.repoId, input: { path: SPEC_PATH }, now: box.now },
+    box.env,
+  );
+  commitDecision(
+    box.kinds,
+    box.db,
+    { challenge_id: prepared.challenge_id, route: 'terminal', typed: prepared.digest, now: box.now },
+    box.env,
+  );
+}
+
+/** The two checks the spec's pointers name, before the spec that names them is approved. */
+function approveChecks(box: TaskSandbox): void {
+  box.approveConfig({
+    checks: {
+      unit: { run: 'true', timeout_seconds: 30, proves: 'the unit tests pass', report: 'junit' },
+      lint: { run: 'true', timeout_seconds: 30, proves: 'the linter passes', report: 'none' },
+    },
+    profiles: {
+      standard: { checks: ['unit'], allowed_paths: ['**'], owner_review: false },
+      narrow: { checks: [], owner_review: false, allowed_paths: ['src/**'] },
+      open: { checks: [], owner_review: false, allowed_paths: ['**'] },
+    },
+  });
+}
+
+function finish(box: TaskSandbox, claimed: ClaimedRun, result: RunResult) {
+  return finishRun(box.db, {
+    run_id: claimed.run.id,
+    result,
+    config_digest: claimed.config_digest,
+    spec_digests: claimed.spec_digests,
+    owner_review: false,
+    now: new Date(),
+    aborted: false,
+  });
+}
+
+interface StoredTests {
+  readonly format: string;
+  readonly report: string;
+  readonly problem: string | null;
+  readonly counts: { total: number; passed: number; failed: number; skipped: number };
+  readonly failed_packages: readonly string[];
+  readonly tests: readonly { name: string; outcome: string; acs: readonly string[] }[];
+}
+
+function testsBlobOf(box: TaskSandbox, runId: string): StoredTests {
+  const row = box.db
+    .prepare("SELECT tests_blob FROM evidence WHERE run_id = ? AND check_name = 'unit'")
+    .get(runId) as Record<string, unknown> | undefined;
+  assert.ok(row !== undefined, 'the check has an evidence row');
+  const blob = row['tests_blob'];
+  assert.equal(typeof blob, 'string', 'the row holds the per-test results');
+  return JSON.parse(String(blob)) as StoredTests;
+}
+
+test('FR-403.3 a check that declares a report stores its tests with the criteria their names link', async () => {
+  const box = taskSandbox();
+  try {
+    approveChecks(box);
+    approveSpecText(box, SPEC);
+    const started = await startedRun(box);
+    assert.deepEqual(started.task.req_ids, ['FR-101']);
+
+    const check = checkWithTests(box, 'unit', 'PASS', [
+      { name: 'FR-101.1 the spec reader > reads a heading', outcome: 'passed' },
+      { name: 'FR-101.2 the check > writes a report', outcome: 'passed' },
+      { name: 'FR-101.3 the linter > warns about a pointer', outcome: 'passed' },
+      { name: 'T-SPEC-7 proves it by test id', outcome: 'passed' },
+      { name: 'FR-101.4 the exit test > runs by hand', outcome: 'skipped' },
+      { name: 'FR-101.1 and FR-102.1 share one name', outcome: 'failed' },
+      { name: 'FR-999.1 is not a criterion of this task', outcome: 'passed' },
+      { name: 'nothing at all', outcome: 'passed' },
+    ]);
+    finish(box, started.claimed, runResult(started.claimed, { checks: [check] }));
+
+    const stored = testsBlobOf(box, started.claimed.run.id);
+    assert.equal(stored.format, 'nova.tests/1');
+    assert.equal(stored.report, 'junit');
+    assert.equal(stored.problem, null);
+    assert.deepEqual(stored.counts, { total: 8, passed: 6, failed: 1, skipped: 1 });
+    assert.deepEqual(
+      stored.tests.map((entry) => [entry.name, entry.outcome, entry.acs]),
+      [
+        ['FR-101.1 the spec reader > reads a heading', 'passed', ['FR-101.1']],
+        ['FR-101.2 the check > writes a report', 'passed', ['FR-101.2']],
+        // Its pointer names another check, so this check's result does not prove it.
+        ['FR-101.3 the linter > warns about a pointer', 'passed', []],
+        ['T-SPEC-7 proves it by test id', 'passed', ['FR-101.5']],
+        // An `exit` pointer is proven by hand, never by a test result.
+        ['FR-101.4 the exit test > runs by hand', 'skipped', []],
+        // The task cites FR-101 only, so the other requirement's criterion links nothing.
+        ['FR-101.1 and FR-102.1 share one name', 'failed', ['FR-101.1']],
+        ['FR-999.1 is not a criterion of this task', 'passed', []],
+        ['nothing at all', 'passed', []],
+      ],
+    );
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-404.2 per-test results are stored for a check that declares a report, and only for one', async () => {
+  const box = taskSandbox();
+  try {
+    approveChecks(box);
+    approveSpecText(box, SPEC);
+    const started = await startedRun(box);
+
+    const row = box.db.prepare('SELECT tests_blob FROM evidence WHERE run_id = ?').all(started.claimed.run.id);
+    assert.deepEqual(row, [], 'a claimed run has written no evidence yet');
+
+    finish(box, started.claimed, runResult(started.claimed, { checks: [checkEvidence(box, 'unit', 'PASS')] }));
+    const stored = box.db
+      .prepare("SELECT tests_blob FROM evidence WHERE run_id = ? AND check_name = 'unit'")
+      .get(started.claimed.run.id) as Record<string, unknown>;
+    assert.equal(stored['tests_blob'], null, 'a check that names no report has no per-test result');
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-403.3 a report is linked against the spec version the run was judged against', async () => {
+  const box = taskSandbox();
+  try {
+    approveChecks(box);
+    approveSpecText(box, SPEC);
+    const started = await startedRun(box);
+
+    // The owner edits the criterion away while the run is going; the run still judges its own
+    // version, so the result it read is linked to the version it was queued for.
+    approveSpecText(box, SPEC.replace('FR-101.1 WHEN', 'FR-101.9 WHEN'));
+    const check = checkWithTests(box, 'unit', 'PASS', [
+      { name: 'FR-101.1 the spec reader > reads a heading', outcome: 'passed' },
+    ]);
+    finish(box, started.claimed, runResult(started.claimed, { checks: [check] }));
+
+    const stored = testsBlobOf(box, started.claimed.run.id);
+    assert.deepEqual(
+      stored.tests.map((entry) => entry.acs),
+      [['FR-101.1']],
+    );
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-404.1 per-test results are written once, with the evidence they belong to', async () => {
+  const box = taskSandbox();
+  try {
+    approveChecks(box);
+    approveSpecText(box, SPEC);
+    const started = await startedRun(box);
+    const check = checkWithTests(box, 'unit', 'PASS', [
+      { name: 'FR-101.1 the spec reader > reads a heading', outcome: 'passed' },
+    ]);
+    const result = runResult(started.claimed, { checks: [check] });
+    assert.equal(finish(box, started.claimed, result).kind, 'done');
+
+    const rows = box.db.prepare('SELECT * FROM evidence WHERE run_id = ?').all(started.claimed.run.id);
+    assert.equal(rows.length, 1);
+    // Settling the same run again writes nothing: the run is no longer running.
+    assert.deepEqual(finish(box, started.claimed, result), { kind: 'dropped', reason: 'the run is done' });
+    assert.deepEqual(box.db.prepare('SELECT * FROM evidence WHERE run_id = ?').all(started.claimed.run.id), rows);
+  } finally {
+    box.close();
+  }
+});

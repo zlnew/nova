@@ -370,10 +370,32 @@ write that would record the verdict does — is marked interrupted in a transact
 and its task returns to SUBMITTED, with the problem logged; a store that cannot even record
 that leaves the row for the next start's recovery.
 
+### Reports per test
+
+A check that declares `report: junit` or `report: go-test-json` has its report read per test,
+and the row's `tests_blob` carries what it said: the format, every test's full name and outcome
+(`passed`, `failed`, `skipped`), the counts, the packages Go could not build, and the
+acceptance criteria each name links. A name links a criterion when it holds that criterion's
+id, or a test id the criterion cites, as a whole token: `FR-101.10` does not link `FR-101.1`,
+two ids in one name each link their own, an id on a `describe` reaches its cases, and a Go name
+keeps its `/` and `_`. Only a criterion of a requirement the task cites is linked, read from the
+spec version the run recorded for each path, and only from a check its Verify pointers allow —
+`auto` or a test id it reports from any check, `check:<name>` from that check alone, and a
+criterion proven only by a manual step or an exit test from none. A check that names no report
+keeps `tests_blob` empty.
+
+The report is written by the code under verification, so it is read as untrusted input: one
+pass that never backtracks, at most 8 MB, 2,000 tests and 64 levels of nesting, a name cut at
+400 characters, and only the five predefined entities and numeric references are decoded — a
+document type declaration defines nothing. A missing, empty, cut-short or malformed report does
+not change the check's result, because its exit code is what decides that; the record instead
+says what the report held and why it held no more, so a criterion with no linked result is never
+read as a pass. Names and messages taken from a report are masked by the same declared values
+as the check's output before they are stored.
+
 `nova_status` reports the state, the failure count and, when the last run failed, one summary
 per failing gate read from that run's evidence. The next claim's package carries the same
 `last_failure`, so a new holder starts from what was actually judged.
-
 ## State directory
 
 `$NOVA_HOME`, default `${XDG_DATA_HOME:-~/.local/share}/nova`:

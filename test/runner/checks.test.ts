@@ -2,9 +2,12 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { DEFAULT_LIMITS, runCheck } from '../../src/runner/check.ts';
 import type { Artifact, CheckEvidence } from '../../src/runner/types.ts';
-import { check, fixture, type Fixture } from './helpers.ts';
+import { check, fixture, PLANTED_TOKEN, type Fixture } from './helpers.ts';
+
+const GO_REPORT = fileURLToPath(new URL('../fixtures/reports/go-test.json', import.meta.url));
 
 /** The bytes one artifact of a check was stored as. */
 function artifactOf(f: Fixture, evidence: CheckEvidence | undefined, name: string): string {
@@ -364,6 +367,126 @@ test('a check that prints without end has its output bounded, in memory and in t
     assert.equal(result.checks[0]?.result, 'INCONCLUSIVE');
     assert.ok(stored <= 2048, `the stored output was ${String(stored)} bytes`);
     assert.match(result.checks[0]?.notes.join(' ') ?? '', /longer than 2048 bytes/);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-403.3 a JUnit report a check wrote is read per test, and its names are masked', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [
+        check(
+          'unit',
+          `cat > "$NOVA_REPORT" <<XML
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testsuite name="FR-101.1 the reader">
+    <testcase name="passes with $GH_TOKEN in its name"/>
+    <testcase name="fails"><failure message="no"/></testcase>
+    <testcase name="skips"><skipped/></testcase>
+  </testsuite>
+</testsuites>
+XML`,
+          { report: 'junit', env: ['GH_TOKEN'] },
+        ),
+      ],
+    });
+
+    const evidence = result.checks[0];
+    assert.equal(evidence?.result, 'PASS');
+    assert.equal(evidence?.tests?.format, 'junit');
+    assert.equal(evidence?.tests?.problem, null);
+    assert.deepEqual(
+      evidence?.tests?.tests.map((entry) => [entry.name, entry.outcome]),
+      [
+        ['FR-101.1 the reader > passes with *** in its name', 'passed'],
+        ['FR-101.1 the reader > fails', 'failed'],
+        ['FR-101.1 the reader > skips', 'skipped'],
+      ],
+    );
+    const stored = artifactOf(f, evidence, 'report');
+    assert.equal(stored.includes(PLANTED_TOKEN), false, 'the stored report does not hold the value');
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-403.3 a go test report a check wrote is read per test, with its packages and names', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+    const report = readFileSync(GO_REPORT, 'utf8');
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [check('unit', `cat > "$NOVA_REPORT" <<'JSON'
+${report}JSON
+`, { report: 'go-test-json' })],
+    });
+
+    const tests = result.checks[0]?.tests;
+    assert.equal(tests?.format, 'go-test-json');
+    assert.deepEqual(tests?.failed_packages, ['fixture/broken']);
+    const names = (tests?.tests ?? []).map((entry) => entry.name);
+    assert.ok(names.includes('fixture/good > TestSpecs/FR-101.1_lists_ids'), 'the subtest keeps its Go name');
+    assert.ok(names.includes('fixture/other > TestOther'), 'the other package is read too');
+    assert.equal(tests?.tests.find((entry) => entry.name === 'fixture/other > TestOther')?.outcome, 'failed');
+  } finally {
+    f.dispose();
+  }
+});
+
+test('a check that declared a report and wrote none is still decided by its exit code, and says so', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [check('unit', 'true', { report: 'junit' })],
+    });
+
+    const evidence = result.checks[0];
+    // The report is not a verdict: exit 0 is still a pass, and the record says no test was read.
+    assert.equal(evidence?.result, 'PASS');
+    assert.deepEqual(evidence?.tests?.tests, []);
+    assert.match(evidence?.tests?.problem ?? '', /wrote no report/);
+    assert.match(evidence?.notes.join(' ') ?? '', /was not read whole/);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('a report cut short keeps the tests it named and records why it stopped', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [
+        check('unit', `printf '%s' '<testsuite name="s"><testcase name="one"/><testcase name="tw' > "$NOVA_REPORT"`, {
+          report: 'junit',
+        }),
+      ],
+    });
+
+    const evidence = result.checks[0];
+    assert.equal(evidence?.result, 'PASS');
+    assert.deepEqual(
+      evidence?.tests?.tests.map((entry) => entry.name),
+      ['s > one'],
+    );
+    assert.match(evidence?.tests?.problem ?? '', /cut short/);
   } finally {
     f.dispose();
   }

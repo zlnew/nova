@@ -22,6 +22,7 @@
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedVersion } from '../config/approved.ts';
+import { criteriaFor, testsJson, testsRecord, testIdsOf, type ScopedCriterion } from '../reports/index.ts';
 import { withTx } from '../store/db.ts';
 import { ulid } from '../store/id.ts';
 import { transition } from '../tasks/states.ts';
@@ -50,8 +51,7 @@ export interface EvidenceRow {
   readonly result: EvidenceResult;
   readonly findings: readonly EvidenceFinding[];
   /** The per-test results of a check's report, when one was read and parsed. */
-  readonly tests_blob: string | null;
-  readonly artifacts: readonly Artifact[];
+  readonly tests_blob: string | null;  readonly artifacts: readonly Artifact[];
   readonly started_at: string;
   readonly ended_at: string;
 }
@@ -115,6 +115,79 @@ function worst(results: readonly EvidenceResult[]): EvidenceResult {
 }
 
 /**
+ * The checks a criterion's Verify pointers allow, or null when any check may prove it.
+ *
+ * `auto` lets every check, and so does a pointer that names a test id: the check that reports
+ * that test is the one that proves the criterion. A `check:<name>` narrows it to the checks it
+ * names, and a criterion proven only by a manual step or an exit test is linked by no check.
+ */
+function checksOf(pointers: readonly string[]): readonly string[] | null {
+  if (pointers.includes('auto')) return null;
+  const checks: string[] = [];
+  for (const pointer of pointers) {
+    if (!pointer.startsWith('check:')) continue;
+    const name = pointer.slice('check:'.length).trim();
+    if (name !== '') checks.push(name);
+  }
+  if (checks.length > 0) return checks;
+  return pointers.some((pointer) => testIdsOf(pointer).length > 0) ? null : [];
+}
+
+/** The Verify pointers stored with one acceptance criterion. */
+function pointersOf(text: string): readonly string[] {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (Array.isArray(parsed)) return parsed.filter((pointer): pointer is string => typeof pointer === 'string');
+  } catch {
+    // A row that cannot be read declares no pointer; the approval that wrote it did check.
+  }
+  return [];
+}
+
+/**
+ * The criteria the run's task cites, read from the spec versions the run was judged against.
+ *
+ * A criterion is only read when the version it belongs to holds the digest the run recorded for
+ * its path, so a spec approved after the run was queued cannot decide what its results prove.
+ * Only the requirements the task cites are read, and only a criterion whose pointers let a check
+ * prove it can be linked from that check's results.
+ */
+export function criteriaOf(db: DatabaseSync, repoId: string, run: RunRow, task: TaskRow): ScopedCriterion[] {
+  const digests = [...new Set(Object.values(run.spec_digests))];
+  const wanted = new Set(task.req_ids);
+  if (digests.length === 0 || wanted.size === 0) return [];
+
+  const rows = db
+    .prepare(
+      `SELECT s.path AS path, s.digest AS digest, a.ac_id AS ac_id, a.req_id AS req_id, a.verify_json AS verify_json
+         FROM acs a JOIN spec_versions s ON s.id = a.spec_version_id
+        WHERE s.repo_id = ? AND s.digest IN (${digests.map(() => '?').join(', ')})
+        ORDER BY s.path, a.rowid`,
+    )
+    .all(repoId, ...digests) as Array<Record<string, unknown>>;
+
+  const criteria: ScopedCriterion[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    // The digest has to be the one this run recorded for its own path, not merely one it knew.
+    if (run.spec_digests[String(row['path'])] !== String(row['digest'])) continue;
+    if (!wanted.has(String(row['req_id']))) continue;
+    const id = String(row['ac_id']);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const pointers = pointersOf(String(row['verify_json'] ?? '[]'));
+    criteria.push({ id, test_ids: pointers.flatMap((pointer) => testIdsOf(pointer)), checks: checksOf(pointers) });
+  }
+  return criteria;
+}
+
+/** The per-test record of one check, with each test linked to the criteria its name holds. */
+function testsBlobOf(check: CheckEvidence, criteria: readonly ScopedCriterion[]): string | null {
+  if (check.tests === null) return null;
+  return testsJson(testsRecord(check.tests.format, check.tests, criteriaFor(criteria, check.check)));
+}
+
+/**
  * The gate rows and the verdicts of one run.
  *
  * The merge is the first thing that can stop a run; when it conflicts there is no merge result
@@ -122,7 +195,10 @@ function worst(results: readonly EvidenceResult[]): EvidenceResult {
  * with no checks cannot verify anything: its one row says the gate did not run, which is not a
  * pass. Otherwise one row per check, in the order they ran.
  */
-export function gateResults(result: RunResult): { rows: EvidenceRow[]; verdicts: GateVerdict[] } {
+export function gateResults(
+  result: RunResult,
+  criteria: readonly ScopedCriterion[] = [],
+): { rows: EvidenceRow[]; verdicts: GateVerdict[] } {
   if (result.merge !== null && result.merge.kind === 'unrelated') {
     // No path is involved: the finding is about the two histories, so its file is empty.
     const summary = 'the commit shares no history with the target, so nothing it holds would land';
@@ -208,7 +284,7 @@ export function gateResults(result: RunResult): { rows: EvidenceRow[]; verdicts:
     exit_code: check.exit_code,
     result: check.result,
     findings: [],
-    tests_blob: null,
+    tests_blob: testsBlobOf(check, criteria),
     artifacts: [...check.artifacts],
     started_at: check.started_at,
     ended_at: check.ended_at,
@@ -325,7 +401,7 @@ function settle(db: DatabaseSync, input: FinishInput): FinishResult {
   // `movedSince` answered null only with a task that still waits for this run.
   const waiting = task as TaskRow;
 
-  const { rows, verdicts } = gateResults(input.result);
+  const { rows, verdicts } = gateResults(input.result, criteriaOf(db, pr.repo_id, run, waiting));
   const outcome = outcomeOf(verdicts, input.owner_review);
 
   // The judged columns are written before the evidence that freezes them, and the state and

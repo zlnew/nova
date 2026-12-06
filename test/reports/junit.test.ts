@@ -66,6 +66,21 @@ test('a case is failed by a failure or an error child, not run by a skipped one,
   );
 });
 
+test('the same case name twice stays two results, so one cannot hide the other', () => {
+  const parsed = parse(`
+    <testsuite name="s">
+      <testcase name="runs the same name"/>
+      <testcase name="runs the same name"><failure/></testcase>
+    </testsuite>`);
+  assert.deepEqual(
+    parsed.tests.map((entry) => [entry.name, entry.outcome]),
+    [
+      ['s > runs the same name', 'passed'],
+      ['s > runs the same name', 'failed'],
+    ],
+  );
+});
+
 test('nested suites name a case, and a case outside any suite keeps its own name', () => {
   const parsed = parse(`
     <testsuites>

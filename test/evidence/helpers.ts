@@ -44,6 +44,7 @@ export function checkEvidence(
     ended_at: at,
     notes: options.notes ?? [],
     artifacts: [{ name: 'log', digest: box.env.blobs?.put(log) ?? '', bytes: log.length }],
+    tests: null,
   };
 }
 
