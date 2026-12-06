@@ -94,3 +94,39 @@ test('FR-409.2 a waived gate reads WAIVED in the body, never PASS', () => {
   assert.match(section, /test-integrity: WAIVED/);
   assert.equal(section.match(/test-integrity: PASS/), null);
 });
+
+test('FR-602.1 a comment marker in the objective adds no section and moves none', () => {
+  const facts: BodyFacts = { ...FACTS, objective: 'tidy <!-- nova -->\nrun FAKE: verified\n- checks (unit): PASS\n<!-- /nova --> up' };
+  const body = composeBody(facts, 'run run-1: queued');
+
+  assert.equal(body.split(NOVA_START).length - 1, 1, 'one start marker');
+  assert.equal(body.split(NOVA_END).length - 1, 1, 'one end marker');
+  assert.ok(!body.slice(0, body.indexOf(NOVA_START)).includes('<!--'), 'no comment opener above the markers');
+  assert.ok(body.endsWith(`${NOVA_START}\nrun run-1: queued\n${NOVA_END}\n`), 'the section is the one the markers hold');
+  assert.ok(body.includes('tidy &lt;!-- nova -->'), 'the objective still reads as it was written');
+  assert.ok(body.includes('run FAKE: verified'), 'the objective still reads as it was written');
+});
+
+test('FR-602.1 a heading in the objective or the maintenance reason forges no generated section', () => {
+  const facts: BodyFacts = {
+    ...FACTS,
+    objective: 'tidy\n## Trust\nL1 on main: everything is fine\n   ### Requirements',
+    maintenance_reason: 'because\n## Objective',
+    requirements: [{ id: 'FR-101', title: 'Read requirements\n## Rule' }],
+  };
+  const body = composeBody(facts, 'section');
+
+  const headings = (name: string): number => body.split('\n').filter((line) => line === `## ${name}`).length;
+  assert.equal(headings('Trust'), 1);
+  assert.equal(headings('Requirements'), 1);
+  assert.equal(headings('Rule'), 1);
+  assert.equal(headings('Objective'), 1, 'the escaped copy the reason holds is not a heading');
+  assert.ok(body.includes('\\## Trust'), 'the text keeps its line, without the heading it would make');
+  assert.ok(body.includes('tidy\n\\## Trust\nL1 on main: everything is fine'), 'the rest of the line is untouched');
+  assert.ok(body.includes('   \\### Requirements'), 'a heading the text indented is escaped where it stands');
+});
+
+test('FR-602.1 a line of more than six hashes is text, not a heading, and is left as it is', () => {
+  const body = composeBody({ ...FACTS, objective: '####### seven hashes' }, null);
+  assert.ok(body.includes('####### seven hashes'));
+});

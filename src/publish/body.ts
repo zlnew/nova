@@ -74,6 +74,24 @@ export function novaSection(input: SectionInput): string {
   return lines.join('\n');
 }
 
+/**
+ * Text the body carries, written so that it cannot be read as part of the body's own structure.
+ *
+ * Part of the generated half comes from an agent: the objective, the maintenance reason, and the
+ * titles of the requirements a task cites. A comment marker or a heading placed there would
+ * otherwise forge one of the generated sections, or take the place of the one the markers hold.
+ * Both are written as text that reads the same and does neither: a comment loses its opening
+ * bracket, and a line that would be a heading loses its `#`.
+ */
+function readableText(text: string): string {
+  return text
+    .split('<!--')
+    .join('&lt;!--')
+    .split('\n')
+    .map((line) => (/^[ \t]{0,3}#{1,6}([ \t]|$)/.test(line) ? line.replace('#', '\\#') : line))
+    .join('\n');
+}
+
 /** The rule as one line: every glob it matched, then who merges and how. */
 function ruleLine(rule: BodyRule): string {
   const method = rule.method === null ? 'the target default' : rule.method;
@@ -83,15 +101,16 @@ function ruleLine(rule: BodyRule): string {
 
 /** The generated half: everything a reader needs to know what this pull request is. */
 function generatedHalf(facts: BodyFacts): string {
-  const lines = [`# ${facts.key}: ${facts.objective}`, '', '## Objective', facts.objective, ''];
+  const objective = readableText(facts.objective);
+  const lines = [`# ${facts.key}: ${objective}`, '', '## Objective', objective, ''];
 
   if (facts.maintenance_reason !== null && facts.maintenance_reason.trim() !== '') {
-    lines.push('## Maintenance reason', facts.maintenance_reason, '');
+    lines.push('## Maintenance reason', readableText(facts.maintenance_reason), '');
   }
 
   lines.push('## Requirements');
   if (facts.requirements.length === 0) lines.push('- none cited');
-  for (const requirement of facts.requirements) lines.push(`- ${requirement.id} ${requirement.title}`);
+  for (const requirement of facts.requirements) lines.push(`- ${requirement.id} ${readableText(requirement.title)}`);
   lines.push('');
 
   lines.push('## Rule', ruleLine(facts.rule), '');
