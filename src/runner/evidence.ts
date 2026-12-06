@@ -2,7 +2,8 @@
  * Turning what a run observed into evidence, and an outcome the task can act on.
  *
  * Evidence is the record of a judgement: one row per gate and per check, holding the command
- * that ran, its exit code, what it found, the bytes it left and the merges and digests it was
+ * that ran, its exit code, what it found, the bytes it left, the tests a declared report named —
+ * each linked to the criteria of the task's requirements — and the merges and digests it was
  * about. It is written once, by the service, and never changed: the schema refuses an update and
  * a delete, and the run columns that say what was judged are frozen as soon as a row of its
  * evidence exists. The state and the outcome stay writable, so a run whose evidence landed but
@@ -51,7 +52,8 @@ export interface EvidenceRow {
   readonly result: EvidenceResult;
   readonly findings: readonly EvidenceFinding[];
   /** The per-test results of a check's report, when one was read and parsed. */
-  readonly tests_blob: string | null;  readonly artifacts: readonly Artifact[];
+  readonly tests_blob: string | null;
+  readonly artifacts: readonly Artifact[];
   readonly started_at: string;
   readonly ended_at: string;
 }
