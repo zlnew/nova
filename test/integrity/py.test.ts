@@ -155,3 +155,109 @@ test('FR-405.1 a py assertion left only inside a docstring is removed, and a mar
     f.dispose();
   }
 });
+
+const HASHES = `from colors import parse
+
+
+def test_double():
+    assert parse("#fff") == "#fff"
+
+
+def test_single():
+    assert parse('#fff') == '#fff'
+
+
+def test_expected():
+    expected = "#1"
+    assert parse(expected) == expected
+`;
+
+const QUOTES = `def test_quotes():
+    marker = "'''"
+    assert marker == "'''"
+    assert marker != "x#y"
+`;
+
+const TRIPLE_VALUE = `def test_render():
+    expected = """abc"""
+    assert render() == expected
+    assert render() == """abc"""
+`;
+
+test('FR-405.1 a hash inside a py string is not a comment', async () => {
+  const f = fixture();
+  try {
+    const base = baseWith(f, { 'tests/test_colors.py': HASHES });
+    const edited = commitChange(f, 'feature/colours', base, 'change the colour in the strings', (seed) => {
+      write(
+        seed,
+        'tests/test_colors.py',
+        HASHES.replace('"#fff"', '"#000"').replace("'#fff'", "'#000'").replace('"#1"', '"#2"'),
+      );
+    });
+
+    const changed = await integrity(f, edited, base);
+    assert.equal(changed.result, 'FAIL');
+    assert.deepEqual(lines(changed), [
+      [5, 'assertion_removed'],
+      [9, 'assertion_removed'],
+      [13, 'expected_changed'],
+    ]);
+
+    // Nothing takes a value away when the file is only touched, whatever it holds.
+    const kept = commitChange(f, 'feature/kept', base, 'add a note', (seed) => {
+      write(seed, 'tests/test_colors.py', `${HASHES}\n# a note\n`);
+    });
+    assert.deepEqual((await integrity(f, kept, base)).findings, []);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-405.1 a triple quote inside a py string opens no region', async () => {
+  const f = fixture();
+  try {
+    const base = baseWith(f, { 'tests/test_quotes.py': QUOTES });
+    const edited = commitChange(f, 'feature/quoted', base, 'change the string after it', (seed) => {
+      write(seed, 'tests/test_quotes.py', QUOTES.replace('"x#y"', '"x#z"'));
+    });
+
+    // The line after the string is still code, so the claim it makes is still judged.
+    const changed = await integrity(f, edited, base);
+    assert.equal(changed.result, 'FAIL');
+    assert.deepEqual(pairs(changed), [['tests/test_quotes.py', 'assertion_removed']]);
+    assert.deepEqual(lines(changed), [[4, 'assertion_removed']]);
+
+    const kept = commitChange(f, 'feature/kept', base, 'add a note', (seed) => {
+      write(seed, 'tests/test_quotes.py', `${QUOTES}\n# a note\n`);
+    });
+    assert.deepEqual((await integrity(f, kept, base)).findings, []);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-405.1 a triple-quoted value that closes on its line stays a value', async () => {
+  const f = fixture();
+  try {
+    const base = baseWith(f, { 'tests/test_render.py': TRIPLE_VALUE });
+    const edited = commitChange(f, 'feature/rendered', base, 'change the rendered value', (seed) => {
+      write(seed, 'tests/test_render.py', TRIPLE_VALUE.replaceAll('"""abc"""', '"""abd"""'));
+    });
+
+    const changed = await integrity(f, edited, base);
+    assert.equal(changed.result, 'FAIL');
+    // The value on its own line and the claim that writes one: both held the old text.
+    assert.deepEqual(lines(changed).sort(), [
+      [2, 'expected_changed'],
+      [4, 'assertion_removed'],
+    ]);
+
+    const kept = commitChange(f, 'feature/kept', base, 'add a note', (seed) => {
+      write(seed, 'tests/test_render.py', `${TRIPLE_VALUE}\n# a note\n`);
+    });
+    assert.deepEqual((await integrity(f, kept, base)).findings, []);
+  } finally {
+    f.dispose();
+  }
+});

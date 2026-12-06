@@ -309,11 +309,19 @@ function codeWithoutSlashStar(line: string, open: boolean): { code: string; open
   return { code, open: inside };
 }
 
-/** One line with its triple-quoted regions taken out, and the region still open after it. */
+/**
+ * One line with its docstring regions taken out, and the region still open after it.
+ *
+ * A hash ends a line only outside a string, and a triple quote opens a region only outside a
+ * string: `s = "'''"` is a value, not the opening of a docstring. A triple-quoted literal that
+ * closes on its own line is a value too and is kept as it is written, so the text it holds is
+ * compared; only a region that runs past its line is prose, and prose is not code.
+ */
 function codeWithoutTripleQuote(line: string, open: string | null): { code: string; open: string | null } {
   const tripleQuotes = ['"""', "'''"];
   let code = '';
   let inside = open;
+  let quote: string | null = null;
   for (let at = 0; at < line.length; at += 1) {
     const character = line[at] as string;
     if (inside !== null) {
@@ -323,10 +331,34 @@ function codeWithoutTripleQuote(line: string, open: string | null): { code: stri
       }
       continue;
     }
+    if (quote !== null) {
+      code += character;
+      if (character === '\\') {
+        const escaped = line[at + 1];
+        if (escaped !== undefined) {
+          code += escaped;
+          at += 1;
+        }
+      } else if (character === quote) {
+        quote = null;
+      }
+      continue;
+    }
     const triple = tripleQuotes.find((quotes) => line.startsWith(quotes, at));
     if (triple !== undefined) {
-      inside = triple;
-      at += 2;
+      const closes = line.indexOf(triple, at + 3);
+      if (closes < 0) {
+        inside = triple;
+        at += 2;
+        continue;
+      }
+      code += line.slice(at, closes + 3);
+      at = closes + 2;
+      continue;
+    }
+    if (character === '"' || character === "'") {
+      quote = character;
+      code += character;
       continue;
     }
     if (character === '#') break;
