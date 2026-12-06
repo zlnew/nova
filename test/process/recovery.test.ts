@@ -168,6 +168,14 @@ test(
       pid = Number.parseInt(readFileSync(pids, 'utf8').trim().split('\n')[0] as string, 10);
       assert.ok(pid > 1);
 
+      // The record of the group is written a moment after the check starts, so the service is
+      // not killed before it exists.
+      await waitFor(
+        () => readdirSync(fixture.home, { recursive: true }).some((entry) => String(entry).endsWith(`groups/${String(pid)}.json`)),
+        30_000,
+        'the group of the check to be recorded',
+      );
+
       // The service dies with the check still running: nothing in it runs any cleanup.
       writeFileSync(join(ownerHome, 'old-pid'), String(pid));
       await service.stop('SIGKILL');
@@ -176,6 +184,8 @@ test(
       service = await startService(fixture.home, { env: fixture.env });
       await waitFor(() => existsSync(rerunSaw), 60_000, 'the rerun of the check');
       assert.equal(readFileSync(rerunSaw, 'utf8').trim(), 'gone', 'the rerun started beside the check of the dead service');
+      // A process that was ended is gone once whoever adopted it has reaped it.
+      await waitFor(() => !alive(pid), 15_000, 'the check of the killed service to be reaped');
       assert.equal(alive(pid), false, 'the check of the killed service is gone');
 
       const stopped = logEntries(fixture.box).filter((entry) => entry['event'] === 'run.check_stopped');

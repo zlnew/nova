@@ -12,8 +12,8 @@
  * — and it is a lane of its own so that a slow or unreachable host costs the runs behind it and
  * nobody else: a submission queues behind the clone lane only, and a run's fetch does not hold
  * the clone while the network answers (NFR-06.3). What two lanes may still run beside each
- * other is what git serialises itself: two fetches in one clone take their own ref locks and
- * their own `FETCH_HEAD` lock, and a fetch writes objects and refs where a checkout reads them.
+ * other is what git serialises itself: two fetches in one clone take their own ref locks, and a
+ * fetch writes objects and refs where a checkout reads them.
  * Nothing is ever held in both lanes at once, so neither can wait on the other.
  */
 export interface CloneLocks {

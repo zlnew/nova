@@ -100,6 +100,9 @@ export async function recordCheckGroup(dir: string, pid: number): Promise<string
   }
 }
 
+/** The most records one run's folder is read for: a check can fill it, and each is one `ps`. */
+const MAX_RECORDS = 64;
+
 /** Clears the record of a group that ended the way it should have. */
 export function forgetCheckGroup(file: string | null): void {
   if (file === null) return;
@@ -126,12 +129,21 @@ export async function killRecordedGroups(runDir: string): Promise<readonly numbe
   }
 
   const ended: number[] = [];
-  for (const entry of entries) {
+  for (const entry of entries.slice(0, MAX_RECORDS)) {
     const file = join(dir, entry);
-    const record = readRecord(file);
-    if (record !== null && record.pgid !== process.pid) {
+    // A record is the file nova names after the pid it holds, and a check leads its own group.
+    // A check can write into this folder, so a file under another name, or one that names a
+    // group other than its own pid's, is not a record and is never obeyed.
+    const named = /^([1-9][0-9]*)\.json$/.exec(entry);
+    const record = named === null ? null : readRecord(file);
+    if (record !== null && record.pid === Number(named?.[1]) && record.pgid === record.pid && record.pgid !== process.pid) {
       const mark = await markOf(record.pid);
-      if (mark !== null && mark.state.startsWith('Z') !== true && mark.started === record.started) {
+      if (
+        mark !== null &&
+        mark.state.startsWith('Z') !== true &&
+        mark.started === record.started &&
+        mark.pgid === record.pgid
+      ) {
         try {
           process.kill(-record.pgid, 'SIGKILL');
           ended.push(record.pgid);

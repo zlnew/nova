@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -97,6 +97,40 @@ test('the record of a check that ended normally is cleared and never signalled',
       process.kill(-pid, 'SIGKILL');
     } catch {
       // Already gone.
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a record a check planted cannot make a start end a group the check did not run in', async () => {
+  const root = mkdtempSync(join(tmpdir(), `nova-groups-${String(process.pid)}-`));
+  const runDir = join(root, 'runs', 'run');
+  const dir = join(runDir, 'groups');
+  mkdirSync(dir, { recursive: true });
+  // Two real groups of the owner's: one the record names as its pid, one it names as its group.
+  const leader = inGroup('sleep 30');
+  const victim = inGroup('sleep 30');
+  const pid = leader.pid as number;
+  const victimGroup = victim.pid as number;
+  try {
+    const own = await recordCheckGroup(join(root, 'scratch'), pid);
+    assert.ok(own !== null, 'the leader is a process the system can describe');
+    const started = (JSON.parse(readFileSync(own, 'utf8')) as { started: string }).started;
+    writeFileSync(join(dir, `${String(pid)}.json`), JSON.stringify({ pid, pgid: victimGroup, started }));
+    // A file under another name is not a record nova wrote, whatever it holds.
+    writeFileSync(join(dir, 'planted.json'), JSON.stringify({ pid, pgid: pid, started }));
+
+    assert.deepEqual(await killRecordedGroups(runDir), []);
+    assert.equal(alive(victimGroup), true, 'the group the record named is not signalled');
+    assert.equal(alive(pid), true, 'a record with a group that is not its own pid is dropped, not obeyed');
+    assert.deepEqual(readdirSync(dir), [], 'every planted file is dropped');
+  } finally {
+    for (const group of [pid, victimGroup]) {
+      try {
+        process.kill(-group, 'SIGKILL');
+      } catch {
+        // Already gone.
+      }
     }
     rmSync(root, { recursive: true, force: true });
   }
