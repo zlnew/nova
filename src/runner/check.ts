@@ -312,9 +312,11 @@ function storedTest(entry: ReportedTest, mask: (text: string) => string, secrets
   if (entry.truncated === true) {
     // The reader cut this name, and a declared value may have been cut with it: its prefix is
     // all that is left, and the mask only knows whole values. Masking shortens the name, so the
-    // prefix can sit well inside the stored bound. The longest value is taken off the end.
+    // prefix can sit well inside the stored bound. A value of one or two characters masks to three,
+    // so the piece the cut left can grow threefold: three times the longest value is taken off
+    // the end, which is more than any prefix can have become.
     const longest = secrets.reduce((most, value) => Math.max(most, value.length), 0);
-    masked = masked.slice(0, Math.max(0, masked.length - longest));
+    masked = masked.slice(0, Math.max(0, masked.length - longest * 3));
   }
   const clamped = clampName(masked);
   return {

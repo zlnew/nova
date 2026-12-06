@@ -571,3 +571,31 @@ test('a declared value that masking shrinks away is not left as a prefix at the 
     f.dispose();
   }
 });
+
+test('a short declared value inside a longer one does not stretch the cut tail past its removal', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+    f.env['LONG_VALUE'] = 'aQbQcQdQeQfQgQhQiQjQ';
+    f.env['SHORT_VALUE'] = 'Q';
+    const command = [
+      '{',
+      `  printf '%s' '<testsuite name="'`,
+      `  for i in $(seq 1 50); do printf '%s' "$LONG_VALUE"; done`,
+      `  printf '%s' 'zzzzz'`,
+      `  printf '%s' "$LONG_VALUE"`,
+      `  printf '%s' '"><testcase name="ok"/></testsuite>'`,
+      '} > "$NOVA_REPORT"',
+    ].join('\n');
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [check('unit', command, { report: 'junit', env: ['LONG_VALUE', 'SHORT_VALUE'] })],
+    });
+    const name = result.checks[0]?.tests?.tests[0]?.name ?? '';
+    assert.equal(name.includes('a***b'), false, `the start of the value is stored: ${name.slice(-60)}`);
+  } finally {
+    f.dispose();
+  }
+});
