@@ -193,28 +193,42 @@ async function unprovenObjects(options: CheckoutOptions): Promise<Unproven> {
     return { ids: [], failure: `the object format of the clone could not be read: ${gitCause(format)}` };
   }
 
+  // What a run reads is the commits between its two tips and the files of three trees: the head's,
+  // the target's and their common ancestor's, which a merge reads as its base. Blobs the older
+  // history holds are never read, so they are not proved: that would cost the whole repository
+  // on every run.
+  //
   // `--missing=print` is what makes this a listing: it names an object that is not there with a
   // leading `?` instead of stopping at it, and it leaves the content unread, which is what the
   // proof below does itself. What is absent is answered here, since there is nothing to read.
-  const listed = await runGit(['rev-list', '--objects', '--missing=print', '--no-object-names', options.head, options.targetTip], {
-    ...call,
-    maxBytes: MAX_LISTING_BYTES,
-  });
-  if (listed.failure !== null || listed.code !== 0) {
-    return { ids: [], failure: `the objects the commits name could not be listed: ${gitCause(listed)}` };
+  const listing = { ...call, maxBytes: MAX_LISTING_BYTES };
+  const commits = await runGit(['rev-list', '--missing=print', options.head, options.targetTip], listing);
+  if (commits.failure !== null || commits.code !== 0) {
+    return { ids: [], failure: `the commits of the run could not be listed: ${gitCause(commits)}` };
   }
+  const ancestor = await runGit(['merge-base', options.head, options.targetTip], call);
+  const roots = [options.head, options.targetTip];
+  if (ancestor.failure === null && ancestor.code === 0 && ancestor.stdout.trim() !== '') roots.push(ancestor.stdout.trim());
+  const trees = await runGit(
+    ['rev-list', '--objects', '--no-walk', '--missing=print', '--no-object-names', ...roots],
+    listing,
+  );
+  if (trees.failure !== null || trees.code !== 0) {
+    return { ids: [], failure: `the objects the commits name could not be listed: ${gitCause(trees)}` };
+  }
+  const listed = { stdout: `${commits.stdout}\n${trees.stdout}` };
 
-  const absent: string[] = [];
-  const present: string[] = [];
+  const absent = new Set<string>();
+  const present = new Set<string>();
   for (const line of listed.stdout.split('\n')) {
     const text = line.trim();
     if (text === '') continue;
-    if (text.startsWith('?')) absent.push(text.slice(1));
-    else present.push(text);
+    if (text.startsWith('?')) absent.add(text.slice(1));
+    else present.add(text);
   }
-  if (present.length === 0) return { ids: absent, failure: null };
+  if (present.size === 0) return { ids: [...absent], failure: null };
 
-  const proven = await proveIds(options, algorithm, present);
+  const proven = await proveIds(options, algorithm, [...present]);
   if (proven.failure !== null) return proven;
   return { ids: [...absent, ...proven.ids], failure: null };
 }
