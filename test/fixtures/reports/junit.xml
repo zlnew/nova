@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+	<testsuite name="FR-101.1 the spec reader" time="0.001821" disabled="0" errors="0" tests="2" failures="0" skipped="0" timestamp="2026-12-06T02:23:25.701Z">
+		<testcase name="reads a requirement heading" time="0.000594" classname="FR-101.1 the spec reader" file="test/specs.test.ts"/>
+		<testcase name="refuses a duplicate AC" time="0.000123" classname="FR-101.1 the spec reader" file="test/specs.test.ts"/>
+	</testsuite>
+	<testsuite name="FR-101.10 the spec linter" time="0.001218" disabled="0" errors="0" tests="2" failures="1" skipped="1" timestamp="2026-12-06T02:23:25.703Z">
+		<testcase name="warns about a stale pointer" time="0.000816" classname="FR-101.10 the spec linter" file="test/specs.test.ts" failure="Expected values to be strictly equal:&#10;&#10;3 !== 4&#10;">
+			<failure type="testCodeFailure" message="Expected values to be strictly equal:&#10;&#10;3 !== 4">
+Error [ERR_TEST_FAILURE]: Expected values to be strictly equal:
+3 !== 4
+		</failure>
+		</testcase>
+		<testcase name="skips a Phase 2 rule" time="0.000099" classname="FR-101.10 the spec linter" file="test/specs.test.ts">
+			<skipped type="skipped" message="Phase 2 is not built"/>
+		</testcase>
+	</testsuite>
+	<testcase name="FR-203.1 and FR-203.2 share one name" time="0.000120" classname="test" file="test/specs.test.ts"/>
+	<testcase name="T-SPEC-7 proves the link by test id" time="0.000125" classname="test" file="test/specs.test.ts"/>
+	<!-- tests 6 -->
+	<!-- suites 2 -->
+	<!-- pass 4 -->
+	<!-- fail 1 -->
+	<!-- cancelled 0 -->
+	<!-- skipped 1 -->
+	<!-- todo 0 -->
+	<!-- duration_ms 94.003847 -->
+</testsuites>

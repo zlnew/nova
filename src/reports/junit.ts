@@ -1,0 +1,306 @@
+/**
+ * Reading a JUnit XML report per test.
+ *
+ * The report is written by the code under verification, so it is read as an untrusted document.
+ * The scanner walks the text once and never backtracks: it finds the next `<`, reads that one
+ * tag to its `>` — a `>` inside a quoted attribute value is part of the value — and moves on.
+ * Every bound ends the read with a reason instead of growing with the file: bytes, element
+ * nesting, the number of tests and the length of a name.
+ *
+ * Only the five predefined entities and numeric character references are decoded. A document
+ * type declaration is skipped without defining anything, so a report cannot expand into more
+ * text than it already holds, and an entity this reader does not know stays as it was written.
+ *
+ * What counts as a test is a `testcase`, wherever it sits: inside a `testsuite`, inside a
+ * `testsuites` wrapper, or directly under it, which is where a test outside any suite lands. Its
+ * full name is the enclosing suite names and the case name joined by ` > `, the shape a
+ * criterion is matched against. A `failure` or `error` child marks it failed, a `skipped` child
+ * marks it not run, and a case with neither passed.
+ */
+import {
+  clampedName,
+  MAX_DEPTH,
+  MAX_REPORT_BYTES,
+  MAX_TESTS,
+  type ParsedTests,
+  type ReportedOutcome,
+  type ReportedTest,
+} from './types.ts';
+
+/** How bad each outcome is, so a case holding two child elements keeps the worse one. */
+const OUTCOME_RANK: Readonly<Record<ReportedOutcome, number>> = { passed: 0, skipped: 1, failed: 2 };
+
+/** The five predefined entities of XML; nothing else is expanded. */
+const ENTITIES: Readonly<Record<string, string>> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+
+/** One element as the scanner read it. */
+interface Tag {
+  readonly name: string;
+  readonly closing: boolean;
+  readonly selfClosing: boolean;
+  /** The attributes, with entities already decoded. */
+  readonly attributes: Readonly<Record<string, string>>;
+  /** The index just past the tag, where the next scan starts. */
+  readonly end: number;
+}
+
+function isSpace(char: string): boolean {
+  return char === ' ' || char === '\t' || char === '\n' || char === '\r';
+}
+
+function isNameChar(char: string | undefined): boolean {
+  if (char === undefined) return false;
+  return (
+    (char >= 'a' && char <= 'z') ||
+    (char >= 'A' && char <= 'Z') ||
+    (char >= '0' && char <= '9') ||
+    char === '_' ||
+    char === '-' ||
+    char === '.' ||
+    char === ':'
+  );
+}
+
+function isDigit(char: string): boolean {
+  return char >= '0' && char <= '9';
+}
+
+function isHexDigit(char: string): boolean {
+  return isDigit(char) || (char >= 'a' && char <= 'f') || (char >= 'A' && char <= 'F');
+}
+
+/** One character reference, or null when the text between `&` and `;` is not one. */
+function decodeReference(body: string): string | null {
+  if (!body.startsWith('#')) return ENTITIES[body] ?? null;
+  const hex = body.charAt(1) === 'x' || body.charAt(1) === 'X';
+  const digits = hex ? body.slice(2) : body.slice(1);
+  if (digits === '') return null;
+  for (const char of digits) {
+    if (hex ? !isHexDigit(char) : !isDigit(char)) return null;
+  }
+  const code = Number.parseInt(digits, hex ? 16 : 10);
+  if (!Number.isInteger(code) || code < 0 || code > 0x10ffff) return null;
+  // A surrogate half is not a character of its own.
+  if (code >= 0xd800 && code <= 0xdfff) return null;
+  return String.fromCodePoint(code);
+}
+
+/** The five predefined entities and numeric references decoded; every other `&` kept as it is. */
+export function decodeEntities(text: string): string {
+  let amp = text.indexOf('&');
+  if (amp < 0) return text;
+  let out = '';
+  let index = 0;
+  while (amp >= 0) {
+    out += text.slice(index, amp);
+    const semi = text.indexOf(';', amp + 1);
+    // A reference is short: a `&` that is not one is kept, and the scan moves past it alone.
+    if (semi < 0 || semi - amp > 12) {
+      out += '&';
+      index = amp + 1;
+      amp = text.indexOf('&', index);
+      continue;
+    }
+    const decoded = decodeReference(text.slice(amp + 1, semi));
+    if (decoded === null) {
+      out += '&';
+      index = amp + 1;
+      amp = text.indexOf('&', index);
+      continue;
+    }
+    out += decoded;
+    index = semi + 1;
+    amp = text.indexOf('&', index);
+  }
+  return out + text.slice(index);
+}
+
+/**
+ * One tag starting at `start`, which must be a `<`.
+ *
+ * Answers null when the tag is not closed, which is how a report cut short is recognised: the
+ * scan walks forward once and never looks back, so a hostile value cannot make it quadratic.
+ */
+function readTag(text: string, start: number): Tag | null {
+  let index = start + 1;
+  const closing = text.charAt(index) === '/';
+  if (closing) index += 1;
+  const nameStart = index;
+  while (isNameChar(text.charAt(index))) index += 1;
+  const name = text.slice(nameStart, index);
+  if (name === '') return null;
+
+  const attributes: Record<string, string> = {};
+  let selfClosing = false;
+  while (index < text.length) {
+    const char = text.charAt(index);
+    if (isSpace(char)) {
+      index += 1;
+      continue;
+    }
+    if (char === '/') {
+      selfClosing = true;
+      index += 1;
+      continue;
+    }
+    if (char === '>') return { name, closing, selfClosing, attributes, end: index + 1 };
+    const attrStart = index;
+    while (isNameChar(text.charAt(index))) index += 1;
+    if (index === attrStart) return null;
+    const attrName = text.slice(attrStart, index);
+    while (isSpace(text.charAt(index))) index += 1;
+    if (text.charAt(index) !== '=') return null;
+    index += 1;
+    while (isSpace(text.charAt(index))) index += 1;
+    const quote = text.charAt(index);
+    if (quote !== '"' && quote !== "'") return null;
+    index += 1;
+    const valueStart = index;
+    const close = text.indexOf(quote, index);
+    if (close < 0) return null;
+    attributes[attrName] = decodeEntities(text.slice(valueStart, close));
+    index = close + 1;
+  }
+  return null;
+}
+
+/** Where a `<!` declaration ends, or -1 when the text does not hold its `>`. */
+function declarationEnd(text: string, start: number): number {
+  // An internal subset may hold `>` as well; it is skipped, never interpreted.
+  let index = start + 2;
+  let subset = false;
+  while (index < text.length) {
+    const char = text.charAt(index);
+    if (char === '[') subset = true;
+    else if (char === ']') subset = false;
+    else if (char === '>' && !subset) return index + 1;
+    index += 1;
+  }
+  return -1;
+}
+
+/** One test being read, until its `</testcase>` or its self-closing tag ends it. */
+interface OpenCase {
+  readonly name: string;
+  outcome: ReportedOutcome;
+}
+
+/** The result of a read that stopped because of the document rather than its own bounds. */
+function cut(reason: string, tests: readonly ReportedTest[]): ParsedTests {
+  return { tests, failed_packages: [], problem: reason };
+}
+
+/**
+ * Reads one report, answering the tests it named and the reason it named no more.
+ *
+ * The scan is one pass over the text. Comments, CDATA sections, processing instructions and a
+ * document type declaration are skipped; a text node is never accumulated, because nothing in
+ * the result is made of one.
+ */
+export function parseJunit(bytes: Buffer): ParsedTests {
+  if (bytes.length > MAX_REPORT_BYTES) {
+    return cut(`the report is ${String(bytes.length)} bytes, over the ${String(MAX_REPORT_BYTES)} this reader looks at`, []);
+  }
+  const text = bytes.toString('utf8');
+  const tests: ReportedTest[] = [];
+  const suites: string[] = [];
+  let open: OpenCase | null = null;
+  let depth = 0;
+  let index = 0;
+
+  const keep = (test: ReportedTest): boolean => {
+    if (tests.length >= MAX_TESTS) return false;
+    tests.push(test);
+    return true;
+  };
+
+  const fullName = (name: string): string => clampedName([...suites, name].filter((part) => part !== '').join(' > '));
+
+  while (index < text.length) {
+    const lt = text.indexOf('<', index);
+    if (lt < 0) break;
+    index = lt;
+
+    if (text.startsWith('<!--', index)) {
+      const end = text.indexOf('-->', index + 4);
+      if (end < 0) return cut('the report ends inside a comment', tests);
+      index = end + 3;
+      continue;
+    }
+    if (text.startsWith('<![CDATA[', index)) {
+      const end = text.indexOf(']]>', index + 9);
+      if (end < 0) return cut('the report ends inside a CDATA section', tests);
+      index = end + 3;
+      continue;
+    }
+    if (text.startsWith('<?', index)) {
+      const end = text.indexOf('?>', index + 2);
+      if (end < 0) return cut('the report ends inside a processing instruction', tests);
+      index = end + 2;
+      continue;
+    }
+    if (text.startsWith('<!', index)) {
+      const end = declarationEnd(text, index);
+      if (end < 0) return cut('the report ends inside a declaration', tests);
+      index = end;
+      continue;
+    }
+
+    const tag = readTag(text, index);
+    if (tag === null) return cut('the report ends in the middle of a tag, so it was cut short', tests);
+    index = tag.end;
+
+    if (tag.closing) {
+      if (tag.name === 'testcase') {
+        if (open !== null) {
+          const kept = keep({ name: open.name, outcome: open.outcome });
+          open = null;
+          if (!kept) return cut(`the report names more than ${String(MAX_TESTS)} tests; the rest was not read`, tests);
+        }
+      } else if (tag.name === 'testsuite') {
+        if (suites.length > 0) suites.pop();
+      }
+      if (depth > 0) depth -= 1;
+      continue;
+    }
+
+    if (!tag.selfClosing) {
+      depth += 1;
+      if (depth > MAX_DEPTH) {
+        return cut(`the report nests deeper than ${String(MAX_DEPTH)} elements, so it was not read`, tests);
+      }
+    }
+
+    if (tag.name === 'testcase') {
+      // A case that was never closed still holds its own children; it is kept, then replaced.
+      if (open !== null) {
+        const kept = keep({ name: open.name, outcome: open.outcome });
+        if (!kept) return cut(`the report names more than ${String(MAX_TESTS)} tests; the rest was not read`, tests);
+      }
+      const named = tag.attributes['name'] ?? '';
+      open = { name: fullName(named), outcome: 'passed' };
+      if (tag.selfClosing) {
+        const kept = keep({ name: open.name, outcome: open.outcome });
+        open = null;
+        if (!kept) return cut(`the report names more than ${String(MAX_TESTS)} tests; the rest was not read`, tests);
+      }
+      continue;
+    }
+    if (tag.name === 'testsuite') {
+      const named = tag.attributes['name'] ?? '';
+      if (!tag.selfClosing && named !== '') suites.push(clampedName(named));
+      continue;
+    }
+    if (open !== null && (tag.name === 'failure' || tag.name === 'error' || tag.name === 'skipped')) {
+      const outcome: ReportedOutcome = tag.name === 'skipped' ? 'skipped' : 'failed';
+      if (OUTCOME_RANK[outcome] > OUTCOME_RANK[open.outcome]) open.outcome = outcome;
+    }
+  }
+
+  if (open !== null) {
+    const kept = keep({ name: open.name, outcome: open.outcome });
+    if (!kept) return cut(`the report names more than ${String(MAX_TESTS)} tests; the rest was not read`, tests);
+  }
+  if (tests.length === 0) return cut('the report holds no test result', tests);
+  return { tests, failed_packages: [], problem: null };
+}

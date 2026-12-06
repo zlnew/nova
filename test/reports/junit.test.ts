@@ -1,0 +1,159 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { parseJunit } from '../../src/reports/junit.ts';
+import { linkTests } from '../../src/reports/link.ts';
+import { MAX_DEPTH, MAX_TESTS } from '../../src/reports/types.ts';
+
+const JUNIT = fileURLToPath(new URL('../fixtures/reports/junit.xml', import.meta.url));
+
+function parse(text: string): ReturnType<typeof parseJunit> {
+  return parseJunit(Buffer.from(text, 'utf8'));
+}
+
+test('FR-403.3 a JUnit report gives every case its suite and case name, and links its criteria', () => {
+  const parsed = parseJunit(readFileSync(JUNIT));
+  assert.equal(parsed.problem, null);
+  assert.deepEqual(
+    parsed.tests.map((entry) => [entry.name, entry.outcome]),
+    [
+      ['FR-101.1 the spec reader > reads a requirement heading', 'passed'],
+      ['FR-101.1 the spec reader > refuses a duplicate AC', 'passed'],
+      ['FR-101.10 the spec linter > warns about a stale pointer', 'failed'],
+      ['FR-101.10 the spec linter > skips a Phase 2 rule', 'skipped'],
+      ['FR-203.1 and FR-203.2 share one name', 'passed'],
+      ['T-SPEC-7 proves the link by test id', 'passed'],
+    ],
+  );
+
+  const linked = linkTests(parsed.tests, [
+    { id: 'FR-101.1', test_ids: [] },
+    { id: 'FR-101.10', test_ids: [] },
+    { id: 'FR-203.1', test_ids: [] },
+    { id: 'FR-203.2', test_ids: [] },
+    { id: 'FR-101.2', test_ids: ['T-SPEC-7'] },
+  ]);
+  assert.deepEqual(
+    linked.map((entry) => entry.acs),
+    [['FR-101.1'], ['FR-101.1'], ['FR-101.10'], ['FR-101.10'], ['FR-203.1', 'FR-203.2'], ['FR-101.2']],
+  );
+});
+
+test('a case is failed by a failure or an error child, not run by a skipped one, and passed otherwise', () => {
+  const parsed = parse(`
+    <testsuites>
+      <testsuite name="s">
+        <testcase name="passed"/>
+        <testcase name="failed"><failure message="no"/></testcase>
+        <testcase name="errored">
+          <error message="boom"/>
+        </testcase>
+        <testcase name="skipped"><skipped message="later"/></testcase>
+        <testcase name="both"><skipped/><failure/></testcase>
+      </testsuite>
+    </testsuites>`);
+  assert.equal(parsed.problem, null);
+  assert.deepEqual(
+    parsed.tests.map((entry) => [entry.name, entry.outcome]),
+    [
+      ['s > passed', 'passed'],
+      ['s > failed', 'failed'],
+      ['s > errored', 'failed'],
+      ['s > skipped', 'skipped'],
+      ['s > both', 'failed'],
+    ],
+  );
+});
+
+test('nested suites name a case, and a case outside any suite keeps its own name', () => {
+  const parsed = parse(`
+    <testsuites>
+      <testsuite name="outer">
+        <testsuite name="inner"><testcase name="deep"/></testsuite>
+        <testcase name="flat"/>
+      </testsuite>
+      <testcase name="alone"/>
+    </testsuites>`);
+  assert.deepEqual(
+    parsed.tests.map((entry) => entry.name),
+    ['outer > inner > deep', 'outer > flat', 'alone'],
+  );
+});
+
+test('comments, CDATA, a declaration and a > inside an attribute value are all read past', () => {
+  const parsed = parse(`<?xml version="1.0"?>
+    <!DOCTYPE testsuites [ <!ELEMENT testsuites ANY> ]>
+    <testsuites>
+      <!-- a suite of one -->
+      <testsuite name="a > b">
+        <testcase name="has &gt; and &lt; and &amp; and &quot;q&quot; and &apos;s&apos;"/>
+        <testcase name="cdata &amp; more"><system-out><![CDATA[ hit a > b ]]></system-out></testcase>
+      </testsuite>
+    </testsuites>`);
+  assert.equal(parsed.problem, null);
+  assert.deepEqual(
+    parsed.tests.map((entry) => entry.name),
+    ['a > b > has > and < and & and "q" and \'s\'', 'a > b > cdata & more'],
+  );
+});
+
+test('numeric references are decoded and an unknown entity is not expanded', () => {
+  const parsed = parse('<testsuite name="s"><testcase name="A&#66;&#x43; &unknown; &amp;"/></testsuite>');
+  assert.deepEqual(
+    parsed.tests.map((entry) => entry.name),
+    ['s > ABC &unknown; &'],
+  );
+});
+
+test('a report cut short keeps the tests it did name and says why it stopped', () => {
+  const parsed = parse('<testsuites><testsuite name="s"><testcase name="one"/><testcase name="two"');
+  assert.deepEqual(
+    parsed.tests.map((entry) => entry.name),
+    ['s > one'],
+  );
+  assert.match(parsed.problem ?? '', /cut short/);
+});
+
+test('a report that holds no test says so rather than answering an empty list', () => {
+  const parsed = parse('<testsuites><testsuite name="s" tests="0"/></testsuites>');
+  assert.deepEqual(parsed.tests, []);
+  assert.match(parsed.problem ?? '', /no test result/);
+});
+
+test('a report deeper than the nesting bound is refused before it is walked further', () => {
+  const parsed = parse(`${'<a>'.repeat(MAX_DEPTH + 10)}<testcase name="never"/>`);
+  assert.deepEqual(parsed.tests, []);
+  assert.match(parsed.problem ?? '', new RegExp(`deeper than ${String(MAX_DEPTH)}`));
+});
+
+test('a report naming more tests than the bound keeps the first ones and says the rest was not read', () => {
+  const cases = Array.from({ length: MAX_TESTS + 5 }, (_unused, index) => `<testcase name="t${String(index)}"/>`);
+  const parsed = parse(`<testsuite name="s">${cases.join('')}</testsuite>`);
+  assert.equal(parsed.tests.length, MAX_TESTS);
+  assert.match(parsed.problem ?? '', new RegExp(`more than ${String(MAX_TESTS)}`));
+});
+
+test('a long test name is cut to the bound, so one case cannot fill the store', () => {
+  const parsed = parse(`<testsuite name="s"><testcase name="${'x'.repeat(5000)}"/></testsuite>`);
+  const name = parsed.tests[0]?.name ?? '';
+  assert.ok(name.length < 500, `the name is ${String(name.length)} characters`);
+  assert.match(name, /\.\.\.$/);
+});
+
+test('a hostile report of unclosed tags is refused in one pass, not by retrying over the text', () => {
+  const junk = Buffer.from(`<testsuites>${'<'.repeat(2 * 1024 * 1024)}`, 'utf8');
+  const started = Date.now();
+  const parsed = parseJunit(junk);
+  const took = Date.now() - started;
+  assert.deepEqual(parsed.tests, []);
+  assert.notEqual(parsed.problem, null);
+  assert.ok(took < 2_000, `reading the report took ${String(took)} ms`);
+});
+
+test('a report over the byte limit is refused before it is decoded', () => {
+  const overLimit = Buffer.alloc(8 * 1024 * 1024 + 1, 0x3c);
+  const parsed = parseJunit(overLimit);
+  assert.deepEqual(parsed.tests, []);
+  assert.match(parsed.problem ?? '', /over the 8388608/);
+});
