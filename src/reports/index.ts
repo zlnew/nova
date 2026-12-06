@@ -13,7 +13,7 @@
 import type { ReportFormat } from '../config/model.ts';
 import { parseGoTestJson } from './gotest.ts';
 import { parseJunit } from './junit.ts';
-import { linkTests, type Criterion, type LinkedTest } from './link.ts';
+import type { LinkedTest } from './link.ts';
 import type { ParsedTests, ReportedOutcome } from './types.ts';
 
 export type { Criterion, LinkedTest, ScopedCriterion } from './link.ts';
@@ -23,59 +23,28 @@ export { parseGoTestJson } from './gotest.ts';
 export { parseJunit } from './junit.ts';
 export { MAX_NAME_CHARS, MAX_REPORT_BYTES, MAX_TESTS } from './types.ts';
 
-/** The record shape written into `tests_blob`; a reader can tell one version from another. */
-export const TESTS_FORMAT = 'nova.tests/1';
-
-/** How many tests the report held, by outcome. */
-export interface TestCounts {
-  readonly total: number;
-  readonly passed: number;
-  readonly failed: number;
-  readonly skipped: number;
-}
-
-/** What one check's report says, as evidence keeps it. */
-export interface TestsRecord {
-  readonly format: typeof TESTS_FORMAT;
-  /** The report's own format, as the check declared it. */
-  readonly report: Exclude<ReportFormat, 'none'>;
-  /** Why the report was not read whole, or held nothing; null when it was read whole. */
-  readonly problem: string | null;
-  readonly counts: TestCounts;
-  /** Packages the report says did not build; a Go report names them, a JUnit one cannot. */
-  readonly failed_packages: readonly string[];
-  readonly tests: readonly LinkedTest[];
-}
-
 /** The reader one declared format uses. */
 export function parseTests(format: Exclude<ReportFormat, 'none'>, bytes: Buffer): ParsedTests {
   return format === 'junit' ? parseJunit(bytes) : parseGoTestJson(bytes);
 }
 
-function countsOf(tests: readonly { readonly outcome: ReportedOutcome }[]): TestCounts {
-  const counts = { total: tests.length, passed: 0, failed: 0, skipped: 0 };
-  for (const test of tests) counts[test.outcome] += 1;
-  return counts;
+/** One test as the per-test JSON holds it. */
+export interface StoredTest {
+  readonly name: string;
+  /** The outcome the report gave it: `passed`, `failed` or `skipped`. */
+  readonly state: ReportedOutcome;
+  /** The criteria its name links, by id. */
+  readonly acs: readonly string[];
 }
 
-/** The record of one parsed report, with each test linked to the criteria its name holds. */
-export function testsRecord(
-  report: Exclude<ReportFormat, 'none'>,
-  parsed: ParsedTests,
-  criteria: readonly Criterion[],
-): TestsRecord {
-  const tests = linkTests(parsed.tests, criteria);
-  return {
-    format: TESTS_FORMAT,
-    report,
-    problem: parsed.problem,
-    counts: countsOf(tests),
-    failed_packages: [...parsed.failed_packages],
-    tests,
-  };
-}
-
-/** The record as the column holds it. */
-export function testsJson(record: TestsRecord): string {
-  return JSON.stringify(record);
+/**
+ * The per-test JSON of one check: every result a report named, and nothing around it.
+ *
+ * It is the list itself, so the bytes are the whole record and their sha256 is what the evidence
+ * row holds. Why a report was not read whole is the check's note, never part of this list: a
+ * reader of the results is told what was found, and the check's own record says what was not.
+ */
+export function testsJson(tests: readonly LinkedTest[]): string {
+  const stored: StoredTest[] = tests.map((test) => ({ name: test.name, state: test.outcome, acs: [...test.acs] }));
+  return JSON.stringify(stored);
 }

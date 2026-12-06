@@ -23,7 +23,8 @@
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedVersion } from '../config/approved.ts';
-import { criteriaFor, testsJson, testsRecord, testIdsOf, type ScopedCriterion } from '../reports/index.ts';
+import { criteriaFor, linkTests, testsJson, testIdsOf, type ScopedCriterion } from '../reports/index.ts';
+import type { BlobStore } from '../store/blobs.ts';
 import { withTx } from '../store/db.ts';
 import { ulid } from '../store/id.ts';
 import { transition } from '../tasks/states.ts';
@@ -183,10 +184,21 @@ export function criteriaOf(db: DatabaseSync, repoId: string, run: RunRow, task: 
   return criteria;
 }
 
-/** The per-test record of one check, with each test linked to the criteria its name holds. */
-function testsBlobOf(check: CheckEvidence, criteria: readonly ScopedCriterion[]): string | null {
+/**
+ * The digest of one check's per-test JSON, or null when the check declared no report.
+ *
+ * The tests are linked here because this is the only place both the results and the spec version
+ * the run was judged against are at hand; the bytes go to the blob store, and the row holds only
+ * the sha256 of them.
+ */
+function testsBlobOf(
+  check: CheckEvidence,
+  criteria: readonly ScopedCriterion[],
+  blobs: BlobStore,
+): string | null {
   if (check.tests === null) return null;
-  return testsJson(testsRecord(check.tests.format, check.tests, criteriaFor(criteria, check.check)));
+  const json = testsJson(linkTests(check.tests.tests, criteriaFor(criteria, check.check)));
+  return blobs.put(Buffer.from(json, 'utf8'));
 }
 
 /**
@@ -199,6 +211,7 @@ function testsBlobOf(check: CheckEvidence, criteria: readonly ScopedCriterion[])
  */
 export function gateResults(
   result: RunResult,
+  blobs: BlobStore,
   criteria: readonly ScopedCriterion[] = [],
 ): { rows: EvidenceRow[]; verdicts: GateVerdict[] } {
   if (result.merge !== null && result.merge.kind === 'unrelated') {
@@ -286,7 +299,7 @@ export function gateResults(
     exit_code: check.exit_code,
     result: check.result,
     findings: [],
-    tests_blob: testsBlobOf(check, criteria),
+    tests_blob: testsBlobOf(check, criteria, blobs),
     artifacts: [...check.artifacts],
     started_at: check.started_at,
     ended_at: check.ended_at,
@@ -346,6 +359,8 @@ export interface FinishInput {
   /** The approved config version's digest the run used. */
   readonly config_digest: string;
   readonly spec_digests: Readonly<Record<string, string>>;
+  /** The blob store the per-test JSON is filed in, under the digest the row records. */
+  readonly blobs: BlobStore;
   readonly owner_review: boolean;
   readonly now: Date;
   /** True when the service is stopping: the run goes back to the queue instead of being judged. */
@@ -403,7 +418,7 @@ function settle(db: DatabaseSync, input: FinishInput): FinishResult {
   // `movedSince` answered null only with a task that still waits for this run.
   const waiting = task as TaskRow;
 
-  const { rows, verdicts } = gateResults(input.result, criteriaOf(db, pr.repo_id, run, waiting));
+  const { rows, verdicts } = gateResults(input.result, input.blobs, criteriaOf(db, pr.repo_id, run, waiting));
   const outcome = outcomeOf(verdicts, input.owner_review);
 
   // The judged columns are written before the evidence that freezes them, and the state and

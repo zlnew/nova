@@ -613,6 +613,7 @@ async function executeRun(
       result,
       config_digest: claimed.config_digest,
       spec_digests: claimed.spec_digests,
+      blobs: options.blobs,
       owner_review: claimed.profile.owner_review,
       now: options.now?.() ?? new Date(),
       aborted: abort.aborted,

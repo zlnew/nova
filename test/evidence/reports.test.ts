@@ -31,17 +31,29 @@ Source: an owner note
 - FR-102.1 Evidence SHALL hold per-test results, linked to criteria. Verify: auto
 `;
 
+/** One stored test, as the per-test JSON holds it. */
+interface StoredTest {
+  readonly name: string;
+  readonly state: string;
+  readonly acs: readonly string[];
+}
+
 /** One check's evidence, carrying the tests its report named. */
 function checkWithTests(
   box: TaskSandbox,
   name: string,
   result: CheckResult,
   tests: readonly { readonly name: string; readonly outcome: 'passed' | 'failed' | 'skipped' }[],
+  options: { readonly problem?: string | null; readonly failedPackages?: readonly string[] } = {},
 ): CheckEvidence {
-  const base = checkEvidence(box, name, result);
   return {
-    ...base,
-    tests: { format: 'junit', tests: [...tests], failed_packages: [], problem: null },
+    ...checkEvidence(box, name, result),
+    tests: {
+      format: 'junit',
+      tests: [...tests],
+      failed_packages: [...(options.failedPackages ?? [])],
+      problem: options.problem ?? null,
+    },
   };
 }
 
@@ -78,6 +90,8 @@ function approveChecks(box: TaskSandbox): void {
 }
 
 function finish(box: TaskSandbox, claimed: ClaimedRun, result: RunResult) {
+  const blobs = box.env.blobs;
+  assert.ok(blobs !== undefined, 'the sandbox has a blob store');
   return finishRun(box.db, {
     run_id: claimed.run.id,
     result,
@@ -86,26 +100,24 @@ function finish(box: TaskSandbox, claimed: ClaimedRun, result: RunResult) {
     owner_review: false,
     now: new Date(),
     aborted: false,
+    blobs,
   });
 }
 
-interface StoredTests {
-  readonly format: string;
-  readonly report: string;
-  readonly problem: string | null;
-  readonly counts: { total: number; passed: number; failed: number; skipped: number };
-  readonly failed_packages: readonly string[];
-  readonly tests: readonly { name: string; outcome: string; acs: readonly string[] }[];
-}
-
-function testsBlobOf(box: TaskSandbox, runId: string): StoredTests {
+/** The per-test JSON one check's evidence names, read back from the blob store by its digest. */
+function storedTests(box: TaskSandbox, runId: string): StoredTest[] {
   const row = box.db
     .prepare("SELECT tests_blob FROM evidence WHERE run_id = ? AND check_name = 'unit'")
     .get(runId) as Record<string, unknown> | undefined;
   assert.ok(row !== undefined, 'the check has an evidence row');
-  const blob = row['tests_blob'];
-  assert.equal(typeof blob, 'string', 'the row holds the per-test results');
-  return JSON.parse(String(blob)) as StoredTests;
+  const digest = row['tests_blob'];
+  assert.equal(typeof digest, 'string', 'the row names the per-test JSON by its digest');
+  assert.match(String(digest), /^[0-9a-f]{64}$/, 'the column holds a sha256');
+  const blobs = box.env.blobs;
+  assert.ok(blobs !== undefined);
+  const stored = JSON.parse(Buffer.from(blobs.get(String(digest))).toString('utf8')) as unknown;
+  assert.ok(Array.isArray(stored), 'the blob holds the per-test list, and nothing around it');
+  return stored as StoredTest[];
 }
 
 test('FR-403.3 a check that declares a report stores its tests with the criteria their names link', async () => {
@@ -128,27 +140,19 @@ test('FR-403.3 a check that declares a report stores its tests with the criteria
     ]);
     finish(box, started.claimed, runResult(started.claimed, { checks: [check] }));
 
-    const stored = testsBlobOf(box, started.claimed.run.id);
-    assert.equal(stored.format, 'nova.tests/1');
-    assert.equal(stored.report, 'junit');
-    assert.equal(stored.problem, null);
-    assert.deepEqual(stored.counts, { total: 8, passed: 6, failed: 1, skipped: 1 });
-    assert.deepEqual(
-      stored.tests.map((entry) => [entry.name, entry.outcome, entry.acs]),
-      [
-        ['FR-101.1 the spec reader > reads a heading', 'passed', ['FR-101.1']],
-        ['FR-101.2 the check > writes a report', 'passed', ['FR-101.2']],
-        // Its pointer names another check, so this check's result does not prove it.
-        ['FR-101.3 the linter > warns about a pointer', 'passed', []],
-        ['T-SPEC-7 proves it by test id', 'passed', ['FR-101.5']],
-        // An `exit` pointer is proven by hand, never by a test result.
-        ['FR-101.4 the exit test > runs by hand', 'skipped', []],
-        // The task cites FR-101 only, so the other requirement's criterion links nothing.
-        ['FR-101.1 and FR-102.1 share one name', 'failed', ['FR-101.1']],
-        ['FR-999.1 is not a criterion of this task', 'passed', []],
-        ['nothing at all', 'passed', []],
-      ],
-    );
+    assert.deepEqual(storedTests(box, started.claimed.run.id), [
+      { name: 'FR-101.1 the spec reader > reads a heading', state: 'passed', acs: ['FR-101.1'] },
+      { name: 'FR-101.2 the check > writes a report', state: 'passed', acs: ['FR-101.2'] },
+      // Its pointer names another check, so this check's result does not prove it.
+      { name: 'FR-101.3 the linter > warns about a pointer', state: 'passed', acs: [] },
+      { name: 'T-SPEC-7 proves it by test id', state: 'passed', acs: ['FR-101.5'] },
+      // An `exit` pointer is proven by hand, never by a test result.
+      { name: 'FR-101.4 the exit test > runs by hand', state: 'skipped', acs: [] },
+      // The task cites FR-101 only, so the other requirement's criterion links nothing.
+      { name: 'FR-101.1 and FR-102.1 share one name', state: 'failed', acs: ['FR-101.1'] },
+      { name: 'FR-999.1 is not a criterion of this task', state: 'passed', acs: [] },
+      { name: 'nothing at all', state: 'passed', acs: [] },
+    ]);
   } finally {
     box.close();
   }
@@ -161,8 +165,8 @@ test('FR-404.2 per-test results are stored for a check that declares a report, a
     approveSpecText(box, SPEC);
     const started = await startedRun(box);
 
-    const row = box.db.prepare('SELECT tests_blob FROM evidence WHERE run_id = ?').all(started.claimed.run.id);
-    assert.deepEqual(row, [], 'a claimed run has written no evidence yet');
+    const rows = box.db.prepare('SELECT tests_blob FROM evidence WHERE run_id = ?').all(started.claimed.run.id);
+    assert.deepEqual(rows, [], 'a claimed run has written no evidence yet');
 
     finish(box, started.claimed, runResult(started.claimed, { checks: [checkEvidence(box, 'unit', 'PASS')] }));
     const stored = box.db
@@ -189,9 +193,8 @@ test('FR-403.3 a report is linked against the spec version the run was judged ag
     ]);
     finish(box, started.claimed, runResult(started.claimed, { checks: [check] }));
 
-    const stored = testsBlobOf(box, started.claimed.run.id);
     assert.deepEqual(
-      stored.tests.map((entry) => entry.acs),
+      storedTests(box, started.claimed.run.id).map((entry) => entry.acs),
       [['FR-101.1']],
     );
   } finally {
