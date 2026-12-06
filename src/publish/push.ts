@@ -85,6 +85,32 @@ function branchOf(value: string): string {
   return branch;
 }
 
+/**
+ * The `owner/name` a GitHub url names, in lower case, or null when it names none.
+ *
+ * Both shapes git writes for GitHub read the same here: `git@github.com:owner/name.git` and an
+ * `https://github.com/owner/name` clone.
+ */
+function githubRepoOf(url: string): string | null {
+  const match = /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/]+@)?github\.com[:/]+([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(url.trim());
+  if (match === null) return null;
+  return `${String(match[1]).toLowerCase()}/${String(match[2]).toLowerCase()}`;
+}
+
+/** The url the clone's `origin` names, or the reason it could not be read. */
+async function originUrl(
+  deps: PushDeps & { readonly clone: string },
+): Promise<{ readonly ok: true; readonly url: string } | { readonly ok: false; readonly cause: string }> {
+  const result = await runCommand('git', [...GIT_HARDENED_ARGS, '-C', deps.clone, 'config', '--get', 'remote.origin.url'], {
+    env: deps.env,
+    timeoutMs: deps.timeoutMs ?? GIT_TIMEOUT_MS,
+    ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+  });
+  if (result.failure !== null) return { ok: false, cause: `git could not run: ${result.failure}` };
+  if (result.code !== 0) return { ok: false, cause: `the clone at ${deps.clone} names no origin: ${gitCause(result)}` };
+  return { ok: true, url: result.stdout.trim() };
+}
+
 /** The commit one branch holds on the remote, or null when the remote has no such branch. */
 export async function remoteBranchTip(
   deps: PushDeps & { readonly clone: string; readonly localPath: string; readonly branch: string },
@@ -181,6 +207,25 @@ function settle(db: DatabaseSync, id: string, state: 'done' | 'failed'): void {
 export async function pushCommit(request: PushRequest): Promise<PushOutcome> {
   const branch = branchOf(request.branch);
   const commit = commitId(request.commit);
+
+  // The clone is this repo's own copy, and its `origin` is the repo the work belongs in: a
+  // clone pointed anywhere else is refused before git is asked to reach it.
+  const registered = request.db.prepare('SELECT gh_owner, gh_name FROM repos WHERE id = ?').get(request.repoId) as
+    | Record<string, unknown>
+    | undefined;
+  if (registered === undefined) {
+    return { kind: 'failed', cause: `the repo ${request.repoId} is not registered, so nothing was pushed` };
+  }
+  const wanted = `${String(registered['gh_owner']).toLowerCase()}/${String(registered['gh_name']).toLowerCase()}`;
+  const origin = await originUrl(request);
+  if (!origin.ok) return { kind: 'failed', cause: origin.cause };
+  const reached = githubRepoOf(origin.url);
+  if (reached !== wanted) {
+    return {
+      kind: 'failed',
+      cause: `the clone of ${wanted} reaches ${origin.url}, which is not that repo, so nothing was pushed`,
+    };
+  }
 
   const remote = await remoteBranchTip({ ...request, branch });
   if (!remote.ok) return { kind: 'failed', cause: remote.cause };

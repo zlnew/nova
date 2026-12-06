@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { bareClonePath } from '../../src/runner/paths.ts';
 import { pushCommit, remoteBranchTip } from '../../src/publish/push.ts';
@@ -166,6 +167,27 @@ test('FR-601.1 a branch nova made once, deleted and made again by somebody else,
 
     const rows = box.db.prepare('SELECT state FROM pushes ORDER BY rowid').all() as Array<Record<string, unknown>>;
     assert.equal(rows.at(-1)?.['state'], 'failed');
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-601.1 a clone whose origin names another repo is not pushed to', async () => {
+  const box = await publishBox();
+  try {
+    const task = await box.box.create({ source: 'feature/fresh' });
+    const work = await box.work({ task });
+    const clone = bareClonePath(box.layout.clones, box.box.repoId);
+    // The clone reaches a different repository than the one registered for this task: a push
+    // through it would put the work somewhere nobody approved.
+    box.git(['config', '--file', join(clone, 'config'), 'remote.origin.url', 'git@github.com:acme/other.git']);
+
+    const outcome = await pushOf(box, work);
+    assert.equal(outcome.kind, 'failed', JSON.stringify(outcome));
+    assert.match(outcome.kind === 'failed' ? outcome.cause : '', /acme\/other/);
+    assert.equal(remoteHas(box, 'feature/fresh'), false, 'nothing reached the remote');
+    const rows = box.db.prepare('SELECT state FROM pushes ORDER BY rowid').all() as Array<Record<string, unknown>>;
+    assert.deepEqual(rows, [], 'a refused push is not recorded as one nova made');
   } finally {
     await box.close();
   }
