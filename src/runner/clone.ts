@@ -372,19 +372,9 @@ export async function refreshClone(options: RefreshOptions): Promise<void> {
     '-c',
     'remote.origin.uploadpack=git-upload-pack',
   ];
-  // A clone seeded from a shallow working copy is shallow too, and a plain fetch leaves it so:
-  // the missing history would hide what a submission and the target share.
-  const shallow = await runGit(['rev-parse', '--is-shallow-repository'], {
-    cwd: options.clone,
-    env: localGitEnv(options.env),
-    timeoutMs,
-    ...(options.signal === undefined ? {} : { signal: options.signal }),
-  });
-  const deepen = shallow.failure === null && shallow.stdout.trim() === 'true' ? ['--unshallow'] : [];
-
   const fetched = await runCommand(
     'git',
-    [...GIT_HARDENED_ARGS, ...pinned, '-C', options.clone, 'fetch', '--prune', ...deepen, 'origin'],
+    [...GIT_HARDENED_ARGS, ...pinned, '-C', options.clone, 'fetch', '--prune', 'origin'],
     {
       env,
       timeoutMs,
@@ -450,6 +440,34 @@ export async function branchTip(options: BranchTipOptions): Promise<string> {
     );
   }
   return result.stdout.trim();
+}
+
+/** What asking about the owner's working copy needs. */
+export interface OwnerCopyOptions extends CloneCall {
+  readonly localPath: string;
+}
+
+/**
+ * True when the owner's working copy is a shallow clone.
+ *
+ * A bare clone seeded from one is shallow as well, and its missing history hides what a
+ * submission and the target share, so such a copy is not submitted from. A path that is not a
+ * repository answers false: the fetch that follows says what is wrong with it. A git call that
+ * never answered is thrown, since a guess either way could seed a shallow clone.
+ */
+export async function isShallowCopy(options: OwnerCopyOptions): Promise<boolean> {
+  const result = await runGit(['-C', options.localPath, 'rev-parse', '--is-shallow-repository'], {
+    env: localGitEnv(options.env),
+    timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+  if (result.failure !== null) {
+    throw internalError(
+      `nova could not check the working copy ${options.localPath}: ${result.failure}`,
+      'Nothing was submitted; submit the commit again.',
+    );
+  }
+  return result.code === 0 && result.stdout.trim() === 'true';
 }
 
 /** What fetching one submitted commit needs. */

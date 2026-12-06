@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import { connectMcp, dataOf } from '../mcp/helpers.ts';
+import { connectMcp, dataOf, payloadOf } from '../mcp/helpers.ts';
 import { startService, waitFor } from '../process/helpers.ts';
 import { submitFixture, type SubmitFixture } from '../submit/fixture.ts';
 
@@ -254,48 +254,46 @@ function makeOwnerShallow(fixture: SubmitFixture): void {
   assert.equal(git(fixture.clone, ['rev-parse', '--is-shallow-repository']), 'true');
 }
 
-test("a shallow owner's copy still gets a verdict, for unrelated work and for work on the target", async () => {
+test("a shallow owner's copy is refused at submit, and accepted once its history is complete", async () => {
   const fixture = await submitFixture();
   makeOwnerShallow(fixture);
-  const env = { ...fixture.env, NOVA_POLL_MS: '100' };
-  const service = await startService(fixture.home, { env });
-  const mcp = await connectMcp(fixture.home, env);
-
-  const submit = async (commit: string): Promise<void> => {
-    const claimed = dataOf(await mcp.call('nova_claim', { task: fixture.taskKey, agent: 'claude' }));
-    dataOf(
-      await mcp.call('nova_submit', {
-        task: fixture.taskKey,
-        lease_id: String(claimed['lease_id']),
-        commit,
-        summary: 'work from a shallow copy',
-      }),
-    );
-  };
-  const outcomeOf = async (commit: string): Promise<unknown> => {
-    let outcome: unknown;
-    await waitFor(() => {
-      const db = fixture.readOnly();
-      try {
-        const row = db.prepare("SELECT outcome FROM runs WHERE head = ? AND state = 'done'").get(commit);
-        outcome = row?.['outcome'];
-        return row !== undefined;
-      } finally {
-        db.close();
-      }
-    }, 20_000, `the run of ${commit}`);
-    return outcome;
-  };
+  const service = await startService(fixture.home, { env: fixture.env });
+  const mcp = await connectMcp(fixture.home, fixture.env);
 
   try {
-    const unrelated = orphanCommit(fixture);
-    await submit(unrelated);
-    assert.equal(await outcomeOf(unrelated), 'changes_requested');
+    const claimed = dataOf(await mcp.call('nova_claim', { task: fixture.taskKey, agent: 'claude' }));
+    const commit = fixture.commit({ add: { 'src/ok.txt': 'ok\n' } });
+    const submission = {
+      task: fixture.taskKey,
+      lease_id: String(claimed['lease_id']),
+      commit,
+      summary: 'work from a shallow copy',
+    };
 
-    const related = fixture.commit({ add: { 'src/ok.txt': 'ok\n' } });
-    await waitForState(mcp, fixture.taskKey, ['CHANGES_REQUESTED']);
-    await submit(related);
-    assert.equal(await outcomeOf(related), 'verified');
+    const refused = await mcp.call('nova_submit', submission);
+    assert.equal(refused.isError, true);
+    const error = payloadOf(refused)['error'] as Record<string, unknown>;
+    assert.equal(error['code'], 'REFUSED');
+    assert.match(String(error['message']), /shallow/);
+    assert.match(String(error['hint']), /git fetch --unshallow/);
+
+    assert.equal(dataOf(await mcp.call('nova_status', { task: fixture.taskKey }))['state'], 'IN_PROGRESS');
+    const db = fixture.readOnly();
+    try {
+      assert.equal(db.prepare('SELECT COUNT(*) AS count FROM runs').get()?.['count'], 0, 'nothing was queued');
+    } finally {
+      db.close();
+    }
+    const clones = join(fixture.home, 'clones');
+    assert.deepEqual(existsSync(clones) ? readdirSync(clones) : [], [], 'no clone was seeded from the shallow copy');
+
+    const remote = join(fixture.box.root, 'remotes', 'app.git');
+    execFileSync('git', ['-C', fixture.clone, 'fetch', '--quiet', '--unshallow', `file://${remote}`], {
+      env: fixture.env,
+      stdio: 'ignore',
+    });
+    dataOf(await mcp.call('nova_submit', submission));
+    await waitForState(mcp, fixture.taskKey, ['VERIFIED']);
   } finally {
     await mcp.close().catch(() => undefined);
     await service.stop().catch(() => undefined);

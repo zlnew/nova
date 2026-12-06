@@ -21,7 +21,7 @@ import { approvedConfig } from '../config/approved.ts';
 import { matchRule } from '../config/rules.ts';
 import { conflictError, refusedError } from '../core/errors.ts';
 import type { DecisionEnv } from '../decisions/kinds.ts';
-import { ensureBareClone, fetchSubmission } from '../runner/clone.ts';
+import { ensureBareClone, fetchSubmission, isShallowCopy } from '../runner/clone.ts';
 import { cloneLocks, type CloneLocks } from '../runner/lock.ts';
 import { bareClonePath } from '../runner/paths.ts';
 import { enqueueRun, findManagedPr, prOf, type ManagedPrRow } from '../runner/queue.ts';
@@ -197,6 +197,19 @@ export async function submitTask(db: DatabaseSync, input: SubmitInput): Promise<
   const clone = bareClonePath(input.layout.clones, repo.id);
 
   await locks.withClone(clone, async () => {
+    const shallow = await isShallowCopy({
+      localPath: repo.local_path,
+      env: input.git.env,
+      ...(input.git.timeoutMs === undefined ? {} : { timeoutMs: input.git.timeoutMs }),
+      ...(input.git.signal === undefined ? {} : { signal: input.git.signal }),
+    });
+    if (shallow) {
+      throw refusedError(
+        `The working copy ${repo.local_path} is a shallow clone, so its history cannot be compared with the target.`,
+        'Complete it with "git fetch --unshallow" in that copy, then submit the same commit again.',
+      );
+    }
+
     // A submission must not need the remote: the clone is seeded from the owner's working copy,
     // and the run that follows fetches the target itself.
     await ensureBareClone({

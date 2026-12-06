@@ -332,6 +332,8 @@ something else the caller meant to say, and a value starting with `-` would be a
 git. Nova fetches that commit into the repo's bare clone from your working copy, so a commit on
 no branch at all is reachable and nothing has to be pushed; a commit your copy does not hold is
 refused with the task and the lease exactly as they were.
+A working copy that is a shallow clone is refused the same way, because its missing history
+cannot be compared with the target; complete it with `git fetch --unshallow` and submit again.
 
 The lease is proven once before the fetch and again inside the transaction that records the
 submission, because a release or a fresh claim can happen while the fetch runs. A submission
