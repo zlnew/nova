@@ -124,3 +124,29 @@ test('FR-405.1 a php test file at the repository root is judged too', async () =
     f.dispose();
   }
 });
+
+test('FR-405.1 a php assertion left only inside a block comment is removed, and a marker inside one is not added', async () => {
+  const f = fixture();
+  try {
+    const base = baseWith(f, { 'tests/MathTest.php': BASE });
+
+    const wrapped = commitChange(f, 'feature/commented', base, 'comment the assertion out', (seed) => {
+      write(
+        seed,
+        'tests/MathTest.php',
+        BASE.replace('        $this->assertSame(3, add(1, 2));', '        /*\n        $this->assertSame(3, add(1, 2));\n        */'),
+      );
+    });
+    const commented = await integrity(f, wrapped, base);
+    assert.equal(commented.result, 'FAIL');
+    assert.deepEqual(pairs(commented), [['tests/MathTest.php', 'assertion_removed']]);
+    assert.deepEqual(lines(commented), [[7, 'assertion_removed']]);
+
+    const talked = commitChange(f, 'feature/talked', base, 'mention skipping a test', (seed) => {
+      write(seed, 'tests/MathTest.php', `${BASE}\n/* $this->markTestSkipped('later'); */\n`);
+    });
+    assert.deepEqual((await integrity(f, talked, base)).findings, []);
+  } finally {
+    f.dispose();
+  }
+});

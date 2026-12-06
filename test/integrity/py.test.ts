@@ -132,3 +132,26 @@ test('FR-405.1 a py test file at the repository root is judged too', async () =>
     f.dispose();
   }
 });
+
+test('FR-405.1 a py assertion left only inside a docstring is removed, and a marker inside one is not added', async () => {
+  const f = fixture();
+  try {
+    const base = baseWith(f, { 'tests/test_math.py': BASE });
+
+    const wrapped = commitChange(f, 'feature/docstring', base, 'put the assertion in a docstring', (seed) => {
+      write(seed, 'tests/test_math.py', BASE.replace('    assert add(1, 2) == 3', '    """\n    assert add(1, 2) == 3\n    """'));
+    });
+    const documented = await integrity(f, wrapped, base);
+    assert.equal(documented.result, 'FAIL');
+    assert.deepEqual(pairs(documented), [['tests/test_math.py', 'assertion_removed']]);
+    assert.deepEqual(lines(documented), [[5, 'assertion_removed']]);
+
+    // A decorator written inside a docstring skips nothing.
+    const talked = commitChange(f, 'feature/talked', base, 'mention skipping a test', (seed) => {
+      write(seed, 'tests/test_math.py', `${BASE}\n"""\n@pytest.mark.skip\npytest.skip("later")\n"""\n`);
+    });
+    assert.deepEqual((await integrity(f, talked, base)).findings, []);
+  } finally {
+    f.dispose();
+  }
+});

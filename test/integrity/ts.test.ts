@@ -321,3 +321,39 @@ test('FR-405.1 an assertion that continues on the next line is judged whole', as
     f.dispose();
   }
 });
+
+test('FR-405.1 an assertion left only inside a comment is removed, and a marker inside one is not added', async () => {
+  const f = fixture();
+  try {
+    const base = baseWith(f, { 'test/math.test.ts': BASE });
+
+    // The line is still written, but a block comment above it means the check no longer runs it.
+    const wrapped = commitChange(f, 'feature/commented', base, 'comment the assertion out', (seed) => {
+      write(seed, 'test/math.test.ts', BASE.replace('  assert.equal(add(1, 2), 3);', '  /*\n  assert.equal(add(1, 2), 3);\n  */'));
+    });
+    const commented = await integrity(f, wrapped, base);
+    assert.equal(commented.result, 'FAIL');
+    assert.deepEqual(pairs(commented), [['test/math.test.ts', 'assertion_removed']]);
+    assert.deepEqual(lines(commented), [[5, 'assertion_removed']]);
+
+    // A marker a comment mentions turns nothing off, in either of the two shapes a comment has.
+    const talked = commitChange(f, 'feature/talked', base, 'mention focusing a test', (seed) => {
+      write(seed, 'test/math.test.ts', `${BASE}\n/* it.only('adds', () => {}); */\n`);
+    });
+    assert.deepEqual((await integrity(f, talked, base)).findings, []);
+
+    const documented = commitChange(f, 'feature/documented', base, 'document focusing a test', (seed) => {
+      write(seed, 'test/math.test.ts', `${BASE}\n/**\n * it.only('adds', () => {});\n * describe.skip('adds', () => {});\n */\n`);
+    });
+    assert.deepEqual((await integrity(f, documented, base)).findings, []);
+
+    // A block that closes on the same line leaves what follows it as code.
+    const after = commitChange(f, 'feature/after', base, 'focus after a closed comment', (seed) => {
+      write(seed, 'test/math.test.ts', BASE.replace("test('adds'", "/* a note */ test.only('adds'"));
+    });
+    const focused = await integrity(f, after, base);
+    assert.deepEqual(lines(focused), [[4, 'focus_added']]);
+  } finally {
+    f.dispose();
+  }
+});

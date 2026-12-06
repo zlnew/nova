@@ -47,6 +47,15 @@ const INTEGRITY_KINDS: ReadonlySet<string> = new Set([
   'snapshot_changed',
 ]);
 
+/**
+ * How a language writes a comment that runs across lines.
+ *
+ * `slash-star` is the block comment C-like languages share, `triple-quote` the docstring
+ * Python writes, and `null` a file whose comments are not tracked: one written in a shape this
+ * gate does not know is read as it is written.
+ */
+export type BlockComment = 'slash-star' | 'triple-quote' | null;
+
 /** One row of the test-pattern table: which files are tests, and what counts inside them. */
 export interface TestPatterns {
   /** The globs of the files this row judges. */
@@ -180,6 +189,28 @@ function matchesAnyPattern(globs: readonly string[], path: string): boolean {
   });
 }
 
+/** The extensions whose languages write a comment that opens with a slash and a star. */
+const SLASH_STAR = new Set(['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'mts', 'cts', 'php']);
+
+/** The extensions whose languages write a comment between three quotes. */
+const TRIPLE_QUOTE = new Set(['py']);
+
+/**
+ * The comment shape of one path, which its extension decides.
+ *
+ * A row of the table does not say how its language writes a comment, and a glob names files a
+ * table row would not claim by language alone (a `tests/**` row names a Python file too). The
+ * extension is the one thing in a path that says what the file is written in, so it decides,
+ * and a file whose extension is not named here has no shape this gate tracks.
+ */
+function blockCommentOf(path: string): BlockComment {
+  const dot = path.lastIndexOf('.');
+  const extension = (dot < 0 ? '' : path.slice(dot + 1)).toLowerCase();
+  if (TRIPLE_QUOTE.has(extension)) return 'triple-quote';
+  if (SLASH_STAR.has(extension)) return 'slash-star';
+  return null;
+}
+
 /** The patterns one or more paths are judged by: every row that names one, taken as one. */
 function patternsFor(table: TestPatternTable, paths: readonly string[]): TestPatterns | null {
   const matched = table.rows.filter((row) => paths.some((path) => matchesAnyPattern(row.files, path)));
@@ -231,6 +262,106 @@ function collapsed(text: string): string {
   return text.trim().replace(/\s+/g, ' ');
 }
 
+/** One line with its block and line comments taken out, and whether a block is still open. */
+function codeWithoutSlashStar(line: string, open: boolean): { code: string; open: boolean } {
+  let code = '';
+  let quote: string | null = null;
+  let inside = open;
+  for (let at = 0; at < line.length; at += 1) {
+    const character = line[at] as string;
+    const pair = line.slice(at, at + 2);
+    if (inside) {
+      if (pair === '*/') {
+        inside = false;
+        at += 1;
+      }
+      continue;
+    }
+    if (quote !== null) {
+      code += character;
+      if (character === '\\') {
+        const escaped = line[at + 1];
+        if (escaped !== undefined) {
+          code += escaped;
+          at += 1;
+        }
+      } else if (character === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (character === '"' || character === "'" || character === '`') {
+      quote = character;
+      code += character;
+      continue;
+    }
+    if (pair === '/*') {
+      inside = true;
+      at += 1;
+      continue;
+    }
+    if (pair === '//') break;
+    code += character;
+  }
+  return { code, open: inside };
+}
+
+/** One line with its triple-quoted regions taken out, and the region still open after it. */
+function codeWithoutTripleQuote(line: string, open: string | null): { code: string; open: string | null } {
+  const tripleQuotes = ['"""', "'''"];
+  let code = '';
+  let inside = open;
+  for (let at = 0; at < line.length; at += 1) {
+    const character = line[at] as string;
+    if (inside !== null) {
+      if (line.startsWith(inside, at)) {
+        at += 2;
+        inside = null;
+      }
+      continue;
+    }
+    const triple = tripleQuotes.find((quotes) => line.startsWith(quotes, at));
+    if (triple !== undefined) {
+      inside = triple;
+      at += 2;
+      continue;
+    }
+    if (character === '#') break;
+    code += character;
+  }
+  return { code, open: inside };
+}
+
+/**
+ * The code of every line of one version, with its comments taken out.
+ *
+ * A comment that runs across lines is decided by walking the file, not by looking at one line:
+ * a block opened above blanks every line inside it, a block that opens after an assertion
+ * leaves the assertion itself as code, and a block that closes on one line leaves what follows
+ * it as code too. A quoted run is walked past, so the opening of a comment written inside a
+ * string opens nothing. A row whose language has no shape this gate knows is read as written.
+ */
+function codeLinesOf(text: string, block: BlockComment): string[] {
+  const lines = text.split('\n');
+  if (block === 'slash-star') {
+    let open = false;
+    return lines.map((line) => {
+      const read = codeWithoutSlashStar(line, open);
+      open = read.open;
+      return read.code;
+    });
+  }
+  if (block === 'triple-quote') {
+    let open: string | null = null;
+    return lines.map((line) => {
+      const read = codeWithoutTripleQuote(line, open);
+      open = read.open;
+      return read.code;
+    });
+  }
+  return lines;
+}
+
 /**
  * Every assertion statement of one version.
  *
@@ -241,9 +372,9 @@ function collapsed(text: string): string {
  * `expect(a)` and the `.toBe(1)` under it are one claim about one value. A statement that never
  * balances is cut at `MAX_STATEMENT_LINES`: what follows belongs to whatever the file does next.
  */
-function statementsOf(text: string, patterns: TestPatterns): Statement[] {
+function statementsOf(text: string, patterns: TestPatterns, block: BlockComment): Statement[] {
   const matchers = patterns.assert.map((pattern) => new RegExp(pattern));
-  const lines = text.split('\n');
+  const lines = codeLinesOf(text, block);
   const statements: Statement[] = [];
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] as string;
@@ -268,9 +399,9 @@ function statementsOf(text: string, patterns: TestPatterns): Statement[] {
 }
 
 /** Every line of one version that names the value a test expects. */
-function valueLinesOf(text: string, patterns: TestPatterns): Line[] {
+function valueLinesOf(text: string, patterns: TestPatterns, block: BlockComment): Line[] {
   const matchers = patterns.expected.map((pattern) => new RegExp(pattern));
-  const lines = text.split('\n');
+  const lines = codeLinesOf(text, block);
   const found: Line[] = [];
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] as string;
@@ -287,9 +418,9 @@ const FOCUS = /only|fit|fdescribe|focus/;
  *
  * A comment is not a marker: what a comment says about skipping a test skips nothing.
  */
-function markersOf(text: string, patterns: TestPatterns): MarkerLine[] {
+function markersOf(text: string, patterns: TestPatterns, block: BlockComment): MarkerLine[] {
   const matchers = patterns.disable.map((pattern) => new RegExp(pattern));
-  const lines = text.split('\n');
+  const lines = codeLinesOf(text, block);
   const found: MarkerLine[] = [];
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] as string;
@@ -531,14 +662,16 @@ async function judgeFile(
   collected: Collected,
 ): Promise<void> {
   const maxFileBytes = options.maxFileBytes ?? MAX_TEST_FILE_BYTES;
+  // The path a file is judged by says what it is written in, and that says what its comments are.
+  const block = blockCommentOf(change.to === '' ? change.from : change.to);
   const before = await contentAt(options, base, change.from);
   const after = await contentAt(options, options.head, change.to);
   const oldOk = reportRead(collected, change.from, 'merge base', before, maxFileBytes);
   const newOk = reportRead(collected, change.to, 'head', after, maxFileBytes);
   if (!oldOk || !newOk || before.kind !== 'text' || after.kind !== 'text') return;
 
-  const oldStatements = statementsOf(before.text, patterns);
-  for (const gone of missing(oldStatements, statementsOf(after.text, patterns))) {
+  const oldStatements = statementsOf(before.text, patterns, block);
+  for (const gone of missing(oldStatements, statementsOf(after.text, patterns, block))) {
     collected.findings.push(
       finding(change.to, gone.line, 'assertion_removed', `the assertion is not in the new version: ${excerpt(gone.text)}`),
     );
@@ -546,14 +679,14 @@ async function judgeFile(
 
   // A line already reported as part of a missing assertion is not reported again as a value.
   const inside = (line: number): boolean => oldStatements.some((statement) => line >= statement.line && line <= statement.endLine);
-  const oldValues = valueLinesOf(before.text, patterns).filter((value) => !inside(value.line));
-  for (const gone of missing(oldValues, valueLinesOf(after.text, patterns))) {
+  const oldValues = valueLinesOf(before.text, patterns, block).filter((value) => !inside(value.line));
+  for (const gone of missing(oldValues, valueLinesOf(after.text, patterns, block))) {
     collected.findings.push(
       finding(change.to, gone.line, 'expected_changed', `the expected value is not in the new version: ${excerpt(gone.text)}`),
     );
   }
 
-  for (const added of missing(markersOf(after.text, patterns), markersOf(before.text, patterns))) {
+  for (const added of missing(markersOf(after.text, patterns, block), markersOf(before.text, patterns, block))) {
     collected.findings.push(finding(change.to, added.line, added.kind, `a marker was added: ${excerpt(added.text)}`));
   }
 }
