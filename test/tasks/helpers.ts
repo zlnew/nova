@@ -13,7 +13,8 @@ import { SPEC_APPROVE_KIND } from '../../src/specs/names.ts';
 import { createBlobStore } from '../../src/store/blobs.ts';
 import { openDatabase } from '../../src/store/db.ts';
 import { createTask, type CreateTaskInput, type GitCall } from '../../src/tasks/create.ts';
-import { taskApproveKind, taskCancelKind } from '../../src/tasks/kind.ts';
+import { taskApproveKind, taskCancelKind, taskUnblockKind } from '../../src/tasks/kind.ts';
+import { waiverGrantKind, waiverRevokeKind } from '../../src/waivers/kind.ts';
 import type { TaskRow } from '../../src/tasks/store.ts';
 import { fakeSsh } from '../fake/git-remote.ts';
 import { pathWith, sandboxEnv } from '../registry/helpers.ts';
@@ -262,7 +263,15 @@ export function taskSandbox(options: TaskSandboxOptions = {}): TaskSandbox {
   const { projectId, repoId } = registerRows(db, root, seeded.clone);
   const blobsRoot = join(root, 'blobs');
   const decisionEnv: DecisionEnv = { blobs: createBlobStore(blobsRoot) };
-  const kinds = createDecisionKinds([configApproveKind, specApproveKind, taskApproveKind, taskCancelKind]);
+  const kinds = createDecisionKinds([
+    configApproveKind,
+    specApproveKind,
+    taskApproveKind,
+    taskCancelKind,
+    taskUnblockKind,
+    waiverGrantKind,
+    waiverRevokeKind,
+  ]);
 
   const box: TaskSandbox = {
     db,
