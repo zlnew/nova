@@ -93,6 +93,7 @@ test('a stop aborts a running run, which re-queues with no evidence and finishes
         [
           ['allowed-paths', null, 'PASS'],
           ['config-change', null, 'PASS'],
+          ['test-integrity', null, 'PASS'],
           ['checks', 'unit', 'PASS'],
         ],
       );
@@ -148,7 +149,7 @@ test('a checkout a check will not let go is logged, and the run still settles', 
       >;
       assert.deepEqual(
         evidence.map((row) => row['result']),
-        ['PASS', 'PASS', 'PASS'],
+        ['PASS', 'PASS', 'PASS', 'PASS'],
       );
     } finally {
       settled.close();

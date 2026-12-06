@@ -74,7 +74,7 @@ export interface GateFinding {
  * cannot be decided is `INCONCLUSIVE`, which is not a pass.
  */
 export interface GateEvidence {
-  /** `allowed-paths` or `config-change`. */
+  /** `allowed-paths`, `config-change` or `test-integrity`. */
   readonly gate: string;
   readonly result: CheckResult;
   readonly findings: readonly GateFinding[];
