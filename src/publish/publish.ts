@@ -41,6 +41,14 @@ import { postVerifyStatus, type StatusResult } from './status.ts';
  */
 export const PUBLISH_DEADLINE_MS = 20_000;
 
+/**
+ * How long one retry of a disclosure may wait on GitHub's limits before it leaves the rest to the
+ * next cycle. The retry holds the repo's request chain while it waits, so a minute-long pause it
+ * sat out would keep every other pull request of the repo, and the run that is about to start,
+ * waiting behind it.
+ */
+export const RETRY_DEADLINE_MS = 20_000;
+
 /** Everything publishing needs: the store, the fakes or the real world, and the clock. */
 export interface PublishDeps {
   readonly db: DatabaseSync;
@@ -336,7 +344,9 @@ async function verifying(deps: PublishDeps, subject: RunSubject): Promise<Publis
   const ready = apiFor(deps, repo);
   if ('paused' in ready) return { kind: 'paused', cause: ready.paused };
 
-  const pr = findManagedPr(deps.db, subject.pr.id) ?? subject.pr;
+  const live = liveRow(deps, subject);
+  if ('skipped' in live) return { kind: 'skipped', cause: live.skipped };
+  const pr = live.pr;
   if (pr.number === null) return { kind: 'skipped', cause: 'the pull request has no number yet' };
 
   const status = await postVerifyStatus({
@@ -420,7 +430,8 @@ async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishO
  * whose current head carries no posted status. Posting is deduplicated by `postVerifyStatus`, so
  * a cycle that runs this and finds nothing to do makes no request at all.
  */
-export async function resumePublishing(deps: PublishDeps): Promise<PublishOutcome[]> {
+export async function resumePublishing(given: PublishDeps): Promise<PublishOutcome[]> {
+  const deps: PublishDeps = { ...given, deadlineMs: given.deadlineMs ?? RETRY_DEADLINE_MS };
   const rows = deps.db.prepare(`${PENDING_PUBLISH} ORDER BY p.created_at, p.rowid`).all() as Array<Record<string, unknown>>;
 
   const outcomes: PublishOutcome[] = [];
@@ -497,7 +508,8 @@ export interface CancelledClose {
  * a pull request already closed, or one GitHub no longer has, is left as it is — so every cycle
  * may run it and a restart may run it again.
  */
-export async function closeCancelledPullRequests(deps: PublishDeps): Promise<CancelledClose[]> {
+export async function closeCancelledPullRequests(given: PublishDeps): Promise<CancelledClose[]> {
+  const deps: PublishDeps = { ...given, deadlineMs: given.deadlineMs ?? RETRY_DEADLINE_MS };
   const now = deps.now?.() ?? new Date();
   const rows = deps.db
     .prepare(

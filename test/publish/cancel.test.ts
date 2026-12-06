@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { closeCancelledPullRequests, publishOutcome, publishSubmission } from '../../src/publish/publish.ts';
+import { closeCancelledPullRequests, publishOutcome, publishSubmission, publishVerifying } from '../../src/publish/publish.ts';
 import { claimTask } from '../../src/tasks/leases.ts';
 import { TASK_CANCEL_KIND } from '../../src/tasks/names.ts';
 import { loadTask } from '../../src/tasks/store.ts';
@@ -147,6 +147,28 @@ test('FR-202.3 a cancelled task whose pull request GitHub no longer has is settl
     );
     const row = box.db.prepare('SELECT state FROM managed_prs WHERE id = ?').get(work.claimed.pr.id) as Record<string, unknown>;
     assert.equal(row['state'], 'closed');
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-202.3 a run that starts after the cancel closed its pull request posts no verifying status', async () => {
+  const box = await publishBox();
+  try {
+    const work = await box.work();
+    assert.equal((await publishSubmission(box.deps(), work.claimed)).kind, 'published');
+    const posted = (): number => (box.repo.statuses.get(work.commit) ?? []).length;
+    assert.equal(posted(), 1, 'queued is the only status so far');
+
+    box.box.decide(TASK_CANCEL_KIND, work.task.key);
+    assert.deepEqual(
+      (await closeCancelledPullRequests(box.deps())).map((entry) => entry.kind),
+      ['closed'],
+    );
+
+    const after = await publishVerifying(box.deps(), work.claimed);
+    assert.equal(after.kind, 'skipped', JSON.stringify(after));
+    assert.equal(posted(), 1, 'nothing was said about a cancelled task');
   } finally {
     await box.close();
   }

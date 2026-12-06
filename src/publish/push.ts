@@ -210,7 +210,7 @@ export async function pushCommit(request: PushRequest): Promise<PushOutcome> {
 
   // The clone is this repo's own copy, and its `origin` is the repo the work belongs in: a
   // clone pointed anywhere else is refused before git is asked to reach it.
-  const registered = request.db.prepare('SELECT gh_owner, gh_name FROM repos WHERE id = ?').get(request.repoId) as
+  const registered = request.db.prepare('SELECT gh_owner, gh_name, remote_url FROM repos WHERE id = ?').get(request.repoId) as
     | Record<string, unknown>
     | undefined;
   if (registered === undefined) {
@@ -219,11 +219,16 @@ export async function pushCommit(request: PushRequest): Promise<PushOutcome> {
   const wanted = `${String(registered['gh_owner']).toLowerCase()}/${String(registered['gh_name']).toLowerCase()}`;
   const origin = await originUrl(request);
   if (!origin.ok) return { kind: 'failed', cause: origin.cause };
+  // The remote the owner registered is the one the clone was made from, whatever shape it has: an
+  // ssh alias that `ssh -G` resolved to GitHub, a port 443 host or a url with a port. Anything
+  // else has to name the registered repo on github.com. The cause never carries the url itself,
+  // which may hold a credential.
+  const sameRemote = origin.url.trim() === String(registered['remote_url']).trim();
   const reached = githubRepoOf(origin.url);
-  if (reached !== wanted) {
+  if (!sameRemote && reached !== wanted) {
     return {
       kind: 'failed',
-      cause: `the clone of ${wanted} reaches ${origin.url}, which is not that repo, so nothing was pushed`,
+      cause: `the clone of ${wanted} reaches ${reached ?? 'a remote that is not a GitHub repository'}, which is not that repo, so nothing was pushed`,
     };
   }
 
@@ -243,6 +248,10 @@ export async function pushCommit(request: PushRequest): Promise<PushOutcome> {
     return { kind: 'pushed', created, forced: false };
   }
 
+  if (tip === null) {
+    settle(request.db, id, 'failed');
+    return { kind: 'failed', cause: `the push of ${commit} to ${branch} was refused: ${direct.cause}` };
+  }
   if (!created || !own) {
     settle(request.db, id, 'failed');
     return {
@@ -251,10 +260,6 @@ export async function pushCommit(request: PushRequest): Promise<PushOutcome> {
         ? `${branch} holds a commit nova did not push and the push was refused: ${direct.cause}`
         : `${branch} was not created by nova and the push was refused: ${direct.cause}`,
     };
-  }
-  if (tip === null) {
-    settle(request.db, id, 'failed');
-    return { kind: 'failed', cause: `the push of ${commit} to ${branch} was refused: ${direct.cause}` };
   }
 
   // The branch holds the commit nova last pushed to it, so a rewritten head may replace it — but

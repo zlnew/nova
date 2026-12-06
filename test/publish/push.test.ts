@@ -217,3 +217,39 @@ test('FR-601.1 the remote tip is read before a push, so a lease knows what it is
     await box.close();
   }
 });
+
+test('FR-601.1 a repo registered through an ssh alias is pushed to: the clone names the remote that was registered', async () => {
+  const box = await publishBox();
+  try {
+    const task = await box.box.create({ source: 'feature/alias' });
+    const work = await box.work({ task });
+    const clone = bareClonePath(box.layout.clones, box.box.repoId);
+    // `ssh -G` resolved this alias to github.com when the repo was registered, so the owner's own
+    // remote is what the clone holds, and the check compares it with that, not with a host name.
+    const alias = 'git@github-work:acme/app.git';
+    box.db.prepare('UPDATE repos SET remote_url = ? WHERE id = ?').run(alias, box.box.repoId);
+    box.git(['config', '--file', join(clone, 'config'), 'remote.origin.url', alias]);
+
+    const outcome = await pushOf(box, work);
+    assert.doesNotMatch(outcome.kind === 'failed' ? outcome.cause : '', /not that repo|reaches/, JSON.stringify(outcome));
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-601.1 a refused origin never puts the credential its url carried into the cause', async () => {
+  const box = await publishBox();
+  try {
+    const task = await box.box.create({ source: 'feature/secret' });
+    const work = await box.work({ task });
+    const clone = bareClonePath(box.layout.clones, box.box.repoId);
+    box.git(['config', '--file', join(clone, 'config'), 'remote.origin.url', 'https://x-access-token:ghp_PLANTEDsecret1@github.com/acme/other.git']);
+
+    const outcome = await pushOf(box, work);
+    assert.equal(outcome.kind, 'failed', JSON.stringify(outcome));
+    assert.doesNotMatch(outcome.kind === 'failed' ? outcome.cause : '', /ghp_PLANTEDsecret1|x-access-token/);
+    assert.match(outcome.kind === 'failed' ? outcome.cause : '', /acme\/other/);
+  } finally {
+    await box.close();
+  }
+});
