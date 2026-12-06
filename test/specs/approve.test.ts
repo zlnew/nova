@@ -246,6 +246,25 @@ test('FR-101.2 an AC id declared twice is refused even when one of them writes n
   }
 });
 
+test('FR-101.3 an AC whose Verify marker is in another form is refused, so no check name escapes the check', () => {
+  const box = specSandbox();
+  try {
+    approveConfig(box);
+    box.write(SPEC_PATH, '### FR-101 Read requirements · product\n- FR-101.1 One. **Verify:** check:missing\n');
+    assert.throws(
+      () => prepareSpec(box, SPEC_PATH),
+      (error: unknown) =>
+        isRefused(error) &&
+        /line 2: AC FR-101\.1 has a Verify marker that is not written `Verify: <pointer>`/.test(
+          String((error as Error).message),
+        ),
+    );
+    assert.equal(versionsOf(box.db, box.repoId).length, 0, 'a refused approval records nothing');
+  } finally {
+    box.close();
+  }
+});
+
 test('FR-101.3 an AC with no Verify pointer, or an empty one, is approved and stored with none', () => {
   const box = specSandbox();
   try {
@@ -258,7 +277,15 @@ test('FR-101.3 an AC with no Verify pointer, or an empty one, is approved and st
 - FR-101.3 Nova SHALL do the third thing. Verify: check:unit
 `,
     );
-    approveSpec(box, SPEC_PATH);
+    const prepared = prepareSpec(box, SPEC_PATH);
+    // The criteria it approves with no pointer are said out loud, before the digest is typed,
+    // so a marker the reader did not recognise costs the owner nothing silently.
+    assert.deepEqual(prepared.shown.facts['no_test'], ['FR-101.1 (line 2)', 'FR-101.2 (line 3)']);
+    assert.ok(
+      renderFacts(prepared.shown).includes('no_test[0]: FR-101.1 (line 2)'),
+      'the notice is part of what the owner is shown',
+    );
+    commit(kinds(), box, prepared);
 
     const stored = box.db
       .prepare("SELECT ac_id, verify_json FROM acs WHERE req_id = 'FR-101' ORDER BY ac_id")
