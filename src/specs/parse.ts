@@ -63,7 +63,9 @@ const CODE_SPAN = /`[^`]*`/g;
  * colon, or in another case. A marker is never a pointer: it says how a criterion is proven, so
  * a line that carries one is read for it or refused, never approved with no pointer.
  */
-const VERIFY_NAMED = /(?:^|[^A-Za-z0-9])Verify[*_]{0,2}[ \t]*:/i;
+const VERIFY_NAMED = /(?:^|[^A-Za-z0-9])Verify[*_]*[ \t]*:/i;
+/** The colon written as an entity, which a reader sees as a colon. */
+const COLON_ENTITY = /&(?:colon|#0*58|#x0*3a);/gi;
 /** A code fence: up to three spaces, then the mark and what follows it. */
 const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 /** The Verify marker and the pointers after it, on the AC's own line. */
@@ -253,7 +255,11 @@ function leadingId(seen: string): LeadingId | null {
 
 /** Whether the line carries a Verify marker outside inline code, where it is only named. */
 function namesVerify(line: string): boolean {
-  return VERIFY_NAMED.test(line.replace(CODE_SPAN, ' '));
+  const outsideCode = line.replace(CODE_SPAN, ' ');
+  if (VERIFY_NAMED.test(outsideCode)) return true;
+  // The marker as a reader sees it: tags, emphasis of any depth, invisible marks and
+  // look-alike characters do not hide it.
+  return VERIFY_NAMED.test(asSeen(outsideCode.replace(COLON_ENTITY, ':')));
 }
 
 /**

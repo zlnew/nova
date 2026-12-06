@@ -100,6 +100,11 @@ test('FR-101.3 an AC that writes its Verify marker in another form is still a pr
     '- FR-1.1 Text.Verify: auto',
     '- FR-1.1 Text. verify: auto',
     '- FR-1.1 Text. Verify : auto',
+    '- FR-1.1 Text. ***Verify***: check:missing',
+    '- FR-1.1 Text. <b>Verify</b>: check:missing',
+    '- FR-1.1 Text. Verify： check:missing',
+    '- FR-1.1 Text. Ver​ify: check:missing',
+    '- FR-1.1 Text. Verify&colon; check:missing',
   ]) {
     const parsed = parseSpec(`### FR-1 One\n${line}\n`);
     assert.deepEqual(

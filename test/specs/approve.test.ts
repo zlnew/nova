@@ -128,6 +128,7 @@ test('FR-102.2 an approval shows the diff from the previously approved version',
     assert.equal(facts['path'], SPEC_PATH);
     assert.equal(facts['new_digest'], sha256Hex(V2));
     assert.equal(facts['previous_digest'], sha256Hex(V1));
+    assert.ok(!('no_test' in facts), 'a spec where every criterion has a pointer carries no notice');
 
     const diff = String(facts['diff']);
     assert.match(diff, new RegExp(`^--- ${SPEC_PATH} \\(approved ${sha256Hex(V1).slice(0, 8)}\\)$`, 'm'));
