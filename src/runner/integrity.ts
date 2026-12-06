@@ -265,27 +265,110 @@ function collapsed(text: string): string {
   return text.trim().replace(/\s+/g, ' ');
 }
 
-/** One line with its block and line comments taken out, and whether a block is still open. */
-function codeWithoutSlashStar(line: string, open: boolean): { code: string; open: boolean } {
+/** What a slash-and-star scan carries from one line to the next. */
+interface SlashStarState {
+  /** A block comment opened above and has not closed. */
+  readonly block: boolean;
+  /** A template literal opened above and has not closed. */
+  readonly template: boolean;
+  /** The last few characters of code written so far, so a slash can tell a regex from a division. */
+  readonly tail: string;
+}
+
+/** The scan of a file that starts before its first line. */
+const INITIAL_SLASH_STAR: SlashStarState = { block: false, template: false, tail: '' };
+
+/** The characters a slash may follow when an expression starts there, so the slash opens a regex. */
+const BEFORE_EXPRESSION = '(,=:!&|?{};';
+
+/** How much of the code before a slash is looked at, which is enough for a keyword like `return`. */
+const TAIL_CHARS = 8;
+
+/** The last few characters of the code written so far, with the whitespace taken out. */
+function tailAfter(tail: string, text: string): string {
+  return `${tail}${text.replace(/\s+/g, '')}`.slice(-TAIL_CHARS);
+}
+
+/**
+ * Whether the slash at hand opens a regex literal rather than dividing.
+ *
+ * A regex is a value, so what it holds — a pair of slashes in a URL, a star and a slash in a
+ * class — is not the start of a comment. A slash opens one where an expression may start: at
+ * the beginning of a statement, after an operator or an opening bracket, or after `return`.
+ */
+function beginsRegex(tail: string): boolean {
+  if (tail === '') return true;
+  const last = tail[tail.length - 1] as string;
+  return BEFORE_EXPRESSION.includes(last) || /\breturn$/.test(tail);
+}
+
+/** The index of the slash that closes the regex opened at `at`, or -1 when it closes on no line. */
+function regexEnd(line: string, at: number): number {
+  let inClass = false;
+  for (let index = at + 1; index < line.length; index += 1) {
+    const character = line[index] as string;
+    if (character === '\\') {
+      index += 1;
+      continue;
+    }
+    if (inClass) {
+      if (character === ']') inClass = false;
+      continue;
+    }
+    if (character === '[') {
+      inClass = true;
+      continue;
+    }
+    if (character === '/') return index;
+  }
+  return -1;
+}
+
+/**
+ * One line with its comments taken out, and what the next line inherits.
+ *
+ * A block comment runs across lines, and so does a template literal; the template is a value,
+ * so what it holds is kept as code and a slash in it opens no comment. A regex literal is
+ * skipped whole where an expression may start, so a star and a slash inside a class, or a pair
+ * of slashes in a URL, is not the end of the line.
+ */
+function codeWithoutSlashStar(line: string, state: SlashStarState): { code: string; state: SlashStarState } {
   let code = '';
+  let block = state.block;
+  let template = state.template;
   let quote: string | null = null;
-  let inside = open;
+  let tail = state.tail;
+  const write = (text: string): void => {
+    code += text;
+    tail = tailAfter(tail, text);
+  };
+
   for (let at = 0; at < line.length; at += 1) {
     const character = line[at] as string;
     const pair = line.slice(at, at + 2);
-    if (inside) {
+    if (block) {
       if (pair === '*/') {
-        inside = false;
+        block = false;
         at += 1;
       }
       continue;
     }
+    if (template) {
+      if (character === '\\') {
+        write(line.slice(at, at + 2));
+        at += 1;
+        continue;
+      }
+      if (character === '`') template = false;
+      write(character);
+      continue;
+    }
     if (quote !== null) {
-      code += character;
+      write(character);
       if (character === '\\') {
         const escaped = line[at + 1];
         if (escaped !== undefined) {
-          code += escaped;
+          write(escaped);
           at += 1;
         }
       } else if (character === quote) {
@@ -293,20 +376,35 @@ function codeWithoutSlashStar(line: string, open: boolean): { code: string; open
       }
       continue;
     }
-    if (character === '"' || character === "'" || character === '`') {
+    if (character === '"' || character === "'") {
       quote = character;
-      code += character;
+      write(character);
+      continue;
+    }
+    if (character === '`') {
+      template = true;
+      write(character);
       continue;
     }
     if (pair === '/*') {
-      inside = true;
+      block = true;
       at += 1;
       continue;
     }
     if (pair === '//') break;
-    code += character;
+    if (character === '/' && beginsRegex(tail)) {
+      const end = regexEnd(line, at);
+      // A regex that does not close on its line is not a value this gate can tell from a
+      // division, and the rest of the line is left as it is written.
+      if (end > at) {
+        write(line.slice(at, end + 1));
+        at = end;
+        continue;
+      }
+    }
+    write(character);
   }
-  return { code, open: inside };
+  return { code, state: { block, template, tail } };
 }
 
 /**
@@ -379,10 +477,10 @@ function codeWithoutTripleQuote(line: string, open: string | null): { code: stri
 function codeLinesOf(text: string, block: BlockComment): string[] {
   const lines = text.split('\n');
   if (block === 'slash-star') {
-    let open = false;
+    let state = INITIAL_SLASH_STAR;
     return lines.map((line) => {
-      const read = codeWithoutSlashStar(line, open);
-      open = read.open;
+      const read = codeWithoutSlashStar(line, state);
+      state = read.state;
       return read.code;
     });
   }

@@ -357,3 +357,102 @@ test('FR-405.1 an assertion left only inside a comment is removed, and a marker 
     f.dispose();
   }
 });
+
+const TEMPLATED = `import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+test('globs', () => {
+  const glob = \`a
+a note beside src/*.ts
+\`;
+  assert.equal(glob.length, 2);
+  assert.equal(glob.trim(), 'a');
+});
+`;
+
+const NOTED = `import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+test('notes', () => {
+  const note = \`a
+b // not a comment
+c\`;
+  assert.equal(note.length, 11);
+});
+`;
+
+const REGEXED = `import { test } from 'node:test';
+import { expect } from 'vitest';
+import assert from 'node:assert/strict';
+
+test('regex', () => {
+  const path = 'a';
+  expect(path).toMatch(/[/*]/);
+  expect(path).toMatch(/^https?:\\/\\//);
+  assert.equal(path, 'a');
+});
+`;
+
+test('FR-405.1 a template literal that names a path is not a comment', async () => {
+  const f = fixture();
+  try {
+    const base = baseWith(f, { 'test/glob.test.ts': TEMPLATED });
+
+    // The line the template holds names a glob; the lines after the template are still code.
+    const edited = commitChange(f, 'feature/template', base, 'change the assertion after it', (seed) => {
+      write(seed, 'test/glob.test.ts', TEMPLATED.replace("assert.equal(glob.trim(), 'a');", "assert.equal(glob.trim(), 'b');"));
+    });
+    const changed = await integrity(f, edited, base);
+    assert.equal(changed.result, 'FAIL');
+    assert.deepEqual(pairs(changed), [['test/glob.test.ts', 'assertion_removed']]);
+    assert.deepEqual(lines(changed), [[9, 'assertion_removed']]);
+
+    const kept = commitChange(f, 'feature/kept', base, 'add a note', (seed) => {
+      write(seed, 'test/glob.test.ts', `${TEMPLATED}\n// a note\n`);
+    });
+    assert.deepEqual((await integrity(f, kept, base)).findings, []);
+
+    // A pair of slashes inside a template is template text too, and the code after it is code.
+    const notedBase = baseWith(f, { 'test/note.test.ts': NOTED });
+    const noted = commitChange(f, 'feature/noted', notedBase, 'change the length', (seed) => {
+      write(seed, 'test/note.test.ts', NOTED.replace('note.length, 11', 'note.length, 12'));
+    });
+    const after = await integrity(f, noted, notedBase);
+    assert.equal(after.result, 'FAIL');
+    assert.deepEqual(lines(after), [[8, 'assertion_removed']]);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-405.1 a regex literal is code, not a comment', async () => {
+  const f = fixture();
+  try {
+    const base = baseWith(f, { 'test/regex.test.ts': REGEXED });
+
+    // A slash inside a class of a regex opens no comment, and neither does the pair in a URL.
+    const reworded = commitChange(f, 'feature/regex', base, 'change the regex', (seed) => {
+      write(seed, 'test/regex.test.ts', REGEXED.replace('toMatch(/[/*]/)', 'toMatch(/[/]/)'));
+    });
+    const changed = await integrity(f, reworded, base);
+    assert.equal(changed.result, 'FAIL');
+    assert.deepEqual(pairs(changed), [['test/regex.test.ts', 'assertion_removed']]);
+    assert.deepEqual(lines(changed), [[7, 'assertion_removed']]);
+
+    // The lines after a regex are still code, and the claim each makes is still judged.
+    const later = commitChange(f, 'feature/later', base, 'change the assertion after them', (seed) => {
+      write(seed, 'test/regex.test.ts', REGEXED.replace("assert.equal(path, 'a');", "assert.equal(path, 'b');"));
+    });
+    const after = await integrity(f, later, base);
+    assert.equal(after.result, 'FAIL');
+    assert.deepEqual(pairs(after), [['test/regex.test.ts', 'assertion_removed']]);
+    assert.deepEqual(lines(after), [[9, 'assertion_removed']]);
+
+    const kept = commitChange(f, 'feature/kept', base, 'add a note', (seed) => {
+      write(seed, 'test/regex.test.ts', `${REGEXED}\n// a note\n`);
+    });
+    assert.deepEqual((await integrity(f, kept, base)).findings, []);
+  } finally {
+    f.dispose();
+  }
+});
