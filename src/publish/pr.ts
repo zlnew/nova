@@ -63,9 +63,13 @@ export async function ensurePull(request: EnsurePullRequest): Promise<EnsurePull
   let held = found?.body ?? '';
 
   // The lookup took a while, and a cancel that arrived during it leaves this step nothing to do:
-  // the pull request is not opened, and one that was found is left to the step that closes it.
+  // the pull request is not opened. One that was found is named by the row first, because the
+  // cancel cycle closes the pull requests its rows name.
   const gone = request.stillLive?.() ?? null;
-  if (gone !== null) return { ok: false, gone };
+  if (gone !== null) {
+    if (found !== null) recordNumber(request.db, request.pr.id, found.number);
+    return { ok: false, gone };
+  }
 
   if (found === null) {
     const opened = await request.api.createPull({

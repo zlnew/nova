@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import type { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import type { GitHubApi, PullPayload } from '../../src/publish/client.ts';
+import { ensurePull } from '../../src/publish/pr.ts';
 import { closeCancelledPullRequests, publishOutcome, publishSubmission, publishVerifying } from '../../src/publish/publish.ts';
 import { claimTask } from '../../src/tasks/leases.ts';
 import { TASK_CANCEL_KIND } from '../../src/tasks/names.ts';
@@ -270,6 +272,69 @@ test('FR-202.3 a cancel that lands while the submission is being disclosed close
       box.fake.requests.filter((request) => request.method === 'POST' && request.path.includes('/statuses/')).length,
       1,
       'the status that was already on its way is the only one',
+    );
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-202.3 a pull request found while the task is cancelled is still named by its row, so the cancel cycle closes it', async () => {
+  const box = await publishBox();
+  try {
+    const work = await box.work();
+    const existing: PullPayload = {
+      number: 9,
+      state: 'open',
+      title: 'found',
+      body: 'found',
+      merged: false,
+      merge_commit_sha: null,
+      head: { ref: work.task.source, sha: work.commit },
+      base: { ref: 'main', sha: box.box.main },
+    };
+    const die = (): Promise<never> => Promise.reject(new Error('not asked'));
+    const api: GitHubApi = {
+      account: 'octocat',
+      listPulls: () => Promise.resolve({ ok: true, notModified: false, status: 200, body: [existing], etag: null }),
+      createPull: die,
+      getPull: die,
+      patchPull: die,
+      postStatus: die,
+      listStatuses: die,
+    };
+    const result = await ensurePull({
+      db: box.db,
+      api,
+      pr: work.claimed.pr,
+      body: 'b',
+      section: 's',
+      title: 't',
+      stillLive: () => 'the task was cancelled',
+    });
+    assert.equal(result.ok, false);
+    const row = box.db.prepare('SELECT number FROM managed_prs WHERE id = ?').get(work.claimed.pr.id) as Record<string, unknown>;
+    assert.equal(row['number'], 9, 'the pull request that was found is the one the cancel cycle closes');
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-202.3 a cancel that lands while the pull request is being recorded closes it before any status is posted', async () => {
+  const box = await publishBox();
+  try {
+    const work = await box.work();
+    const db = onStatement(box.db, (sql) => sql.includes('UPDATE managed_prs SET number'), () => box.box.decide(TASK_CANCEL_KIND, work.task.key));
+
+    const published = await publishSubmission(box.deps({ db }), work.claimed);
+    assert.equal(published.kind, 'skipped', JSON.stringify(published));
+    const pull = box.repo.pulls[0];
+    assert.ok(pull !== undefined, 'the pull request was opened before the cancel landed');
+    assert.equal(pull.state, 'closed');
+    assert.equal(pull.merged, false);
+    assert.equal(
+      box.fake.requests.filter((request) => request.method === 'POST' && request.path.includes('/statuses/')).length,
+      0,
+      'no status was posted for the cancelled task',
     );
   } finally {
     await box.close();
