@@ -241,6 +241,16 @@ function note(deps: PublishDeps, event: string, detail: Record<string, unknown>)
 }
 
 /**
+ * The line a step writes when the pull request it found belongs to another live task as well.
+ *
+ * The number is recorded and the status is posted on this task's own head; the title and the text
+ * of the pull request are the other task's, and are left as they are.
+ */
+function noteShared(deps: PublishDeps, repoId: string, number: number, branch: string, key: string): void {
+  note(deps, 'pr.shared', { repo: repoId, number, branch, task: key });
+}
+
+/**
  * The pull request a step is about as the store holds it now, or why the step has nothing to do.
  *
  * The owner's cancel moves a task and its pull request without waiting for a step already in
@@ -338,6 +348,7 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
     stillLive: () => gone(deps, subject),
   });
   if (!ensured.ok) return notEnsured(ensured);
+  if (ensured.shared) noteShared(deps, repo.id, ensured.number, pr.source, task.key);
 
   // A cancel that landed while the pull request was being opened leaves it opened: it is closed
   // by the same step the cancel cycle uses, and no status is posted for it.
@@ -444,6 +455,7 @@ async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishO
     title: pullTitle(task.key, task.objective),
   });
   if (!ensured.ok) return notEnsured(ensured);
+  if (ensured.shared) noteShared(deps, repo.id, ensured.number, pr.source, task.key);
 
   const status = await postVerifyStatus({
     db: deps.db,

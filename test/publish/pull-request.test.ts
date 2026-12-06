@@ -4,6 +4,7 @@ import { bareClonePath } from '../../src/runner/paths.ts';
 import { NOVA_START } from '../../src/publish/body.ts';
 import { publishOutcome, publishSubmission } from '../../src/publish/publish.ts';
 import { pushCommit } from '../../src/publish/push.ts';
+import type { ServiceLogEntry } from '../../src/service/log.ts';
 import { publishBox, type PublishBox, type SubmittedWork } from './helpers.ts';
 
 /** The pull request the fake GitHub holds for one branch and target. */
@@ -109,6 +110,50 @@ test('FR-602.1 after a run the marked section carries the gate results and nothi
     assert.match(body, /allowed-paths: PASS/);
     assert.match(body, /checks \(unit\): PASS/);
     assert.ok(body.endsWith('<!-- /nova -->\n'));
+  } finally {
+    await box.close();
+  }
+});
+
+test('a second task on a shared branch keeps the pull request text the first task wrote', async () => {
+  const box = await publishBox();
+  try {
+    const first = await box.box.create({ source: 'feature/shared', objective: 'task A' });
+    const second = await box.box.create({ source: 'feature/shared', objective: 'task B' });
+    const logged: ServiceLogEntry[] = [];
+    const deps = box.deps({ log: { path: '', write: (entry) => logged.push(entry), close: () => undefined } });
+
+    const one = await box.work({ task: first });
+    assert.equal((await publishSubmission(deps, one.claimed)).kind, 'published');
+    const opened = box.repo.pulls.filter((pull) => pull.head_ref === 'feature/shared');
+    assert.equal(opened.length, 1);
+    const shared = opened[0];
+    assert.ok(shared !== undefined);
+    const title = shared.title;
+    const body = shared.body;
+
+    // The second task's commit descends from what the branch holds, so it is pushed; the pull
+    // request it finds is the one the first task opened and is being verified on.
+    const two = await box.work({ task: second });
+    const published = await publishSubmission(deps, two.claimed);
+    assert.equal(published.kind, 'published', JSON.stringify(published));
+
+    const after = box.repo.pulls.filter((pull) => pull.head_ref === 'feature/shared');
+    assert.equal(after.length, 1, 'one pull request for the shared branch');
+    assert.equal(after[0]?.title, title, "the first task's title stays");
+    assert.equal(after[0]?.body, body, "the first task's body stays");
+    assert.equal(shared.number, published.kind === 'published' ? published.number : null, 'the second task records the same number');
+
+    // The second task still says what it is doing, on its own head.
+    const statuses = box.repo.statuses.get(two.commit) ?? [];
+    assert.ok(
+      statuses.some((status) => status.context === 'nova/verify'),
+      `no status on the second head: ${JSON.stringify(statuses)}`,
+    );
+    assert.ok(
+      logged.some((entry) => entry['event'] === 'pr.shared'),
+      `no line saying the pull request is shared: ${JSON.stringify(logged.map((entry) => entry['event']))}`,
+    );
   } finally {
     await box.close();
   }
