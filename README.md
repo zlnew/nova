@@ -328,16 +328,16 @@ no replacement ref, no graft, no commit-graph, no multi-pack-index — so a writ
 between the reset and the call changes nothing either.
 
 What a run checks out is proved before it is checked out: its commits, and the files of the
-head's, the target's and their common ancestor's trees, are read back and hashed to the id each
-is stored under. Files only older history holds are never read by a run, so they are not
-proved. A file a check wrote
-under another object's name is removed and fetched again; one the remote no longer holds fails
-the run by its id, so nothing is judged on content that was not submitted. That proof covers the
+head's, the target's and every common ancestor's trees (a history where each side merged the
+other has several), are read back and hashed to the id each is stored under. Files only older
+history holds are never read by a run, so they are not proved. A file a check wrote under
+another object's name is removed and fetched again; one the remote no longer holds fails the
+run by its id, so nothing is judged on content that was not submitted. That proof covers the
 objects of a run, not the clone: a check runs as your user and can still damage it (an emptied
 object costs a refetch, a corrupted pack is not repaired), and a read of a merge result made
 outside a run is a plain git read that trusts the object it finds. Isolation between runs is a
-later layer. The calls that reach `origin` are the owner's: they use your SSH or credential
-setup with every prompt turned off.
+later layer. The calls that reach `origin`, the refetch included, are the owner's: they use
+your SSH or credential setup with every prompt turned off.
 
 ## Submission and evidence
 

@@ -23,6 +23,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { refetchClone } from './clone.ts';
 import { GIT_HARDENED_ARGS, GIT_TIMEOUT_MS, gitCause, localGitEnv, runGit } from './git.ts';
 import { removeTree } from './cleanup.ts';
 import type { CommandResult } from '../process/command.ts';
@@ -46,6 +47,11 @@ export interface CheckoutOptions {
   readonly worktree: string;
   readonly head: string;
   readonly targetTip: string;
+  /**
+   * The owner's own working copy, whose access a repair fetch uses. Absent, the repair fetches
+   * with the clone's own `origin` and nothing of the owner's setup.
+   */
+  readonly localPath?: string | undefined;
   readonly env: NodeJS.ProcessEnv;
   readonly signal?: AbortSignal | undefined;
   readonly timeoutMs?: number | undefined;
@@ -160,12 +166,21 @@ async function proveObjects(options: CheckoutOptions): Promise<string | null> {
   for (const id of first.ids) removeLooseObject(options.clone, id);
   // A fetch that negotiates sends nothing for a ref the clone already has, which is why the
   // repair would find nothing: `--refetch` asks for the objects of every ref again.
-  const fetched = await runGit(['fetch', '--refetch', '--quiet', 'origin'], {
-    cwd: options.clone,
-    env: localGitEnv(options.env),
-    timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
-    ...(options.signal === undefined ? {} : { signal: options.signal }),
-  });
+  const fetched =
+    options.localPath === undefined
+      ? await runGit(['fetch', '--refetch', '--quiet', 'origin'], {
+          cwd: options.clone,
+          env: localGitEnv(options.env),
+          timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+        })
+      : await refetchClone({
+          clone: options.clone,
+          localPath: options.localPath,
+          env: options.env,
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+          ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+        });
   if (fetched.failure !== null || fetched.code !== 0) {
     return `the object ${first.ids[0] ?? ''} of the commits does not hash to its id, and the clone could not fetch it again: ${gitCause(fetched)}`;
   }
@@ -206,9 +221,9 @@ async function unprovenObjects(options: CheckoutOptions): Promise<Unproven> {
   if (commits.failure !== null || commits.code !== 0) {
     return { ids: [], failure: `the commits of the run could not be listed: ${gitCause(commits)}` };
   }
-  const ancestor = await runGit(['merge-base', options.head, options.targetTip], call);
-  const roots = [options.head, options.targetTip];
-  if (ancestor.failure === null && ancestor.code === 0 && ancestor.stdout.trim() !== '') roots.push(ancestor.stdout.trim());
+  const bases = await mergeBases(call, options.head, options.targetTip);
+  if (typeof bases === 'string') return { ids: [], failure: bases };
+  const roots = [options.head, options.targetTip, ...bases];
   const trees = await runGit(
     ['rev-list', '--objects', '--no-walk', '--missing=print', '--no-object-names', ...roots],
     listing,
@@ -233,6 +248,56 @@ async function unprovenObjects(options: CheckoutOptions): Promise<Unproven> {
   return { ids: [...absent, ...proven.ids], failure: null };
 }
 
+/** The most common ancestors one run's proof follows before it gives up on a tangled history. */
+const MAX_BASES = 64;
+
+/** The ancestor lookups made for them, so a tangled history ends the proof rather than the day. */
+const MAX_BASE_CALLS = 512;
+
+/**
+ * Every commit whose files a merge of `left` and `right` can read as a base, or why they cannot
+ * be listed.
+ *
+ * A history where each side merged the other has more than one merge base, and the merge builds a
+ * virtual ancestor out of them by merging them in turn, which reads the bases of those as well.
+ * So the commits to prove are the closure of the common ancestors of every pair, not the one
+ * `git merge-base` would print. A history with no common ancestor is not a failure: its answer
+ * is the empty list.
+ */
+async function mergeBases(
+  call: { readonly cwd: string; readonly env: NodeJS.ProcessEnv; readonly timeoutMs: number; readonly signal?: AbortSignal },
+  left: string,
+  right: string,
+): Promise<readonly string[] | string> {
+  const found = new Set<string>();
+  const pending: Array<readonly [string, string]> = [[left, right]];
+  let asked = 0;
+  while (pending.length > 0) {
+    asked += 1;
+    if (asked > MAX_BASE_CALLS) {
+      return 'the common ancestors of the head and the target tip need too many lookups to prove';
+    }
+    const pair = pending.shift();
+    if (pair === undefined) break;
+    const answered = await runGit(['merge-base', '--all', pair[0], pair[1]], call);
+    const none = answered.failure === null && answered.code === 1 && answered.stdout.trim() === '';
+    if (!none && (answered.failure !== null || answered.code !== 0)) {
+      return `the common ancestors of the head and the target tip could not be listed: ${gitCause(answered)}`;
+    }
+    const ids = answered.stdout.split('\n').map((line) => line.trim()).filter((line) => line !== '');
+    for (const id of ids) {
+      if (found.has(id)) continue;
+      if (found.size >= MAX_BASES) {
+        return `the head and the target tip have more than ${String(MAX_BASES)} common ancestors, which is too tangled a history to prove`;
+      }
+      // A new base is read together with every base already found, and with both tips.
+      for (const other of [...found, left, right]) pending.push([id, other]);
+      found.add(id);
+    }
+  }
+  return [...found];
+}
+
 /**
  * Reads every one of `ids` back and answers the ones whose content is not the id's own.
  *
@@ -255,6 +320,7 @@ function proveIds(options: CheckoutOptions, algorithm: 'sha1' | 'sha256', ids: r
     });
 
     const bad: string[] = [];
+    let answered = 0;
     let buffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
     let pending: { readonly id: string; readonly hash: ReturnType<typeof createHash>; remaining: number; eol: boolean } | null =
       null;
@@ -294,6 +360,7 @@ function proveIds(options: CheckoutOptions, algorithm: 'sha1' | 'sha256', ids: r
           if (newline === -1) return;
           const header = buffer.subarray(0, newline).toString('latin1');
           buffer = buffer.subarray(newline + 1);
+          answered += 1;
           const [id = '', type = '', sizeText = ''] = header.split(' ');
           const size = Number(sizeText);
           if (type === '' || type === 'missing' || type === 'ambiguous' || !Number.isInteger(size) || size < 0) {
@@ -352,6 +419,11 @@ function proveIds(options: CheckoutOptions, algorithm: 'sha1' | 'sha256', ids: r
       if (code !== 0 && bad.length === 0) {
         const first = complaint.split('\n').map((line) => line.trim()).find((line) => line !== '');
         stop(`the objects could not be read: ${first ?? `git exited ${String(code)}`}`);
+        return;
+      }
+      if (answered !== ids.length) {
+        // A git that exited early proved only the objects it answered about.
+        stop(`the objects could not be read: git answered about ${String(answered)} of ${String(ids.length)}`);
         return;
       }
       settle(null);

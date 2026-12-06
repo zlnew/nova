@@ -127,3 +127,41 @@ test('an object that cannot be repaired fails the run with its id, and no check 
     f.dispose();
   }
 });
+
+test('an object only a second merge base holds is proved too, so a forgery there cannot change a merge', async () => {
+  const f = fixture();
+  try {
+    const seed = join(f.root, 'seed');
+    const b0 = f.commit('base0', 'main', { 'f.txt': 'Y\n' }, 'base');
+    const a1 = f.commit('a', b0, { 'other.txt': 'o\n' }, 'a1');
+    const c1 = f.commit('c', b0, { 'f.txt': 'X\n' }, 'c1');
+
+    // Each side merged the other's first commit, so the two have two common ancestors.
+    f.git(seed, ['checkout', '--quiet', '-B', 'feature/x', a1]);
+    f.git(seed, ['merge', '--quiet', '--no-ff', '-m', 'head takes c1', c1]);
+    writeFileSync(join(seed, 'f.txt'), 'HEAD\n');
+    f.git(seed, ['commit', '--quiet', '-am', 'head work']);
+    const head = f.git(seed, ['rev-parse', 'HEAD']).trim();
+    f.git(seed, ['checkout', '--quiet', '-B', 'tgt', c1]);
+    f.git(seed, ['merge', '--quiet', '--no-ff', '-m', 'target takes a1', a1]);
+    writeFileSync(join(seed, 'f.txt'), 'TARGET\n');
+    f.git(seed, ['commit', '--quiet', '-am', 'target work']);
+    const tip = f.git(seed, ['rev-parse', 'HEAD']).trim();
+    f.git(seed, ['push', '--quiet', 'origin', 'feature/x', 'tgt']);
+
+    const honest = await f.run({ head, targetTip: tip });
+    assert.equal(honest.failure, null);
+    assert.equal((honest.merge as { kind?: unknown } | null)?.kind, 'conflict', 'the two sides changed f.txt differently');
+
+    // The blob only c1 holds is read through the merge of the two bases. Forged, it makes the
+    // virtual ancestor say what the head says, and the conflict goes away.
+    const blob = f.git(f.bare(), ['rev-parse', `${c1}:f.txt`]).trim();
+    assert.equal(existsSync(loosePath(f, blob)), true, 'the object is in the clone as a loose file');
+    forge(f, blob, 'HEAD\n');
+
+    const again = await f.run({ head, targetTip: tip });
+    assert.equal((again.merge as { kind?: unknown } | null)?.kind, 'conflict', 'the merge reads the object the remote holds');
+  } finally {
+    f.dispose();
+  }
+});
