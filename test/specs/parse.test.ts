@@ -78,16 +78,19 @@ test('a file without a phase in its front matter is phase 1', () => {
   assert.equal(parsed.requirements[0]?.phase, 1);
 });
 
-test('an AC without a Verify pointer is a problem, named with its line', () => {
+test('FR-101.3 an AC with no Verify pointer, or an empty one, is read with no pointer', () => {
   const parsed = parseSpec(`### FR-101 First
 - FR-101.1 One with no pointer.
 - FR-101.2 Two with an empty one. Verify:
 `);
-  assert.equal(parsed.requirements[0]?.acs.length, 2);
-  assert.deepEqual(formatProblems(parsed.problems), [
-    'line 2: AC FR-101.1 has no Verify pointer',
-    'line 3: AC FR-101.2 has no Verify pointer',
-  ]);
+  assert.deepEqual(parsed.problems, []);
+  assert.deepEqual(
+    parsed.requirements[0]?.acs.map((ac) => [ac.id, ac.text, [...ac.verify]]),
+    [
+      ['FR-101.1', 'One with no pointer.', []],
+      ['FR-101.2', 'Two with an empty one.', []],
+    ],
+  );
 });
 
 test('a Verify pointer outside the allowed forms is a problem', () => {

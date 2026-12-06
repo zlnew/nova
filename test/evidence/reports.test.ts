@@ -279,3 +279,35 @@ test('FR-404.1 per-test results are written once, with the evidence they belong 
     box.close();
   }
 });
+
+test('FR-101.3 a criterion with no Verify pointer links no test, so it is shown as no test and fails no gate', async () => {
+  const box = taskSandbox();
+  try {
+    approveChecks(box);
+    // FR-101.6 writes no pointer at all; the criteria beside it still say how they are proven.
+    approveSpecText(box, SPEC.replace('- FR-101.5 The unit report SHALL cite its own test id. Verify: T-SPEC-7', '- FR-101.5 The unit report SHALL cite its own test id. Verify: T-SPEC-7\n- FR-101.6 A criterion with no pointer needs no test.'));
+    const started = await startedRun(box);
+    const check = checkWithTests(box, 'unit', 'PASS', [
+      { name: 'FR-101.6 a test that names it', outcome: 'passed' },
+      { name: 'FR-101.1 a test that links', outcome: 'passed' },
+    ]);
+    finish(box, started.claimed, runResult(started.claimed, { checks: [check] }));
+
+    assert.deepEqual(storedTests(box, started.claimed.run.id), [
+      // Its name is the criterion's id, but a criterion with no pointer is proven by no check,
+      // so nothing is said to cover it: coverage shows it as no test.
+      { name: 'FR-101.6 a test that names it', state: 'passed', acs: [] },
+      { name: 'FR-101.1 a test that links', state: 'passed', acs: ['FR-101.1'] },
+    ]);
+
+    const run = box.db.prepare('SELECT state, outcome FROM runs WHERE id = ?').get(started.claimed.run.id) as Record<string, unknown>;
+    assert.equal(run['outcome'], 'verified', 'a criterion no test proves is not a gate failure by itself');
+    const evidence = box.db.prepare('SELECT result FROM evidence WHERE run_id = ?').all(started.claimed.run.id);
+    assert.deepEqual(
+      evidence.map((entry) => entry['result']),
+      ['PASS'],
+    );
+  } finally {
+    box.close();
+  }
+});
