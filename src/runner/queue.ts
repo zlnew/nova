@@ -659,6 +659,15 @@ export interface RunPool {
 const IDLE_WAIT_MS = 1_000;
 
 /**
+ * The longest the disclosure after a run may spend waiting on GitHub.
+ *
+ * Its verdict is already written when it starts, so a step that gives up here loses nothing: the
+ * next cycle discloses what this one did not, every step being idempotent. The bound is what keeps
+ * a pause GitHub asked for from holding a worker slot for the length of the pause.
+ */
+export const AFTER_RUN_DEADLINE_MS = 20_000;
+
+/**
  * The workers that judge the queue.
  *
  * One worker per `--parallel`, each taking one run at a time and none of them blocking the
@@ -769,9 +778,17 @@ async function publishBeforeRun(options: RunPoolOptions, claimed: ClaimedRun, ab
  * A status that could not be posted is logged and never thrown: the run's verdict is already
  * written, and the next cycle tries the status again.
  */
-async function publishAfterRun(options: RunPoolOptions, subject: RunSubject, claimed: ClaimedRun): Promise<void> {
-  const deps = options.publish;
-  if (deps === undefined) return;
+async function publishAfterRun(options: RunPoolOptions, subject: RunSubject, claimed: ClaimedRun, abort: AbortSignal): Promise<void> {
+  const publish = options.publish;
+  if (publish === undefined) return;
+  // The step after a run is bounded like the one before it, and it ends when the pool does: a
+  // stop that arrives while GitHub is refusing must not wait out the refusals, and what this
+  // step did not get to is disclosed by the next cycle instead.
+  const deps = {
+    ...publish,
+    deadlineMs: AFTER_RUN_DEADLINE_MS,
+    signal: publish.signal === undefined ? abort : AbortSignal.any([publish.signal, abort]),
+  } satisfies PublishDeps;
   try {
     const settled = await publishOutcome(deps, subject);
     if (settled.kind === 'status' && settled.result.kind === 'failed') {
@@ -868,7 +885,7 @@ async function executeRun(
   }
 
   if (published !== null && (finished.kind === 'done' || finished.kind === 'blocked')) {
-    await publishAfterRun(options, published, claimed);
+    await publishAfterRun(options, published, claimed, abort);
   }
 
   if (result.cleaned === false) {

@@ -90,7 +90,7 @@ test('F4 a second task on the source branch of a live task does not overwrite it
   }
 });
 
-test('F5 a service told to stop while GitHub is refusing stops within seconds, not after the retry ladder', on, async () => {
+test('F5 a service told to stop while GitHub is refusing stops within seconds, not after the retry ladder', async () => {
   const r = await m2Rig({ gated: true, parallel: 1 });
   try {
     const { commit } = await r.work(r.fixture.taskKey);
@@ -110,7 +110,7 @@ test('F5 a service told to stop while GitHub is refusing stops within seconds, n
   }
 });
 
-test('F6 a cancel that lands while the submission step is in flight leaves no pull request and no status behind', on, async () => {
+test('F6 a cancel that lands while the submission step is in flight leaves no pull request and no status behind', async () => {
   const r = await m2Rig();
   try {
     const key = r.fixture.taskKey;
