@@ -139,6 +139,38 @@ test('FR-601.1 a branch nova did not create is never force-pushed: the push fail
   }
 });
 
+test('FR-601.1 a branch nova made once, deleted and made again by somebody else, is never force-pushed', async () => {
+  const box = await publishBox();
+  try {
+    const first = await box.box.create({ source: 'feature/recreated' });
+    const one = await box.work({ task: first });
+    assert.deepEqual(await pushOf(box, one), { kind: 'pushed', created: true, forced: false });
+
+    // The branch goes away, and a person makes it again with work that is not nova's: the row
+    // that says nova created it is still there, and it is no longer the whole truth.
+    box.git(['push', '--quiet', 'origin', '--delete', 'feature/recreated']);
+    box.git(['checkout', '--quiet', '-B', 'feature/recreated', 'main']);
+    box.box.write('theirs.txt', 'their work\n');
+    box.git(['add', '-A']);
+    box.git(['-c', 'user.name=Them', '-c', 'user.email=them@example.test', 'commit', '--quiet', '--message', 'theirs']);
+    const theirs = box.git(['rev-parse', 'HEAD']);
+    box.git(['push', '--quiet', 'origin', 'feature/recreated']);
+    box.git(['checkout', '--quiet', 'main']);
+
+    const second = await box.box.create({ source: 'feature/recreated' });
+    const two = await box.work({ task: second, from: 'target' });
+    const outcome = await pushOf(box, two);
+    assert.equal(outcome.kind, 'failed', JSON.stringify(outcome));
+    assert.match(outcome.kind === 'failed' ? outcome.cause : '', /a commit nova did not push/);
+    assert.equal(remoteTip(box, 'feature/recreated'), theirs, 'their commit is still what the branch holds');
+
+    const rows = box.db.prepare('SELECT state FROM pushes ORDER BY rowid').all() as Array<Record<string, unknown>>;
+    assert.equal(rows.at(-1)?.['state'], 'failed');
+  } finally {
+    await box.close();
+  }
+});
+
 test('FR-601.1 the remote tip is read before a push, so a lease knows what it is protecting', async () => {
   const box = await publishBox();
   try {

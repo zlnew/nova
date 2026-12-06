@@ -5,11 +5,11 @@
  * SSH command, no prompt, no askpass — so nothing here needs an identity of its own (FR-702.4).
  * A plain push is what a fast-forward needs, and it is what Nova tries first.
  *
- * A force-push is the one thing that can lose somebody's work, so it is allowed only where Nova
- * is the one who made the branch: a `pushes` row records that the branch did not exist before
- * Nova's push, and only then is a rewritten head pushed again — and even then with a lease, so
- * the push lands only if the branch still holds what Nova last saw. A branch somebody else made
- * is reported instead, never forced.
+ * A force-push is the one thing that can lose somebody's work, so it is allowed only where the
+ * head the branch holds now is one nova pushed there: a `pushes` row records the commit, and a
+ * rewritten head replaces it only with a lease, so the push lands only if the branch still holds
+ * what nova last pushed. A branch holding somebody else's commit is reported instead, never
+ * forced — even when nova is the one that made that branch once.
  *
  * Every attempt is a row: an `intent` before git runs, and `done` or `failed` after. That is how
  * a later reader knows which commits of a branch are Nova's own work and which are not (A§9), and
@@ -115,6 +115,19 @@ function createdBefore(db: DatabaseSync, repoId: string, branch: string): boolea
   return Number(row?.['created'] ?? 0) === 1;
 }
 
+/**
+ * True when a done `pushes` row says Nova itself pushed this commit to this branch.
+ *
+ * This, and not the branch's history, is what allows a rewritten head: a branch Nova once made
+ * can be deleted and made again by somebody else, and their commit is theirs to keep.
+ */
+function pushedBefore(db: DatabaseSync, repoId: string, branch: string, sha: string): boolean {
+  const row = db
+    .prepare(`SELECT 1 AS found FROM pushes WHERE repo_id = ? AND branch = ? AND sha = ? AND state = 'done' LIMIT 1`)
+    .get(repoId, branch, sha) as Record<string, unknown> | undefined;
+  return row !== undefined;
+}
+
 async function push(
   deps: PushRequest & { readonly branch: string; readonly commit: string; readonly lease: string | null },
 ): Promise<Attempt> {
@@ -173,6 +186,9 @@ export async function pushCommit(request: PushRequest): Promise<PushOutcome> {
   if (!remote.ok) return { kind: 'failed', cause: remote.cause };
   const tip = remote.tip;
   const created = createdBefore(request.db, request.repoId, branch) || tip === null;
+  // The head the branch holds now has to be one nova put there: a rewrite replaces only what
+  // nova wrote, whatever the branch's own history says.
+  const own = tip !== null && pushedBefore(request.db, request.repoId, branch, tip);
   const id = ulid(request.now.getTime());
   record(request.db, { id, repoId: request.repoId, branch, commit, created, now: request.now });
 
@@ -182,11 +198,13 @@ export async function pushCommit(request: PushRequest): Promise<PushOutcome> {
     return { kind: 'pushed', created, forced: false };
   }
 
-  if (!created) {
+  if (!created || !own) {
     settle(request.db, id, 'failed');
     return {
       kind: 'failed',
-      cause: `${branch} was not created by nova and the push was refused: ${direct.cause}`,
+      cause: created
+        ? `${branch} holds a commit nova did not push and the push was refused: ${direct.cause}`
+        : `${branch} was not created by nova and the push was refused: ${direct.cause}`,
     };
   }
   if (tip === null) {
@@ -194,8 +212,9 @@ export async function pushCommit(request: PushRequest): Promise<PushOutcome> {
     return { kind: 'failed', cause: `the push of ${commit} to ${branch} was refused: ${direct.cause}` };
   }
 
-  // The branch is Nova's own, so a rewritten head may replace it — but only while it still holds
-  // the commit Nova saw: the lease is what keeps somebody else's push from being lost.
+  // The branch holds the commit nova last pushed to it, so a rewritten head may replace it — but
+  // only while it still holds that commit: the lease is what keeps somebody else's push from
+  // being lost.
   const forced = await push({ ...request, branch, commit, lease: tip });
   if (forced.ok) {
     settle(request.db, id, 'done');
