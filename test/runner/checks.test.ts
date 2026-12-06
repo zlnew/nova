@@ -491,3 +491,32 @@ test('a report cut short keeps the tests it named and records why it stopped', a
     f.dispose();
   }
 });
+
+test('a declared value straddling the name bound is masked before the name is cut', async () => {
+  const f = fixture();
+  try {
+    const head = f.commit('feature/x', 'main', { 'file.txt': 'x\n' }, 'feature work');
+    const tip = f.commit('main', 'main', { 'other.txt': 'y\n' }, 'target work');
+    // The value sits where the stored name is cut, so a name cut before masking would leak a
+    // prefix of it.
+    const command = [
+      '{',
+      `  printf '%s' '<testsuite name="s"><testcase name="${'a'.repeat(379)}'`,
+      `  printf '%s' "$GH_TOKEN"`,
+      `  printf '%s' '${'b'.repeat(2000)}"/></testsuite>'`,
+      '} > "$NOVA_REPORT"',
+    ].join('\n');
+    const result = await f.run({
+      head,
+      targetTip: tip,
+      checks: [check('unit', command, { report: 'junit', env: ['GH_TOKEN'] })],
+    });
+
+    const name = result.checks[0]?.tests?.tests[0]?.name ?? '';
+    assert.ok(name.length <= 400, `the name is ${String(name.length)} characters`);
+    assert.equal(name.includes(PLANTED_TOKEN.slice(0, 7)), false, 'no prefix of the value is stored');
+    assert.match(name, /\*\*\*/);
+  } finally {
+    f.dispose();
+  }
+});

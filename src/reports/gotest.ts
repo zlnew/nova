@@ -15,9 +15,9 @@
  * joined by ` > `. A `Test` field keeps the `/` and `_` of a subtest exactly as Go wrote them.
  */
 import {
-  clampedName,
   MAX_REPORT_BYTES,
   MAX_TESTS,
+  rawName,
   type ParsedTests,
   type ReportedOutcome,
   type ReportedTest,
@@ -99,7 +99,7 @@ export function parseGoTestJson(bytes: Buffer): ParsedTests {
       // A package that did not build decides nothing about a test, and it is worth naming.
       if (text(event.Action) === 'fail' && text(event.FailedBuild) !== null) {
         const failed = text(event.FailedBuild) as string;
-        if (!failedPackages.includes(failed)) failedPackages.push(clampedName(failed));
+        if (!failedPackages.includes(failed)) failedPackages.push(rawName(failed).name);
       }
       continue;
     }
@@ -116,7 +116,8 @@ export function parseGoTestJson(bytes: Buffer): ParsedTests {
       }
       at.set(key, tests.length);
       pending.add(key);
-      tests.push({ name: clampedName(pkg === null ? name : `${pkg} > ${name}`), outcome: 'skipped' });
+      const kept = rawName(pkg === null ? name : `${pkg} > ${name}`);
+      tests.push({ name: kept.name, outcome: 'skipped', truncated: kept.truncated });
       continue;
     }
 
@@ -128,12 +129,13 @@ export function parseGoTestJson(bytes: Buffer): ParsedTests {
         continue;
       }
       at.set(key, tests.length);
-      tests.push({ name: clampedName(pkg === null ? name : `${pkg} > ${name}`), outcome });
+      const named = rawName(pkg === null ? name : `${pkg} > ${name}`);
+      tests.push({ name: named.name, outcome, truncated: named.truncated });
       continue;
     }
     pending.delete(key);
     const kept = tests[index] as ReportedTest;
-    tests[index] = { name: kept.name, outcome };
+    tests[index] = { name: kept.name, outcome, truncated: kept.truncated === true };
   }
 
   const problems: string[] = [];

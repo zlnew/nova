@@ -22,6 +22,7 @@ import {
   MAX_DEPTH,
   MAX_REPORT_BYTES,
   MAX_TESTS,
+  rawName,
   type ParsedTests,
   type ReportedOutcome,
   type ReportedTest,
@@ -182,6 +183,7 @@ function declarationEnd(text: string, start: number): number {
 /** One test being read, until its `</testcase>` or its self-closing tag ends it. */
 interface OpenCase {
   readonly name: string;
+  readonly truncated: boolean;
   outcome: ReportedOutcome;
 }
 
@@ -214,7 +216,8 @@ export function parseJunit(bytes: Buffer): ParsedTests {
     return true;
   };
 
-  const fullName = (name: string): string => clampedName([...suites, name].filter((part) => part !== '').join(' > '));
+  const fullName = (name: string): { name: string; truncated: boolean } =>
+    rawName([...suites, name].filter((part) => part !== '').join(' > '));
 
   while (index < text.length) {
     const lt = text.indexOf('<', index);
@@ -253,7 +256,7 @@ export function parseJunit(bytes: Buffer): ParsedTests {
     if (tag.closing) {
       if (tag.name === 'testcase') {
         if (open !== null) {
-          const kept = keep({ name: open.name, outcome: open.outcome });
+          const kept = keep({ name: open.name, outcome: open.outcome, truncated: open.truncated });
           open = null;
           if (!kept) return cut(`the report names more than ${String(MAX_TESTS)} tests; the rest was not read`, tests);
         }
@@ -274,13 +277,14 @@ export function parseJunit(bytes: Buffer): ParsedTests {
     if (tag.name === 'testcase') {
       // A case that was never closed still holds its own children; it is kept, then replaced.
       if (open !== null) {
-        const kept = keep({ name: open.name, outcome: open.outcome });
+        const kept = keep({ name: open.name, outcome: open.outcome, truncated: open.truncated });
         if (!kept) return cut(`the report names more than ${String(MAX_TESTS)} tests; the rest was not read`, tests);
       }
       const named = tag.attributes['name'] ?? '';
-      open = { name: fullName(named), outcome: 'passed' };
+      const full = fullName(named);
+      open = { name: full.name, truncated: full.truncated, outcome: 'passed' };
       if (tag.selfClosing) {
-        const kept = keep({ name: open.name, outcome: open.outcome });
+        const kept = keep({ name: open.name, outcome: open.outcome, truncated: open.truncated });
         open = null;
         if (!kept) return cut(`the report names more than ${String(MAX_TESTS)} tests; the rest was not read`, tests);
       }
@@ -298,7 +302,7 @@ export function parseJunit(bytes: Buffer): ParsedTests {
   }
 
   if (open !== null) {
-    const kept = keep({ name: open.name, outcome: open.outcome });
+    const kept = keep({ name: open.name, outcome: open.outcome, truncated: open.truncated });
     if (!kept) return cut(`the report names more than ${String(MAX_TESTS)} tests; the rest was not read`, tests);
   }
   if (tests.length === 0) return cut('the report holds no test result', tests);

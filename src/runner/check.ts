@@ -24,6 +24,7 @@ import { spawn } from 'node:child_process';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import type { ConfigCheck } from '../config/model.ts';
 import { parseTests } from '../reports/index.ts';
+import { clampedName, clampName, type ReportedTest } from '../reports/types.ts';
 import type { BlobStore } from '../store/blobs.ts';
 import { createOutputBuffer, maskBytes, maskedForStore, type OutputBuffer } from './mask.ts';
 import type { Artifact, CheckEvidence, CheckResult, CheckTests } from './types.ts';
@@ -290,9 +291,25 @@ function readTests(input: CheckInput, report: ReportRead, notes: string[]): Chec
   }
   return {
     format,
-    tests: parsed.tests.map((entry) => ({ name: mask(entry.name), outcome: entry.outcome })),
-    failed_packages: parsed.failed_packages.map(mask),
+    tests: parsed.tests.map((entry) => storedTest(entry, mask)),
+    failed_packages: parsed.failed_packages.map((name) => clampedName(mask(name))),
     problem: parsed.problem === null ? null : mask(parsed.problem),
+  };
+}
+
+/**
+ * One reported test as it is kept: masked first, then cut to the stored bound.
+ *
+ * The order matters. Masking has to see the whole name a reader kept, because a declared value
+ * that straddles the cut would otherwise leave its prefix in the evidence; cutting afterwards
+ * can cut a `***` but never a value.
+ */
+function storedTest(entry: ReportedTest, mask: (text: string) => string): ReportedTest {
+  const clamped = clampName(mask(entry.name));
+  return {
+    name: clamped.name,
+    outcome: entry.outcome,
+    truncated: entry.truncated === true || clamped.truncated,
   };
 }
 

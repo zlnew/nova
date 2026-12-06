@@ -65,6 +65,20 @@ test('a test id counts only when the whole pointer is one, as the spec grammar r
   assert.deepEqual(testIdsOf('manual'), []);
 });
 
+test('FR-403.3 a name cut at the stored bound does not link an id that touches the cut', () => {
+  const criteria = [{ id: 'FR-101.1', test_ids: [] }];
+  assert.deepEqual(
+    linkTests([{ name: `${'a'.repeat(391)} FR-101.1`, outcome: 'passed', truncated: true }], criteria)[0]?.acs,
+    [],
+    'an id whose end is the cut could have been the start of `FR-101.10`',
+  );
+  assert.deepEqual(
+    linkTests([{ name: `FR-101.1 ${'a'.repeat(392)}`, outcome: 'passed', truncated: true }], criteria)[0]?.acs,
+    ['FR-101.1'],
+    'an id wholly inside the kept text still links',
+  );
+});
+
 test('FR-403.3 a criterion links from a check its pointers name', () => {
   const criteria: ScopedCriterion[] = [
     { id: 'FR-1.1', test_ids: [], checks: null },

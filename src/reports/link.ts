@@ -46,8 +46,13 @@ function isDigit(char: string): boolean {
   return char >= '0' && char <= '9';
 }
 
-/** Whether `name` holds `token` as a whole token. */
-export function containsToken(name: string, token: string): boolean {
+/**
+ * Whether `name` holds `token` as a whole token.
+ *
+ * A name that was cut short (`truncated`) has no end to trust: a token that reaches the end of
+ * it may have been the beginning of a longer one, so it is not a whole token there.
+ */
+export function containsToken(name: string, token: string, truncated = false): boolean {
   if (token === '' || token.length > name.length) return false;
   let from = 0;
   for (;;) {
@@ -58,8 +63,10 @@ export function containsToken(name: string, token: string): boolean {
     const after = afterAt >= name.length ? '' : name.charAt(afterAt);
     const afterNext = afterAt + 1 >= name.length ? '' : name.charAt(afterAt + 1);
     const wholeBefore = !isWordChar(before);
-    // A decimal point and a digit continue the number: `FR-101.1.2` is not `FR-101.1`.
-    const wholeAfter = !isWordChar(after) && !(after === '.' && isDigit(afterNext));
+    // A decimal point and a digit continue the number: `FR-101.1.2` is not `FR-101.1`, and a
+    // token the cut ended could have gone on to be a longer id.
+    const wholeAfter =
+      !isWordChar(after) && !(after === '.' && isDigit(afterNext)) && !(truncated && afterAt >= name.length);
     if (wholeBefore && wholeAfter) return true;
     from = at + 1;
   }
@@ -84,20 +91,22 @@ export function criteriaFor(criteria: readonly ScopedCriterion[], check: string)
 }
 
 /** The criteria one test name links, in the order the criteria were given. */
-export function linkedCriteria(name: string, criteria: readonly Criterion[]): string[] {
+export function linkedCriteria(name: string, criteria: readonly Criterion[], truncated = false): string[] {
   const linked: string[] = [];
+  const seen = new Set<string>();
   for (const criterion of criteria) {
-    if (linked.includes(criterion.id)) continue;
-    if (containsToken(name, criterion.id)) {
+    if (seen.has(criterion.id)) continue;
+    seen.add(criterion.id);
+    if (containsToken(name, criterion.id, truncated)) {
       linked.push(criterion.id);
       continue;
     }
-    if (criterion.test_ids.some((id) => containsToken(name, id))) linked.push(criterion.id);
+    if (criterion.test_ids.some((id) => containsToken(name, id, truncated))) linked.push(criterion.id);
   }
   return linked;
 }
 
 /** Every reported test with the criteria its name links. */
 export function linkTests(tests: readonly ReportedTest[], criteria: readonly Criterion[]): LinkedTest[] {
-  return tests.map((test) => ({ ...test, acs: linkedCriteria(test.name, criteria) }));
+  return tests.map((test) => ({ ...test, acs: linkedCriteria(test.name, criteria, test.truncated === true) }));
 }

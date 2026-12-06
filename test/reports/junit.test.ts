@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parseJunit } from '../../src/reports/junit.ts';
 import { linkTests } from '../../src/reports/link.ts';
-import { MAX_DEPTH, MAX_TESTS } from '../../src/reports/types.ts';
+import { MAX_DEPTH, MAX_RAW_NAME, MAX_TESTS } from '../../src/reports/types.ts';
 
 const JUNIT = fileURLToPath(new URL('../fixtures/reports/junit.xml', import.meta.url));
 
@@ -149,11 +149,12 @@ test('a report naming more tests than the bound keeps the first ones and says th
   assert.match(parsed.problem ?? '', new RegExp(`more than ${String(MAX_TESTS)}`));
 });
 
-test('a long test name is cut to the bound, so one case cannot fill the store', () => {
+test('a long test name is cut to the bound, and the cut is recorded so no id straddles it', () => {
   const parsed = parse(`<testsuite name="s"><testcase name="${'x'.repeat(5000)}"/></testsuite>`);
-  const name = parsed.tests[0]?.name ?? '';
-  assert.ok(name.length < 500, `the name is ${String(name.length)} characters`);
-  assert.match(name, /\.\.\.$/);
+  const entry = parsed.tests[0];
+  assert.ok((entry?.name.length ?? 0) <= MAX_RAW_NAME, `the name is ${String(entry?.name.length)} characters`);
+  assert.equal(entry?.truncated, true);
+  assert.equal(parse('<testsuite name="s"><testcase name="short"/></testsuite>').tests[0]?.truncated, false);
 });
 
 test('a hostile report of unclosed tags is refused in one pass, not by retrying over the text', () => {
