@@ -9,7 +9,7 @@ import { submitTask } from '../../src/tasks/submit.ts';
 import { loadTask } from '../../src/tasks/store.ts';
 import { showTask } from '../../src/tasks/read.ts';
 import { taskSandbox, type TaskSandbox } from '../tasks/helpers.ts';
-import { commitIn, detachedCommit, layoutOfBox, slowGit, submitWork, treeId } from './helpers.ts';
+import { annotatedTag, commitIn, detachedCommit, layoutOfBox, slowGit, submitWork, treeId } from './helpers.ts';
 import { waitFor } from '../process/helpers.ts';
 
 interface Rows {
@@ -173,6 +173,53 @@ test('FR-401.1 a commit the owner copy does not hold, a short id, a ref name and
       },
       before,
     );
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-401.1 an annotated tag id is not a commit, so it is refused and nothing is recorded', async () => {
+  const box = taskSandbox();
+  try {
+    const { task, claimed } = await claimedKey(box);
+    const commit = commitIn(box, { 'src/x.ts': 'export const x = 1;\n' });
+    const tag = annotatedTag(box, 'v1', commit);
+    assert.notEqual(tag, commit, 'the tag object is an object of its own');
+
+    await assert.rejects(
+      submitTask(box.db, {
+        key: task.key,
+        lease_id: claimed.lease_id,
+        commit: tag,
+        route: 'mcp',
+        env: box.env,
+        layout: layoutOfBox(box),
+        git: box.git,
+      }),
+      /not a commit/i,
+    );
+
+    const after = loadTask(box.db, task.key);
+    assert.equal(after.state, 'IN_PROGRESS', 'the task is where the holder left it');
+    assert.equal(after.lease_id, claimed.lease_id, 'the lease is still held');
+    assert.equal(rowsOf(box).submissions(task.key).length, 0);
+    assert.equal(rowsOf(box).runs().length, 0);
+    assert.equal(rowsOf(box).prs().length, 0);
+
+    // The commit the tag named is still the holder's to submit, and the tag changed nothing.
+    assert.deepEqual(
+      await submitTask(box.db, {
+        key: task.key,
+        lease_id: claimed.lease_id,
+        commit,
+        route: 'mcp',
+        env: box.env,
+        layout: layoutOfBox(box),
+        git: box.git,
+      }),
+      { state: 'SUBMITTED' },
+    );
+    assert.equal(rowsOf(box).submissions(task.key)[0]?.['commit_sha'], commit);
   } finally {
     box.close();
   }

@@ -492,6 +492,12 @@ export type SubmissionFetch =
  * rather than thrown: the submission is refused with that cause and nothing is written. The
  * commit id is passed as one argument after `local`, never as an option, and the caller has
  * already proven it is hex, so a caller cannot name a ref, a flag or a path here.
+ *
+ * The id must name a commit object itself. An annotated tag is reachable through its own id, and
+ * git peels a tag to the commit it names, so asking whether `<id>^{commit}` exists would accept
+ * the tag and record a name that was never the head of anything: the object a run checks out
+ * would be the tag's target while the evidence would name the tag. So the object's own type is
+ * read, and anything that is not a commit is refused.
  */
 export async function fetchSubmission(options: SubmissionFetchOptions): Promise<SubmissionFetch> {
   const env = localGitEnv(options.env);
@@ -508,13 +514,17 @@ export async function fetchSubmission(options: SubmissionFetchOptions): Promise<
     return { fetched: false, cause: gitCause(fetched) };
   }
 
-  const commit = await runGit(['cat-file', '-e', `${options.commit}^{commit}`], {
+  const commit = await runGit(['cat-file', '-t', options.commit], {
     cwd: options.clone,
     env,
     timeoutMs,
     ...signal,
   });
   if (commit.failure !== null) return { fetched: false, cause: commit.failure };
-  if (commit.code !== 0) return { fetched: false, cause: `${options.commit} is not a commit` };
+  if (commit.code !== 0) return { fetched: false, cause: `${options.commit} is not in the clone` };
+  const type = commit.stdout.trim();
+  if (type !== 'commit') {
+    return { fetched: false, cause: `${options.commit} is ${type === '' ? 'not an object' : `a ${type}`}, not a commit` };
+  }
   return { fetched: true };
 }

@@ -51,6 +51,30 @@ export function detachedCommit(box: TaskSandbox, files: Record<string, string>):
   return commit;
 }
 
+/**
+ * An annotated tag of `commit` in the owner's copy, answering the id of the tag object itself.
+ *
+ * The tag object is a second object that names the commit, so git can reach the commit through
+ * the tag's id, and `cat-file` peels it — which is exactly what a submission must not accept.
+ */
+export function annotatedTag(box: TaskSandbox, name: string, commit: string): string {
+  const git = (args: readonly string[]): string =>
+    execFileSync('git', [...args], { cwd: box.clone, env: box.git.env, encoding: 'utf8' });
+  git([
+    '-c',
+    'user.name=Agent',
+    '-c',
+    'user.email=agent@example.test',
+    'tag',
+    '--annotate',
+    '--message',
+    `tag ${name}`,
+    name,
+    commit,
+  ]);
+  return git(['rev-parse', `refs/tags/${name}`]).trim();
+}
+
 /** A tree id in the owner's copy: an object a submission must not accept as a commit. */
 export function treeId(box: TaskSandbox, commit: string): string {
   return execFileSync('git', ['rev-parse', `${commit}^{tree}`], { cwd: box.clone, env: box.git.env, encoding: 'utf8' }).trim();
