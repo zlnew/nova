@@ -200,6 +200,7 @@ export async function runVerification(request: RunRequest, deps: RunDeps): Promi
             worktree: paths.worktree,
             head,
             targetTip,
+            localPath: request.repo.clone_path,
             env: deps.env,
             ...(deps.signal === undefined ? {} : { signal: deps.signal }),
             ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
