@@ -146,6 +146,40 @@ rules: []
   );
 });
 
+test('protected_sources is a list of globs, empty when the config names none', () => {
+  assert.deepEqual(parseConfig(configText()).protected_sources, []);
+  assert.deepEqual(parseConfig(STARTER_CONFIG).protected_sources, []);
+  assert.deepEqual(parseConfig(configText({ protected_sources: ['main', 'release/*', 'hotfix-?'] })).protected_sources, [
+    'main',
+    'release/*',
+    'hotfix-?',
+  ]);
+  // One glob is a list of one, as a rule's source and target are.
+  assert.deepEqual(parseConfig(configText({ protected_sources: 'release/*' })).protected_sources, ['release/*']);
+});
+
+test('a protected_sources entry that is not a glob is refused with its line', () => {
+  const text = `version: 1
+default_profile: standard
+protected_sources:
+  - release/*
+  - 42
+checks: {}
+profiles:
+  standard:
+    checks: []
+rules: []
+`;
+  assert.throws(
+    () => parseConfig(text),
+    (error: unknown) => isRefused(error) && /line 5: protected_sources lists a value that is not a glob/.test(messageOf(error)),
+  );
+  assert.throws(
+    () => parseConfig(configText({ protected_sources: { glob: 'release/*' } })),
+    (error: unknown) => isRefused(error) && /protected_sources must be a glob or a list of globs/.test(messageOf(error)),
+  );
+});
+
 test('the starter config parses with no rules and a profile that declares no checks', () => {
   const config = parseConfig(STARTER_CONFIG);
   assert.equal(config.version, 1);

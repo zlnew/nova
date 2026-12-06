@@ -30,7 +30,18 @@ const DEFAULT_LEASE_HOURS = 4;
 const DEFAULT_POLL_SECONDS = 60;
 const DEFAULT_CHECK_TIMEOUT = 900;
 
-const ROOT_KEYS = ['version', 'specs', 'default_profile', 'lease_hours', 'poll_seconds', 'waiver_days', 'checks', 'profiles', 'rules'];
+const ROOT_KEYS = [
+  'version',
+  'specs',
+  'protected_sources',
+  'default_profile',
+  'lease_hours',
+  'poll_seconds',
+  'waiver_days',
+  'checks',
+  'profiles',
+  'rules',
+];
 const CHECK_KEYS = ['run', 'setup', 'timeout_seconds', 'env', 'report', 'proves', 'files'];
 const PROFILE_KEYS = ['checks', 'allowed_paths', 'owner_review', 'test_patterns'];
 const RULE_KEYS = ['source', 'target', 'merger', 'profile', 'method'];
@@ -423,6 +434,7 @@ function build(data: unknown, problems: Problem[]): Config {
     return {
       version: 1,
       specs: [],
+      protected_sources: [],
       default_profile: '',
       lease_hours: DEFAULT_LEASE_HOURS,
       poll_seconds: DEFAULT_POLL_SECONDS,
@@ -439,6 +451,8 @@ function build(data: unknown, problems: Problem[]): Config {
   }
 
   const specs = stringListAt(data['specs'], ['specs'], 'specs', problems, 'a list of file globs') ?? [];
+  // Branches no task may use as its source, in the same dialect a rule's globs are written in.
+  const protectedSources = globsAt(data['protected_sources'], ['protected_sources'], 'protected_sources', problems) ?? [];
   const leaseHours = intAt(data['lease_hours'], ['lease_hours'], 'lease_hours', 1, 72, DEFAULT_LEASE_HOURS, problems);
   const pollSeconds = intAt(data['poll_seconds'], ['poll_seconds'], 'poll_seconds', 15, 900, DEFAULT_POLL_SECONDS, problems);
   const waiverDays = intAt(
@@ -466,6 +480,7 @@ function build(data: unknown, problems: Problem[]): Config {
   return {
     version: 1,
     specs,
+    protected_sources: protectedSources,
     default_profile: defaultProfile ?? '',
     lease_hours: leaseHours,
     poll_seconds: pollSeconds,
