@@ -23,9 +23,11 @@
 import { spawn } from 'node:child_process';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import type { ConfigCheck } from '../config/model.ts';
+import { parseTests } from '../reports/index.ts';
+import { clampedName, clampName, type ReportedTest } from '../reports/types.ts';
 import type { BlobStore } from '../store/blobs.ts';
-import { createOutputBuffer, maskedForStore, type OutputBuffer } from './mask.ts';
-import type { Artifact, CheckEvidence, CheckResult } from './types.ts';
+import { createOutputBuffer, maskBytes, maskedForStore, type OutputBuffer } from './mask.ts';
+import type { Artifact, CheckEvidence, CheckResult, CheckTests } from './types.ts';
 
 /** The most of one check's output that is kept in memory and stored: the rest is dropped. */
 export const DEFAULT_OUTPUT_BYTES = 1024 * 1024;
@@ -188,6 +190,7 @@ function applyStep(
   }
 }
 
+/** A report's bytes, or why nothing was read for it. */
 interface ReportRead {
   readonly bytes: Buffer | null;
   readonly note: string | null;
@@ -259,6 +262,70 @@ function readReport(input: CheckInput): ReportRead {
   }
 }
 
+/**
+ * The per-test results of the report a check declared, or null when it declared none.
+ *
+ * The bytes are the ones the check wrote, already bounded by `readReport`. Everything kept from
+ * them — a test name, a package, a reason — is chosen by the code under verification, so it is
+ * masked with the same declared values as the check's output before it is handed back.
+ *
+ * A report a check declared and did not write, or one this reader cannot read whole, decides
+ * nothing: the exit code is still the result, and the record says what the report held and why
+ * it held no more, so a criterion with no linked result is never read as a pass.
+ */
+function readTests(input: CheckInput, report: ReportRead, notes: string[]): CheckTests | null {
+  const format = input.check.report;
+  if (format === 'none') return null;
+  const mask = (text: string): string => maskBytes(Buffer.from(text, 'utf8'), input.secrets).toString('utf8');
+
+  if (report.bytes === null || report.bytes.length === 0) {
+    const problem = report.note ?? (report.bytes === null ? 'the check wrote no report' : 'the report is empty');
+    notes.push(`the report is incomplete and was not read whole: ${problem}`);
+    return { format, tests: [], failed_packages: [], problem };
+  }
+
+  const parsed = parseTests(format, report.bytes);
+  // Bytes read only in part (the file changed under the read) are not the whole report, whatever
+  // the part parses to.
+  const problem = parsed.problem ?? report.note;
+  if (problem !== null) notes.push(`the report is incomplete and was not read whole: ${mask(problem)}`);
+  if (parsed.failed_packages.length > 0) {
+    notes.push(`the report names packages that did not build: ${mask(parsed.failed_packages.join(', '))}`);
+  }
+  return {
+    format,
+    tests: parsed.tests.map((entry) => storedTest(entry, mask, input.secrets)),
+    failed_packages: parsed.failed_packages.map((name) => clampedName(mask(name))),
+    problem: problem === null ? null : mask(problem),
+  };
+}
+
+/**
+ * One reported test as it is kept: masked first, then cut to the stored bound.
+ *
+ * The order matters. Masking has to see the whole name a reader kept, because a declared value
+ * that straddles the cut would otherwise leave its prefix in the evidence; cutting afterwards
+ * can cut a `***` but never a value.
+ */
+function storedTest(entry: ReportedTest, mask: (text: string) => string, secrets: readonly string[]): ReportedTest {
+  let masked = mask(entry.name);
+  if (entry.truncated === true) {
+    // The reader cut this name, and a declared value may have been cut with it: its prefix is
+    // all that is left, and the mask only knows whole values. Masking shortens the name, so the
+    // prefix can sit well inside the stored bound. A value of one or two characters masks to three,
+    // so the piece the cut left can grow threefold: three times the longest value is taken off
+    // the end, which is more than any prefix can have become.
+    const longest = secrets.reduce((most, value) => Math.max(most, value.length), 0);
+    masked = masked.slice(0, Math.max(0, masked.length - longest * 3));
+  }
+  const clamped = clampName(masked);
+  return {
+    name: clamped.name,
+    outcome: entry.outcome,
+    truncated: entry.truncated === true || clamped.truncated,
+  };
+}
+
 /** Runs one check and reports what it came to, with its output and report stored as blobs. */
 export async function runCheck(input: CheckInput): Promise<CheckEvidence> {
   const startedAt = new Date(input.now()).toISOString();
@@ -305,6 +372,8 @@ export async function runCheck(input: CheckInput): Promise<CheckEvidence> {
     }
     artifacts.push({ name: 'report', digest: input.blobs.put(bytes), bytes: bytes.length });
   }
+  // The report is read for its tests after it is stored, never instead of it.
+  const tests = readTests(input, report, notes);
 
   return {
     check: input.check.name,
@@ -317,5 +386,6 @@ export async function runCheck(input: CheckInput): Promise<CheckEvidence> {
     ended_at: new Date(input.now()).toISOString(),
     notes,
     artifacts,
+    tests,
   };
 }

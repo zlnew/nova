@@ -45,11 +45,14 @@ function runOf(box: TaskSandbox, runId: string): Record<string, unknown> {
 }
 
 function finish(box: TaskSandbox, claimed: ClaimedRun, result: RunResult, options: { ownerReview?: boolean; aborted?: boolean } = {}) {
+  const blobs = box.env.blobs;
+  assert.ok(blobs !== undefined, 'the sandbox has a blob store');
   return finishRun(box.db, {
     run_id: claimed.run.id,
     result,
     config_digest: claimed.config_digest,
     spec_digests: claimed.spec_digests,
+    blobs,
     owner_review: options.ownerReview ?? claimed.profile.owner_review,
     now: new Date(),
     aborted: options.aborted ?? false,

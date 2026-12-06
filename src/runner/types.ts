@@ -1,3 +1,5 @@
+import type { ReportedTest } from '../reports/types.ts';
+
 /**
  * What one verification run hands back to the service.
  *
@@ -9,6 +11,21 @@
 
 /** What a check came to. A check that cannot be decided is not a pass and not a fail. */
 export type CheckResult = 'PASS' | 'FAIL' | 'INCONCLUSIVE';
+
+/**
+ * The tests a check's report named, with the declared values already masked.
+ *
+ * The format is kept because a reader of the evidence wants to know what the check wrote; the
+ * criteria a name links are added when the evidence is written, since only then is the spec
+ * version the run is judged against at hand.
+ */
+export interface CheckTests {
+  readonly format: 'junit' | 'go-test-json';
+  readonly tests: readonly ReportedTest[];
+  readonly failed_packages: readonly string[];
+  /** Why the report was not read whole, or held nothing; null when it was read whole. */
+  readonly problem: string | null;
+}
 
 /** Bytes a run stored, named as the evidence row names it. */
 export interface Artifact {
@@ -36,6 +53,8 @@ export interface CheckEvidence {
   /** Why the result is what it is, when the exit code does not say it: a timeout, a report not read. */
   readonly notes: readonly string[];
   readonly artifacts: readonly Artifact[];
+  /** The per-test results of the report the check declared, or null when it declared none. */
+  readonly tests: CheckTests | null;
 }
 
 /** The merge result a run built, or the conflicts that stopped it. */
