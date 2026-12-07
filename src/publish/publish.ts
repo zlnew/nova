@@ -30,6 +30,7 @@ import { approvedRequirements } from '../specs/approved.ts';
 import { WAIVABLE_GATES, waivedGates } from '../waivers/live.ts';
 import { composeBody, novaSection, type BodyFacts, type BodyGate, type BodyRule } from './body.ts';
 import { createGitHubApi, serialize, type GitHubApi, type GitHubFailure } from './client.ts';
+import { statusOf } from './description.ts';
 import { systemClock, type GitHubLimiter, type LimiterClock } from './limiter.ts';
 import { ensurePull, closePull, type EnsurePullResult } from './pr.ts';
 import { pushCommit } from './push.ts';
@@ -468,6 +469,68 @@ async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishO
     now,
   });
   note(deps, 'pr.settled', { repo: repo.id, number: ensured.number, outcome });
+  return { kind: 'status', result: status };
+}
+
+/**
+ * The states an owner's review decides on the pull request row, and the status each one stands for.
+ *
+ * Accepting moves the task without a run, so no run publishes the line the pull request carries
+ * afterwards: this is the step that does, once per cycle. A review that is asked for another
+ * change turns the line red for the same reason (C§8).
+ */
+const REVIEW_DECIDED = `SELECT p.id AS id
+         FROM managed_prs p JOIN tasks t ON t.id = p.task_id
+        WHERE p.number IS NOT NULL AND p.head_sha IS NOT NULL
+          AND p.state IN ('verified', 'changes_requested')
+          AND t.state IN ('VERIFIED', 'CHANGES_REQUESTED')`;
+
+/**
+ * Posts the status of every pull request an owner's review decided, and says what it came to.
+ *
+ * Posting is deduplicated by the state and the text before the anchor, so a cycle that finds the
+ * status it wanted already there makes no request; only a row whose task was accepted or sent back
+ * without a run behind it is looked at. A repository whose access is paused waits for the cycle
+ * after the pause is lifted, and the decision itself stands either way.
+ */
+export async function publishReviewOutcomes(given: PublishDeps): Promise<PublishOutcome[]> {
+  const deps: PublishDeps = { ...given, deadlineMs: given.deadlineMs ?? RETRY_DEADLINE_MS };
+  const now = deps.now?.() ?? new Date();
+  const rows = deps.db.prepare(`${REVIEW_DECIDED} ORDER BY p.created_at, p.rowid`).all() as Array<Record<string, unknown>>;
+
+  const outcomes: PublishOutcome[] = [];
+  for (const row of rows) {
+    const done = await exclusively(String(row['id']), () => reviewStatus(deps, String(row['id']), now));
+    if (done !== null) outcomes.push(done);
+  }
+  return outcomes;
+}
+
+/** The status one owner-decided pull request stands for, inside its turn. */
+async function reviewStatus(deps: PublishDeps, prId: string, now: Date): Promise<PublishOutcome | null> {
+  const pr = findManagedPr(deps.db, prId);
+  if (pr === undefined || pr.number === null || pr.head_sha === null) return null;
+  if (statusOf(pr.state) === null) return null;
+  const task = pr.task_id === null ? undefined : findTaskById(deps.db, pr.task_id);
+  if (task === undefined) return null;
+
+  const repo = repoOf(deps.db, pr.repo_id);
+  if (repo === undefined) return { kind: 'failed', cause: 'the pull request points at a repo that does not exist' };
+  const ready = apiFor(deps, repo);
+  if ('paused' in ready) return { kind: 'paused', cause: ready.paused };
+
+  const run = newestRun(deps.db, pr.id);
+  const status = await postVerifyStatus({
+    db: deps.db,
+    api: ready.api,
+    repoId: repo.id,
+    sha: pr.head_sha,
+    state: pr.state,
+    trust: trustOf(deps.db, repo.id, pr.target).level,
+    waived: run === undefined ? 0 : waivedCount(deps.db, { task_id: task.id, pr_id: pr.id }, run.id, now),
+    now,
+  });
+  if (status.kind === 'posted') note(deps, 'pr.reviewed', { repo: repo.id, number: pr.number, state: pr.state, task: task.key });
   return { kind: 'status', result: status };
 }
 
