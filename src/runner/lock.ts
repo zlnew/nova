@@ -14,6 +14,13 @@
  * the clone while the network answers (NFR-06.3). What two lanes may still run beside each
  * other is what git serialises itself: two fetches in one clone take their own ref locks, and a
  * fetch writes objects and refs where a checkout reads them.
+ *
+ * A ref is written by one caller only, which is what keeps those ref locks from meeting: the
+ * remote lane holds the one fetch that maps the remote's heads onto the clone's own, and every
+ * other fetch Nova makes names its refs and maps them into a namespace of its own instead. A
+ * fetch that would write a branch head of the clone — the repair that asks for the objects of
+ * every ref again, say — takes the remote lane too.
+ *
  * Nothing is ever held in both lanes at once, so neither can wait on the other.
  */
 export interface CloneLocks {

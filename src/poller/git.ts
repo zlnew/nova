@@ -83,8 +83,11 @@ export async function fetchHeads(
     ...(deps.signal === undefined ? {} : { signal: deps.signal }),
     ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
   });
+  // The refspec names the refs, and `--refmap=` keeps the destination the one written here: the
+  // clone's configured fetch would map the same heads into `refs/heads/*` as well, which is what a
+  // run's own fetch holds a lane on. One write per ref, so the two can never race.
   const result = await runGit(
-    ['-C', repo.clone, 'fetch', '--quiet', '--no-tags', '--prune', 'origin', `+refs/heads/*:${POLL_REF_PREFIX}*`],
+    ['-C', repo.clone, 'fetch', '--quiet', '--no-tags', '--prune', '--refmap=', 'origin', `+refs/heads/*:${POLL_REF_PREFIX}*`],
     {
       env: { ...env, ...GIT_NO_SUBSTITUTES },
       timeoutMs: deps.timeoutMs ?? GIT_TIMEOUT_MS,

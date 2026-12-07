@@ -23,7 +23,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { refetchClone } from './clone.ts';
+import { refetchClone, refetchCloneHere } from './clone.ts';
 import { GIT_HARDENED_ARGS, GIT_TIMEOUT_MS, gitCause, localGitEnv, runGit } from './git.ts';
 import { removeTree } from './cleanup.ts';
 import type { CommandResult } from '../process/command.ts';
@@ -165,14 +165,16 @@ async function proveObjects(options: CheckoutOptions): Promise<string | null> {
 
   for (const id of first.ids) removeLooseObject(options.clone, id);
   // A fetch that negotiates sends nothing for a ref the clone already has, which is why the
-  // repair would find nothing: `--refetch` asks for the objects of every ref again.
+  // repair would find nothing: `--refetch` asks for the objects of every ref again. The refs it
+  // writes are its own, so a repair made while a run holds the clone lane moves no branch head
+  // of the clone and cannot race the fetch of the run that holds it.
   const fetched =
     options.localPath === undefined
-      ? await runGit(['fetch', '--refetch', '--quiet', 'origin'], {
-          cwd: options.clone,
-          env: localGitEnv(options.env),
-          timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
+      ? await refetchCloneHere({
+          clone: options.clone,
+          env: options.env,
           ...(options.signal === undefined ? {} : { signal: options.signal }),
+          ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
         })
       : await refetchClone({
           clone: options.clone,

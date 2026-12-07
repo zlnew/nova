@@ -355,7 +355,9 @@ interface TargetCreation {
  * The clone a create pushes from is the bare clone the runs and the publish step work in, not
  * the owner's working copy: that copy is only ever read from, and a pushurl or a stale ref in it
  * never decides where a branch is made. The clone may be behind the remote, so one fetch of the
- * default branch puts the commit the remote holds in it, through the owner's credentials.
+ * default branch puts the commit the remote holds in it, through the owner's credentials. The
+ * fetch writes no branch head of the clone — `--refmap=` keeps the configured refspec out of it —
+ * so it cannot race the fetch a run makes there; what it brings is readable as an object.
  */
 async function fetchDefaultBranch(creation: TargetCreation, clone: string): Promise<void> {
   const { repo, target, defaultBranch: branch, git } = creation;
@@ -371,7 +373,7 @@ async function fetchDefaultBranch(creation: TargetCreation, clone: string): Prom
   ];
   const result = await runCommand(
     'git',
-    [...GIT_HARDENED_ARGS, ...pinned, '-C', clone, 'fetch', '--quiet', '--no-tags', 'origin', `refs/heads/${branch}`],
+    [...GIT_HARDENED_ARGS, ...pinned, '-C', clone, 'fetch', '--quiet', '--no-tags', '--refmap=', 'origin', `refs/heads/${branch}`],
     {
       env: { ...env, ...GIT_NO_SUBSTITUTES },
       timeoutMs: git.timeoutMs ?? 20_000,
