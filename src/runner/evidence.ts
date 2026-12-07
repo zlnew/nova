@@ -37,8 +37,9 @@ import { ulid } from '../store/id.ts';
 import { transition } from '../tasks/states.ts';
 import { findTaskById, type TaskRow } from '../tasks/store.ts';
 import { waivedGates } from '../waivers/live.ts';
-import type { Artifact, CheckEvidence, MergeOutcome, RunResult } from './types.ts';
+import { contentHeadOf } from './content.ts';
 import { findManagedPr, findRun, type ManagedPrRow, type RunRow } from './queue.ts';
+import type { Artifact, CheckEvidence, MergeOutcome, RunResult } from './types.ts';
 
 /** The four results evidence can hold. WAIVED is a view over live waivers, never a row. */
 export type EvidenceResult = 'PASS' | 'FAIL' | 'NOT_RUN' | 'INCONCLUSIVE';
@@ -437,6 +438,18 @@ export function outcomeOf(verdicts: readonly GateVerdict[], ownerReview: boolean
   return { state: 'NEEDS_APPROVAL', word: 'needs_approval', gates: verdicts, counted: false };
 }
 
+/**
+ * The outcome a passing run comes to once an accepted review of the same content is honoured.
+ *
+ * The owner gate is about content, not about a commit: an acceptance stays valid while the
+ * content the pull request holds is the content they accepted, so a run repeated after the target
+ * moved verifies rather than asking again (FR-410.3). Anything but a review is left as it is, so
+ * this cannot turn a failure into a pass.
+ */
+export function outcomeWithReview(outcome: Outcome, covered: boolean): Outcome {
+  return outcome.state === 'REVIEW' && covered ? { ...outcome, state: 'VERIFIED', word: 'verified' } : outcome;
+}
+
 export interface FinishInput {
   readonly run_id: string;
   readonly result: RunResult;
@@ -527,7 +540,11 @@ function settle(db: DatabaseSync, input: FinishInput): FinishResult {
   const waived = waivedGates(db, { task_id: waiting.id, pr_id: pr.id }, input.now);
   const verdicts = waivedVerdicts(judged.verdicts, waived);
   const rows = judged.rows;
-  const outcome = outcomeOf(verdicts, input.owner_review, waiting.failures);
+  // A review is bound to the content of the pull request, so a run of content the owner already
+  // accepted passes the owner gate without asking them again.
+  const content = contentHeadOf(db, pr.id, run.head);
+  const covered = pr.review_head !== null && contentHeadOf(db, pr.id, pr.review_head) === content;
+  const outcome = outcomeWithReview(outcomeOf(verdicts, input.owner_review, waiting.failures), covered);
 
   // The judged columns are written before the evidence that freezes them, and the state and
   // outcome after it, so the row never holds a verdict its own evidence cannot explain.
@@ -567,7 +584,7 @@ function settle(db: DatabaseSync, input: FinishInput): FinishResult {
   }
 
   db.prepare("UPDATE runs SET state = 'done', outcome = ? WHERE id = ?").run(outcome.word, run.id);
-  db.prepare('UPDATE managed_prs SET state = ? WHERE id = ?').run(outcome.word, pr.id);
+  db.prepare('UPDATE managed_prs SET state = ?, content_head = ? WHERE id = ?').run(outcome.word, content, pr.id);
 
   transition(db, {
     key: waiting.key,
