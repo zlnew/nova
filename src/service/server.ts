@@ -348,6 +348,10 @@ function pollIntervalOf(options: StartServiceOptions): number {
  *
  * An expired lease is put back where the claim took it from, and each task moved is logged; a
  * sweep that fails is reported and does not stop the access check that follows it.
+ *
+ * The branch walk and the reads that recognise a landing come before the stale check: a cycle
+ * that verified first would re-queue a pull request that had just been merged, and turn the
+ * status of its merged head pending again, which is what the reads of this cycle already answered.
  */
 async function cycleRepos(
   db: DatabaseSync,
@@ -367,8 +371,10 @@ async function cycleRepos(
   await closeCancelled(log, signal, publish);
   await retryPublishing(log, signal, publish);
   await publishReviews(log, signal, publish);
-  await reverifyStale(log, signal, publish, runs, now);
+  // Recognising a landing first is what keeps a merged pull request from being queued to be
+  // verified again in the cycle that sees the merge (FR-608.1).
   await pollWatched(pollGate, log, signal, publish, now);
+  await reverifyStale(log, signal, publish, runs, now);
   await mergeQueues(log, signal, publish);
   await recheckRepos(db, log, env, signal);
 }
