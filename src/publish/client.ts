@@ -256,6 +256,12 @@ interface Call {
    * line a person reads twice.
    */
   readonly resolvedByRead?: boolean;
+  /**
+   * False for a call a second send could repeat: a 5xx then does not say whether GitHub took it,
+   * so it is reported as unanswered and the caller reads the result back instead of asking again.
+   * A status is safe to post twice (the text is the same and the newest counts), so it repeats.
+   */
+  readonly safeToRepeat?: boolean;
   readonly what: string;
 }
 
@@ -377,10 +383,10 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
         }
 
         if (response.status >= 500) {
-          // A 5xx does not say whether GitHub took the request before it failed. For a call whose
-          // answer is decided by reading back what GitHub holds, asking again could repeat it, so
-          // this is reported as unanswered and the caller reads the pull request instead.
-          if (call.resolvedByRead === true) {
+          // A 5xx does not say whether GitHub took the request before it failed. For a call a
+          // second send could repeat, asking again may make a second commit, so this is reported
+          // as unanswered and the caller reads what GitHub holds instead.
+          if (call.safeToRepeat === false) {
             return {
               ok: false,
               kind: 'unreachable',
@@ -473,6 +479,7 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
           // A merge whose answer was lost is decided by reading the pull request back, never by
           // sending it again: a second merge of the same head is a second commit on the target.
           resolvedByRead: true,
+          safeToRepeat: false,
           what: `the merge of pull request ${String(number)}`,
         },
         mergeResultOf,
