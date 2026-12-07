@@ -19,9 +19,16 @@
  * reason the last transition recorded, so the item says what actually happened rather than that
  * something did, and the next step is the command that moves it. A task waiting for review also
  * carries the pull request the owner reads before deciding.
+ *
+ * The merges are the third source: one the rule hands to the owner and Nova verified, so the owner
+ * merges it on GitHub, and one GitHub refused, whose reason is kept so the owner can see why the
+ * merge did not happen (FR-606.3, FR-607.1). Neither is a merge action here; the list only names
+ * the pull request and the reason.
  */
 import type { DatabaseSync } from 'node:sqlite';
+import type { DecisionEnv } from './kinds.ts';
 import { githubPaused } from '../github/access.ts';
+import { mergeRuleOf } from '../merge/queue.ts';
 import type { RepoRow } from '../registry/types.ts';
 import { listOutsideWork, notReverifiedRequirements } from '../poller/outside.ts';
 import { prUrlOf } from '../tasks/read.ts';
@@ -57,13 +64,136 @@ const LIMIT = 200;
 /** The longest cause one item carries; more than this is a report, not a line. */
 const MAX_CAUSE = 500;
 
-/** Every item now waiting for the owner, oldest first. */
-export function needsDecisions(db: DatabaseSync): NeededDecision[] {
+/**
+ * Every item now waiting for the owner, oldest first.
+ *
+ * `env` is what an approved config is read through, so the merge items say which merger the rule
+ * names now. A caller that has no store to hand over still gets the list: a pull request whose
+ * rule cannot be read falls back to the merger recorded on its row.
+ */
+export function needsDecisions(db: DatabaseSync, env: DecisionEnv = {}): NeededDecision[] {
   const items: NeededDecision[] = [];
   collectTasks(db, items);
   collectOutside(db, items);
+  collectMerges(db, env, items);
   collectRepos(db, items);
   return items.slice(0, LIMIT);
+}
+
+/** One pull request as the merge items are read: what the owner needs to open it. */
+interface MergeRow {
+  readonly id: string;
+  readonly repo_id: string;
+  readonly number: number;
+  readonly target: string;
+  readonly source: string;
+  readonly merger: string;
+  readonly task: string | null;
+  readonly repo: string;
+  readonly path: string;
+  readonly account: string;
+  readonly access: string;
+  readonly reason: string;
+}
+
+const MERGE_COLUMNS = `p.id AS id, p.repo_id AS repo_id, p.number AS number, p.target AS target, p.source AS source,
+       p.merger AS merger, t.key AS task, r.gh_owner AS gh_owner, r.gh_name AS gh_name,
+       r.local_path AS local_path, r.account AS account, r.access AS access`;
+
+function mergeRowOf(row: Record<string, unknown>): MergeRow {
+  return {
+    id: textOf(row['id']),
+    repo_id: textOf(row['repo_id']),
+    number: Number(row['number']),
+    target: textOf(row['target']),
+    source: textOf(row['source']),
+    merger: textOf(row['merger']),
+    task: row['task'] === null || row['task'] === undefined ? null : String(row['task']),
+    repo: `${textOf(row['gh_owner'])}/${textOf(row['gh_name'])}`,
+    path: textOf(row['local_path']),
+    account: textOf(row['account']),
+    access: textOf(row['access']),
+    reason: textOf(row['reason']),
+  };
+}
+
+/** The URL the owner opens to merge or to look at what was refused. */
+function pullUrl(row: MergeRow): string {
+  return `https://github.com/${row.repo}/pull/${String(row.number)}`;
+}
+
+/**
+ * The merges waiting on the owner: one GitHub refused, and one the rule hands over.
+ *
+ * A refused merge is a row of the merge queue that came to `failed`; it stays there as the record
+ * of the attempt, and this is what puts it in front of the owner. A pull request whose rule names
+ * the owner is listed once its verdict is verified and it has no queue entry, because Nova does not
+ * queue what it may not merge.
+ */
+function collectMerges(db: DatabaseSync, env: DecisionEnv, items: NeededDecision[]): void {
+  const refused = db
+    .prepare(
+      `SELECT ${MERGE_COLUMNS}, q.reason AS reason
+         FROM merge_queue q
+         JOIN managed_prs p ON p.id = q.pr_id
+         JOIN repos r ON r.id = q.repo_id
+         LEFT JOIN tasks t ON t.id = p.task_id
+        WHERE q.state = 'failed' AND p.state NOT IN ('merged', 'closed')
+        ORDER BY q.created_at, q.rowid`,
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  for (const raw of refused) {
+    if (items.length >= LIMIT) return;
+    const row = mergeRowOf(raw);
+    items.push({
+      kind: 'merge.refused',
+      subject: `${row.repo}#${String(row.number)}`,
+      repo: row.repo,
+      path: row.path,
+      account: row.account,
+      access: row.access,
+      cause: bounded(
+        `GitHub refused Nova's merge into ${row.target}: ${row.reason === '' ? 'no reason was given' : row.reason}; ` +
+          `open ${pullUrl(row)} and merge it yourself, or ask for another change`,
+      ),
+      ...(row.task === null ? {} : { task: row.task }),
+      state: 'merge refused',
+      pr: pullUrl(row),
+    });
+  }
+
+  const held = db
+    .prepare(
+      `SELECT ${MERGE_COLUMNS}
+         FROM managed_prs p
+         JOIN tasks t ON t.id = p.task_id
+         JOIN repos r ON r.id = p.repo_id
+        WHERE p.state = 'verified' AND t.state = 'VERIFIED' AND p.number IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM merge_queue q WHERE q.pr_id = p.id)
+        ORDER BY p.created_at, p.rowid`,
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  for (const raw of held) {
+    if (items.length >= LIMIT) return;
+    const row = mergeRowOf(raw);
+    const rule = mergeRuleOf(db, env, { repo_id: row.repo_id, source: row.source, target: row.target });
+    const merger = rule === undefined ? row.merger : rule.merger;
+    if (merger !== 'owner') continue;
+    items.push({
+      kind: 'merge.owner',
+      subject: `${row.repo}#${String(row.number)}`,
+      repo: row.repo,
+      path: row.path,
+      account: row.account,
+      access: row.access,
+      cause: bounded(`your rule names you as the merger of ${row.source} into ${row.target}; merge ${pullUrl(row)} on GitHub`),
+      ...(row.task === null ? {} : { task: row.task }),
+      state: 'awaiting your merge',
+      pr: pullUrl(row),
+    });
+  }
 }
 
 /** The tasks only an owner can move: a blocked one, and one waiting for a decision. */

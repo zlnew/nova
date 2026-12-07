@@ -47,6 +47,7 @@ import { closeCancelledPullRequests, publishReviewOutcomes, resumePublishing, ty
 import { reverifyStalePullRequests } from '../publish/reverify.ts';
 import { pollCycle } from '../poller/cycle.ts';
 import { outsideOpHandlers } from '../poller/ops.ts';
+import { runMergeQueue } from '../merge/queue.ts';
 
 export interface StartServiceOptions {
   /** Defaults to the layout resolved from `env`. */
@@ -367,6 +368,7 @@ async function cycleRepos(
   await publishReviews(log, signal, publish);
   await reverifyStale(log, signal, publish, runs, now);
   await pollWatched(pollGate, log, signal, publish, now);
+  await mergeQueues(log, signal, publish);
   await recheckRepos(db, log, env, signal);
 }
 
@@ -543,6 +545,32 @@ async function pollWatched(
     });
   } finally {
     gate.busy = false;
+  }
+}
+
+/**
+ * Merges what the queue may merge, one pull request per target.
+ *
+ * A pull request whose evidence went stale is re-verified by the step before this one and keeps
+ * its place in line; a target the owner paused is left alone, and its verification goes on; a
+ * merge GitHub refused is recorded and listed for the owner (FR-606, FR-607, FR-611).
+ */
+async function mergeQueues(log: ServiceLogger, signal: AbortSignal, publish: PublishDeps): Promise<void> {
+  if (signal.aborted) return;
+  try {
+    for (const entry of await runMergeQueue({ ...publish, signal, log })) {
+      log.write({
+        level: entry.kind === 'refused' || entry.kind === 'failed' ? 'warn' : 'info',
+        event: `merge.${entry.kind}`,
+        number: entry.number,
+        target: entry.target,
+        sha: entry.sha ?? '',
+        cause: entry.cause,
+      });
+    }
+  } catch (error) {
+    if (signal.aborted) return;
+    log.write({ level: 'error', event: 'merge.failed', cause: error instanceof Error ? error.message : String(error) });
   }
 }
 

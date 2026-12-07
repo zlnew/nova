@@ -299,6 +299,7 @@ test('FR-202.3 a pull request found while the task is cancelled is still named b
       createPull: die,
       getPull: die,
       patchPull: die,
+      mergePull: die,
       postStatus: die,
       listStatuses: die,
     };

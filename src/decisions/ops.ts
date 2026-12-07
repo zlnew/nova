@@ -192,6 +192,6 @@ export function decisionHandlers(kinds: DecisionKinds): Record<string, ServiceHa
  */
 export function decisionListHandlers(): Record<string, ServiceHandler> {
   return {
-    'decisions.list': (_request, context) => needsDecisions(context.db),
+    'decisions.list': (_request, context) => needsDecisions(context.db, envOf(context)),
   };
 }
