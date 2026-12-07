@@ -374,11 +374,12 @@ async function cycleRepos(
   queueMissingRuns(db, log, now(), decisions, runs);
   resumeApprovedTasks(db, log, now(), decisions, runs);
   await closeCancelled(log, signal, publish);
+  // The reads come before anything that acts on a pull request: recognising a landing is what
+  // keeps a merged pull request from being queued to be verified again, and one whose read did
+  // not answer stays untouched until a read answers (FR-608.1).
+  await pollWatched(pollGate, log, signal, publish, now);
   await retryPublishing(log, signal, publish);
   await publishReviews(log, signal, publish);
-  // Recognising a landing first is what keeps a merged pull request from being queued to be
-  // verified again in the cycle that sees the merge (FR-608.1).
-  await pollWatched(pollGate, log, signal, publish, now);
   await reverifyStale(log, signal, publish, runs, now);
   await mergeQueues(log, signal, publish);
   await recheckRepos(db, log, env, signal);

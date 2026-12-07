@@ -183,6 +183,117 @@ export function recordOutsideWork(db: DatabaseSync, input: OutsideInput, now: Da
   return outsideWorkById(db, id);
 }
 
+/**
+ * The commits an outside row on one branch already reports.
+ *
+ * A push is judged by the commits it carried, and a commit some row already names is not a second
+ * change: the walk skips what is reported instead of adding the same commit to a second row, so a
+ * landing that carried a commit below it does not report that commit twice (FR-609.2).
+ */
+export function reportedOutsideCommits(db: DatabaseSync, repoId: string, branch: string): ReadonlySet<string> {
+  const rows = db
+    .prepare('SELECT commits_json FROM outside_work WHERE repo_id = ? AND branch = ?')
+    .all(repoId, branch) as Array<Record<string, unknown>>;
+  const shas = new Set<string>();
+  for (const row of rows) for (const commit of commitsOf(row['commits_json'])) shas.add(commit.sha);
+  return shas;
+}
+
+/**
+ * The outside rows that could be about one commit: the ones on its branch that name it, whether
+ * it is where the row ends or one the row is made of.
+ *
+ * A row's tip is where the walk stopped, which is not where a landing landed: an outsider commit
+ * on top of a landing leaves a row ending above it, and that row still carries the landing's
+ * commit (FR-609.2).
+ */
+export function outsideRowsNaming(db: DatabaseSync, repoId: string, branch: string, sha: string): OutsideEntry[] {
+  const rows = db
+    .prepare(
+      `SELECT * FROM outside_work
+        WHERE repo_id = ? AND branch = ? AND (to_sha = ? OR instr(commits_json, ?) > 0)
+        ORDER BY created_at, id`,
+    )
+    .all(repoId, branch, sha, `"${sha}"`) as Array<Record<string, unknown>>;
+  return rows.map(entryOf).filter((row) => row.to_sha === sha || row.commits.some((commit) => commit.sha === sha));
+}
+
+/**
+ * What an outside row still reports once the commits of one landing are taken out of it.
+ *
+ * A landing accounts for its own commit and nothing else: a push the landing was made on is still
+ * somebody else's change, and it stays. A rewrite is the fact that the branch no longer held where
+ * it was, and taking the landing's commit out of it does not unmake that fact, so the row stays
+ * even when it reports nothing else (FR-609.1, FR-609.2).
+ */
+export function withoutCommits(
+  entry: OutsideEntry,
+  removed: ReadonlySet<string>,
+): { readonly commits: OutsideCommit[]; readonly remove: boolean } {
+  const commits = entry.commits.filter((commit) => !removed.has(commit.sha));
+  return { commits, remove: commits.length === 0 && entry.kind !== 'rewrite' };
+}
+
+/** One row's change, as the transaction that writes a landing applies it. */
+export interface OutsideRetirement {
+  readonly id: string;
+  readonly kind: OutsideKind;
+  readonly from_sha: string;
+  readonly to_sha: string;
+  readonly commits: readonly OutsideCommit[];
+  readonly files: readonly string[];
+  readonly touched: readonly string[];
+  /** True when the row has nothing left to report and is not a rewrite. */
+  readonly remove: boolean;
+}
+
+/**
+ * Applies what a recognised landing leaves of the outside rows it touches, inside the transaction
+ * that writes the landing.
+ *
+ * The change and its event commit together, so no cycle leaves work behind that nothing is going
+ * to cover, and the event log keeps what was retired and why (FR-609.1).
+ */
+export function retireOutsideWork(db: DatabaseSync, retirements: readonly OutsideRetirement[], now: Date): number {
+  let retired = 0;
+  for (const entry of retirements) {
+    if (entry.remove) {
+      db.prepare('DELETE FROM outside_work WHERE id = ?').run(entry.id);
+    } else {
+      const updated = db
+        .prepare(
+          `UPDATE outside_work SET commits_json = ?, files_json = ?, touched_json = ?, to_sha = ?
+            WHERE id = ?`,
+        )
+        .run(
+          JSON.stringify(entry.commits),
+          JSON.stringify(entry.files),
+          JSON.stringify(entry.touched),
+          entry.to_sha,
+          entry.id,
+        );
+      if (Number(updated.changes) === 0) continue;
+    }
+    appendEvent(db, {
+      actor: 'service',
+      route: 'service',
+      type: 'outside.retired',
+      subject: entry.to_sha,
+      data: {
+        id: entry.id,
+        kind: entry.kind,
+        from: entry.from_sha,
+        to: entry.to_sha,
+        commits: entry.commits.map((commit) => commit.sha),
+        removed: entry.remove,
+      },
+      now,
+    });
+    retired += 1;
+  }
+  return retired;
+}
+
 /** Every requirement id cited by tasks in the repo that a run has evidence for. */
 export function requirementsWithEvidence(db: DatabaseSync, repoId: string): string[] {
   const rows = db

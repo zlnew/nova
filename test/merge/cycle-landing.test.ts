@@ -16,6 +16,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { VERSION } from '../../src/cli/version.ts';
 import { runMergeQueue } from '../../src/merge/queue.ts';
+import { listOutsideWork } from '../../src/poller/outside.ts';
 import { reverifyStalePullRequests } from '../../src/publish/reverify.ts';
 import { startService, type RunningService } from '../../src/service/server.ts';
 import { openDatabase } from '../../src/store/db.ts';
@@ -183,6 +184,56 @@ test('a pull request whose merge row says it was merged is not verified again', 
     // The merge moved the target, so the evidence of the run is stale by now.
     assert.deepEqual(await reverifyStalePullRequests(box.deps()), [], 'nothing is queued for a merged pull request');
     assert.equal(newestStatus(box, runRow(box.db, work.claimed.run.id).published ?? work.commit)?.state, 'success');
+  } finally {
+    await box.close();
+  }
+});
+
+test('a merge whose read does not answer is recognised afterwards, and nothing is done for it in between', async () => {
+  const box = await mergingBox({ merger: 'owner', method: 'squash' });
+  try {
+    const work = await verifiedWork(box);
+    const prId = String(prRow(box.db, work.task.id)['id']);
+    const number = box.repo.pulls[0]?.number;
+    assert.ok(number !== undefined, 'the pull request was opened');
+    const sha = runRow(box.db, work.claimed.run.id).published ?? work.commit;
+    const before = statesOf(box, sha);
+
+    // The owner merges on GitHub, and every read of that pull request fails for a while: for the
+    // next cycles the service cannot know the pull request is merged.
+    const token = [...box.fake.state.accounts.keys()][0] ?? '';
+    const merged = await call(box.fake, `/repos/acme/app/pulls/${String(number)}/merge`, {
+      method: 'PUT',
+      token,
+      body: { sha, merge_method: 'squash' },
+    });
+    assert.equal(merged.status, 200, merged.text);
+    box.fake.fail({ match: `/repos/acme/app/pulls/${String(number)}`, status: 422, times: 8 });
+
+    await withServiceOn(box, async (db) => {
+      await waitFor(
+        () => taskOf(db, work.task.id).state === 'COMPLETED',
+        CYCLE_TIMEOUT_MS,
+        'the landing the read could not see to complete the task',
+      );
+      await new Promise((resolve) => setTimeout(resolve, 3 * POLL_MS));
+
+      assert.equal(taskOf(db, work.task.id).landing, 'verified');
+      assert.equal(runCount(db, prId), 1, 'the change was not queued to be verified again');
+      assert.equal(
+        row(db, 'SELECT number FROM managed_prs WHERE id = ?', prId)?.['number'],
+        number,
+        'the task still names the pull request GitHub merged',
+      );
+      assert.deepEqual(listOutsideWork(db), [], "Nova's own merge never stays somebody else's work");
+    });
+
+    assert.equal(box.repo.pulls.filter((pull) => pull.state === 'open').length, 0, 'no second pull request was opened');
+    assert.equal(
+      statesOf(box, sha).slice(before.length).includes('pending'),
+      false,
+      'the status of the merged head was never turned pending again',
+    );
   } finally {
     await box.close();
   }

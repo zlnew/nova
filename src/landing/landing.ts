@@ -38,8 +38,16 @@ import type { RunRow } from '../runner/queue.ts';
 import { findManagedPr, type ManagedPrRow } from '../runner/queue.ts';
 import { findTaskById, type TaskRow } from '../tasks/store.ts';
 import { COMPLETED, transition } from '../tasks/states.ts';
-import { recordOutsideWork, requirementsTouchedBy, type OutsideCommit } from '../poller/outside.ts';
-import { landedFilesOf, testPatternGlobs } from '../poller/cycle.ts';
+import {
+  outsideRowsNaming,
+  recordOutsideWork,
+  requirementsTouchedBy,
+  retireOutsideWork,
+  withoutCommits,
+  type OutsideCommit,
+  type OutsideRetirement,
+} from '../poller/outside.ts';
+import { filesOfCommits, landedFilesOf, testPatternGlobs } from '../poller/cycle.ts';
 import { approvedConfig } from '../config/approved.ts';
 import type { Config } from '../config/model.ts';
 import { branchReader, fetchHeads, type BranchReader, type PollGitDeps, type PollRepoGit } from '../poller/git.ts';
@@ -128,20 +136,26 @@ interface VerifiedTree {
 }
 
 /**
- * The tree the newest run judged, when that run still describes the pull request.
+ * The tree the newest run judged, when that run still describes the pull request and judged it
+ * before the merge.
  *
  * The merge result a passing run built is the content the target would hold, so its tree is the
  * answer to "did what landed get verified". It is only that run's answer while the run describes
- * what merged: a head the run never judged, a spec or a config version approved since, or a
- * verdict that was not a pass leaves nothing to compare with.
+ * what merged: a head the run never judged, a spec or a config version approved since, a verdict
+ * that was not a pass, or a run whose target already held the merge leaves nothing to compare
+ * with. The last one is the difference between a run that judged the work and a run that judged
+ * the work after it was merged: with the head already on the target there is nothing left for a
+ * gate to compare, so a gate that would have failed passes on its own absence.
  */
 function verifiedTreeOf(
   db: DatabaseSync,
   pr: ManagedPrRow,
   run: RunRow | undefined,
   task: TaskRow | undefined,
+  afterMerge: boolean,
 ): VerifiedTree {
   if (run === undefined) return { tree: null, cause: 'the pull request has no finished run' };
+  if (afterMerge) return { tree: null, cause: 'the run judged the target after the merge, not the work' };
   // A run the owner accepted is a pass: the review stands for the gate it closed, and it is a
   // review of this content or the run is still waiting for one (FR-410.2, FR-411.1).
   if (!runIsPassing(db, run, pr)) return { tree: null, cause: `the newest run came to ${run.outcome ?? 'nothing'}` };
@@ -162,6 +176,34 @@ function verifiedTreeOf(
 function subjectOf(repo: LandingRepo | undefined, pr: ManagedPrRow): string {
   const name = repo === undefined ? pr.repo_id : `${repo.gh_owner}/${repo.gh_name}`;
   return `${name}#${pr.number === null ? '' : String(pr.number)}`;
+}
+
+/**
+ * True when a run judged the work after it was merged, so its verdict is about nothing.
+ *
+ * A run whose target tip already holds the landing — the merge commit itself, a commit made on
+ * top of it, or a target the head's own commits are in — judged the work against a target that
+ * already had it. Nothing is left in such a run for a gate to compare, and the merge result it
+ * built is the merge's own content rather than a judgement of the change.
+ *
+ * An ancestry read that did not answer says nothing either way, and an unknown answer is not the
+ * pass that decides a landing: only a read that answers that the run judged before the merge lets
+ * it decide.
+ */
+export async function judgedAfterMerge(
+  reader: Pick<BranchReader, 'ancestor'>,
+  run: RunRow | undefined,
+  mergeCommit: string,
+): Promise<boolean> {
+  const tip = run?.target_tip ?? null;
+  if (tip === null) return false;
+  if (tip === mergeCommit) return true;
+  // `true` is the merge already in what the run judged; `null` is git not saying, which is the
+  // same answer for this question: the run has not been shown to have judged before the merge.
+  if ((await reader.ancestor(mergeCommit, tip)) !== false) return true;
+  const head = run?.head ?? null;
+  if (head === null) return false;
+  return (await reader.ancestor(head, tip)) !== false;
 }
 
 /** The commit a direct push started from: the tip the run judged, or the head's own parent. */
@@ -220,6 +262,63 @@ async function directPushOf(
   };
 }
 
+/**
+ * What recognising one landing leaves of the outside rows it is part of.
+ *
+ * A target the watch walked before this read could know what moved there records the landing's
+ * commit as somebody else's push, alone or beside commits that really are somebody else's. Only
+ * the landing's own commits are retired, which for a rebase is the whole chain: the rest stays, with the files and requirements of what is
+ * left, and a rewrite row stays even when nothing is left to report (FR-609.1, FR-609.2).
+ */
+async function retirementsOf(
+  deps: PublishDeps,
+  reader: BranchReader,
+  pr: ManagedPrRow,
+  mergeCommit: string,
+): Promise<OutsideRetirement[]> {
+  const copies = pr.head_sha === null ? [] : await reader.rebaseCopies(mergeCommit, pr.head_sha);
+  const own = new Set([mergeCommit, ...copies]);
+  const named = [...own].flatMap((sha) => outsideRowsNaming(deps.db, pr.repo_id, pr.target, sha));
+  const rows = new Map(named.map((row) => [row.id, row])).values();
+  const retirements: OutsideRetirement[] = [];
+  for (const row of rows) {
+    const plan = withoutCommits(row, own);
+    if (plan.remove) {
+      retirements.push({
+        id: row.id,
+        kind: row.kind,
+        from_sha: row.from_sha,
+        to_sha: row.to_sha,
+        commits: [],
+        files: [],
+        touched: [],
+        remove: true,
+      });
+      continue;
+    }
+    // The row keeps reporting the commits that are not the landing's, so what it says it changed
+    // is theirs and not the landing's.
+    const files = await filesOfCommits(reader, plan.commits.map((commit) => commit.sha));
+    const touched = requirementsTouchedBy(deps.db, pr.repo_id, files, {
+      landedFiles: await landedFilesOf(deps.db, pr.repo_id, reader),
+      testPatterns: testPatternGlobs(configOf(deps, pr.repo_id)),
+      checkFiles: [],
+    });
+    const newest = plan.commits[0]?.sha ?? row.to_sha;
+    retirements.push({
+      id: row.id,
+      kind: row.kind,
+      from_sha: row.from_sha,
+      to_sha: own.has(row.to_sha) ? newest : row.to_sha,
+      commits: plan.commits,
+      files,
+      touched,
+      remove: false,
+    });
+  }
+  return retirements;
+}
+
 /** What recognising one pull request came to, before anything is written. */
 interface LandingPlan {
   readonly repo: LandingRepo;
@@ -230,6 +329,8 @@ interface LandingPlan {
   readonly verified: VerifiedTree;
   readonly verdict: LandingVerdict;
   readonly direct_push: DirectPush | null;
+  /** What is left of the outside rows the landing's own commit was recorded in. */
+  readonly retirements: readonly OutsideRetirement[];
 }
 
 /** Writes the landing, the merged row, the completed task and the direct push, once. */
@@ -248,6 +349,10 @@ function writeLanding(deps: PublishDeps, plan: LandingPlan, now: Date): LandingO
     if (Number(row.changes) !== 1) return false;
 
     tx.prepare("UPDATE managed_prs SET state = 'merged' WHERE id = ? AND state != 'merged'").run(pr.id);
+    // A cycle that walked the target before this read could know what moved there recorded the
+    // landing's commit as somebody else's push: this is the read that says it was a landing, and
+    // the rows keep what they reported that the landing is not.
+    retireOutsideWork(tx, plan.retirements, now);
     appendEvent(tx, {
       actor: 'service',
       route: 'service',
@@ -373,9 +478,10 @@ export async function recogniseLanding(
   }
 
   const run = latestDoneRun(deps.db, pr.id);
-  const verified = verifiedTreeOf(deps.db, pr, run, task);
+  const verified = verifiedTreeOf(deps.db, pr, run, task, await judgedAfterMerge(reader, run, mergeCommit));
   const direct =
     observed.head_sha === mergeCommit ? await directPushOf(deps, pr.repo_id, reader, mergeCommit, run) : null;
+  const retirements = await retirementsOf(deps, reader, pr, mergeCommit);
   return writeLanding(
     deps,
     {
@@ -387,6 +493,7 @@ export async function recogniseLanding(
       verified,
       verdict: verified.tree !== null && verified.tree === landedTree ? 'verified' : 'unverified',
       direct_push: direct,
+      retirements,
     },
     deps.now?.() ?? new Date(),
   );
@@ -432,6 +539,15 @@ export function landingSeam(db: DatabaseSync): LandingSeam {
         )
         .get(repoId, branch, sha) as Record<string, unknown> | undefined;
       return row !== undefined;
+    },
+    headOf(repoId, branch, sha) {
+      const row = db
+        .prepare(
+          `SELECT p.head_sha AS head FROM landings l JOIN managed_prs p ON p.id = l.pr_id
+            WHERE p.repo_id = ? AND p.target = ? AND l.merge_commit_sha = ? LIMIT 1`,
+        )
+        .get(repoId, branch, sha) as Record<string, unknown> | undefined;
+      return typeof row?.['head'] === 'string' ? row['head'] : null;
     },
   };
 }

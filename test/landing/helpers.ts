@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import type { DatabaseSync } from 'node:sqlite';
-import { landingWiringOf } from '../../src/landing/landing.ts';
+import { judgedAfterMerge, landingWiringOf } from '../../src/landing/landing.ts';
 import { pollCycle, type PollReport } from '../../src/poller/cycle.ts';
 import { createGitHubApi } from '../../src/publish/client.ts';
 import { latestDoneRun } from '../../src/runner/current.ts';
@@ -10,7 +10,7 @@ import { mergingBox, verifiedWork } from '../merge/helpers.ts';
 import type { PublishBox, SubmittedWork } from '../publish/helpers.ts';
 import { prRow } from '../stale/helpers.ts';
 
-export { mergingBox, verifiedWork };
+export { judgedAfterMerge, mergingBox, verifiedWork };
 
 /** The GitHub api one box's repository is called through, as the owner's own client. */
 export function apiOf(box: PublishBox): ReturnType<typeof createGitHubApi> {

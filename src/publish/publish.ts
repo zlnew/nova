@@ -33,7 +33,7 @@ import { createGitHubApi, serialize, type GitHubApi, type GitHubFailure } from '
 import { statusOf } from './description.ts';
 import { systemClock, type GitHubLimiter, type LimiterClock } from './limiter.ts';
 import { publishMergeResult } from './merged.ts';
-import { ensurePull, closePull, type EnsurePullResult } from './pr.ts';
+import { ensurePull, closePull, pullStateOf, type EnsurePullResult } from './pr.ts';
 import { pushCommit } from './push.ts';
 import { postVerifyStatus, type StatusResult } from './status.ts';
 import { pullTitle } from './title.ts';
@@ -280,6 +280,27 @@ function gone(deps: PublishDeps, subject: RunSubject): string | null {
 }
 
 /**
+ * Why a pull request that already exists may not be acted on yet, or null when it may.
+ *
+ * A step that would push for a pull request, write to it or open one for its branch asks GitHub
+ * about the pull request the task already has, in the turn it acts: a merge is known only from a
+ * read, and neither a row nor a memory of a pass can say whether one happened since. A merged pull
+ * request is left to the landing that decides it, one closed without merging is left to the cycle
+ * that records the close, and a read that did not answer leaves the step for the next cycle — a guess there opens a second pull request for the same branch and pushes a
+ * branch a merge deleted back into place (FR-608.1).
+ */
+async function notOpen(api: GitHubApi, pr: ManagedPrRow): Promise<string | null> {
+  if (pr.number === null) return null;
+  const state = await pullStateOf(api, { number: pr.number, pr_etag: pr.pr_etag });
+  if (state.kind === 'open') return null;
+  if (state.kind === 'closed') return `pull request ${String(pr.number)} is closed on GitHub`;
+  if (state.kind === 'merged') {
+    return `pull request ${String(pr.number)} is merged, and the landing is what decides its task`;
+  }
+  return `pull request ${String(pr.number)} could not be read: ${state.cause}`;
+}
+
+/**
  * Step 0 of a run: push the submission, open or find the pull request, and say it is queued.
  *
  * A repository whose access is paused is not called at all, and neither is one whose token could
@@ -299,6 +320,11 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
 
   const ready = apiFor(deps, repo);
   if ('paused' in ready) return { kind: 'paused', cause: ready.paused };
+
+  // Nothing is pushed for a pull request GitHub does not answer as open: a merge that
+  // deleted the branch would otherwise have it pushed back, and a second pull request opened.
+  const notNow = await notOpen(ready.api, live.pr);
+  if (notNow !== null) return { kind: 'skipped', cause: notNow };
 
   // The owner's cancel does not wait for this step either: a task cancelled between the read
   // above and the push has no branch pushed for it.
@@ -433,6 +459,11 @@ async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishO
   if ('paused' in ready) return { kind: 'paused', cause: ready.paused };
 
   if (live.pr.number === null) return { kind: 'skipped', cause: 'the pull request has no number yet' };
+
+  // A merged pull request is not written to at all: its merge result is not pushed to a branch a
+  // merge may have deleted, and no second pull request is opened for it.
+  const notNow = await notOpen(ready.api, live.pr);
+  if (notNow !== null) return { kind: 'skipped', cause: notNow };
 
   // What the run would land goes on the branch before anything is said about it: the owner reads,
   // and a merge names, the commit the run published rather than the head it was built from
