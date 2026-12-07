@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { ensurePull } from '../../src/publish/pr.ts';
 import { publishOutcome, publishSubmission } from '../../src/publish/publish.ts';
+import { findManagedPr } from '../../src/runner/queue.ts';
 import { reverifyStalePullRequests } from '../../src/publish/reverify.ts';
 import { newestStatus, prRow, targetCommit } from '../stale/helpers.ts';
 import { apiOf, landingRow, mergingBox, numberFor, ownerMerge, pollOf, publishedOf, taskOf, verifiedWork } from './helpers.ts';
@@ -152,6 +154,31 @@ test('a pull request closed on GitHub is not opened again before any cycle recor
 
     assert.equal(numberFor(box, work), number, 'the row still names the pull request the owner closed');
     assert.equal(box.repo.pulls.length, 1, 'no second pull request was opened');
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-608.1 a merge that lands after the step asked about the pull request opens no second one', async () => {
+  const box = await mergingBox({ merger: 'owner' });
+  try {
+    const work = await box.work();
+    assert.equal((await publishSubmission(box.deps(), work.claimed)).kind, 'published');
+    const number = numberFor(box, work);
+    const row = findManagedPr(box.db, work.claimed.pr.id);
+    assert.ok(row !== undefined);
+
+    // The step has already been told the pull request is open. The owner's merge lands before it
+    // looks the pull request up, and a squash leaves the branch ahead of the target, so GitHub
+    // would accept another pull request for it.
+    const merged = await apiOf(box).mergePull(number, { sha: work.commit, merge_method: 'squash' });
+    assert.equal(merged.ok, true, JSON.stringify(merged));
+    const ensured = await ensurePull({ db: box.db, api: apiOf(box), pr: row, body: 'b', section: 's', title: 't' });
+
+    assert.equal(ensured.ok, false, JSON.stringify(ensured));
+    assert.ok('gone' in ensured, 'the step has nothing left to do');
+    assert.equal(box.repo.pulls.length, 1, 'no second pull request was opened');
+    assert.equal(numberFor(box, work), number, 'the row still names the pull request GitHub merged');
   } finally {
     await box.close();
   }
