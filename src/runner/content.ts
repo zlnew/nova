@@ -13,12 +13,12 @@
  * this pull request, which is what keeps a change whose own commit happens to be a merge (an
  * agent merging the target into its branch) from being mistaken for Nova's own work.
  *
- * One kind of commit is not peeled here yet: a clean update of the source branch from the target
- * that somebody else made. It changes what the pull request holds without changing the change, so
- * it belongs to the same walk — recognized by its shape rather than by a run that published it —
- * and that recognition is built with the work that watches branches for what landed outside Nova.
- * Until then such an update reads as content the owner has not seen, which is the conservative
- * side to be wrong on.
+ * A clean update of the source branch from its target is the other commit the walk follows. It is
+ * not a run's merge result, so no run row names it: the branch watch recognises its shape (a merge
+ * of the previous tip and a target commit whose tree is git's own automatic merge, FR-609.1) and
+ * records the move in the event chain, from the head it replaced to the head it made. The walk
+ * reads that edge like any other, so an update from the target brings the target in without
+ * changing what the owner is judging, and their review still covers it (FR-410.3).
  */
 import type { DatabaseSync } from 'node:sqlite';
 
@@ -34,20 +34,55 @@ export const MAX_CONTENT_DEPTH = 32;
  * The commit whose content a head holds: the head itself, or the first commit under Nova's own
  * merge results.
  */
+/** The event that says a clean update replaced one head of a pull request with another. */
+export const CLEAN_UPDATE_EVENT = 'pull.clean_update';
+
+/**
+ * The head a clean update replaced this one with, or null when no update made it.
+ *
+ * The branch watch writes one event per pull request whose source moved this way, because no run
+ * row names such a commit; reading the edge back here is what lets the content walk follow it.
+ */
+function cleanUpdateFrom(db: DatabaseSync, prId: string, head: string): string | null {
+  const rows = db
+    .prepare(`SELECT data_json FROM events WHERE type = ? AND subject = ? ORDER BY seq DESC`)
+    .all(CLEAN_UPDATE_EVENT, prId) as Array<Record<string, unknown>>;
+  for (const row of rows) {
+    if (typeof row['data_json'] !== 'string') continue;
+    let data: unknown;
+    try {
+      data = JSON.parse(String(row['data_json']));
+    } catch {
+      continue;
+    }
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) continue;
+    const fields = data as Record<string, unknown>;
+    if (String(fields['to'] ?? '') !== head) continue;
+    const from = String(fields['from'] ?? '');
+    return from === '' ? null : from;
+  }
+  return null;
+}
+
 export function contentHeadOf(db: DatabaseSync, prId: string, head: string): string {
   let sha = head;
   const seen = new Set<string>([sha]);
   for (let step = 0; step < MAX_CONTENT_DEPTH; step += 1) {
-    const row = db
-      .prepare(
-        `SELECT head FROM runs
-          WHERE pr_id = ? AND published = ? AND merge_result IS NOT NULL AND state = 'done'
-          ORDER BY rowid DESC LIMIT 1`,
-      )
-      .get(prId, sha) as Record<string, unknown> | undefined;
-    if (row === undefined) return sha;
-    const previous = row['head'] === null || row['head'] === undefined ? '' : String(row['head']);
-    if (previous === '' || previous === sha || seen.has(previous)) return sha;
+    let previous = cleanUpdateFrom(db, prId, sha);
+    if (previous === null) {
+      const row = db
+        .prepare(
+          `SELECT head FROM runs
+            WHERE pr_id = ? AND published = ? AND merge_result IS NOT NULL AND state = 'done'
+            ORDER BY rowid DESC LIMIT 1`,
+        )
+        .get(prId, sha) as Record<string, unknown> | undefined;
+      if (row === undefined) return sha;
+      const judged = row['head'] === null || row['head'] === undefined ? '' : String(row['head']);
+      previous = judged === '' ? null : judged;
+      if (previous === null) return sha;
+    }
+    if (previous === sha || seen.has(previous)) return sha;
     seen.add(previous);
     sha = previous;
   }

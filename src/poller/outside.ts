@@ -1,0 +1,314 @@
+/**
+ * Outside work: a branch moved by something other than Nova, and what that leaves unverified.
+ *
+ * A commit nobody in Nova pushed changes what a target will hold without any run having judged
+ * it, so the watch records it rather than letting it pass: the commits and their authors, the
+ * files they touch, and the requirements they touch (FR-609.2). The requirements are the ones a
+ * COMPLETED task on the same target cited whose landed change shares a file with it — and, when
+ * the change is to a test pattern, `nova.yaml` or a check file, every requirement the repo has
+ * evidence for, because a change there can weaken what any of them is judged by. Until a later
+ * verified landing of a task citing them covers the same target, they read as "not re-verified".
+ *
+ * Recording it is bookkeeping, not a verdict: nothing here writes evidence, moves a task or
+ * posts a status. Acknowledging a row is the owner saying they have seen it (O9), and it too
+ * verifies nothing (FR-802.2) — the row keeps its place until a landing covers it.
+ */
+import type { DatabaseSync } from 'node:sqlite';
+import { appendEvent } from '../core/events.ts';
+import { notFoundError } from '../core/errors.ts';
+import { anyPathMatches } from '../specs/paths.ts';
+import { withTx } from '../store/db.ts';
+import { ulid } from '../store/id.ts';
+import type { OutsideKind } from './names.ts';
+
+/** One commit of an outside change, as the row keeps it. */
+export interface OutsideCommit {
+  readonly sha: string;
+  readonly author: string;
+  readonly email: string;
+  readonly subject: string;
+}
+
+/** One `outside_work` row, with its JSON columns parsed. */
+export interface OutsideEntry {
+  readonly id: string;
+  readonly repo_id: string;
+  readonly branch: string;
+  readonly from_sha: string;
+  readonly to_sha: string;
+  readonly commits: readonly OutsideCommit[];
+  readonly files: readonly string[];
+  readonly touched: readonly string[];
+  readonly kind: OutsideKind;
+  /** The decision that acknowledged it, or null while it still waits for one. */
+  readonly ack_decision_id: string | null;
+  readonly created_at: string;
+}
+
+/** What to record about one outside change. */
+export interface OutsideInput {
+  readonly repo_id: string;
+  readonly branch: string;
+  readonly from_sha: string;
+  readonly to_sha: string;
+  readonly commits: readonly OutsideCommit[];
+  readonly files: readonly string[];
+  readonly touched: readonly string[];
+  readonly kind: OutsideKind;
+}
+
+/** A JSON column of text, or an empty list when the row holds none. */
+function textsOf(value: unknown): string[] {
+  if (typeof value !== 'string' || value.trim() === '') return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The commits a JSON column holds, keeping only the ones this build can read. */
+function commitsOf(value: unknown): OutsideCommit[] {
+  if (typeof value !== 'string' || value.trim() === '') return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  const commits: OutsideCommit[] = [];
+  for (const entry of parsed) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue;
+    const fields = entry as Record<string, unknown>;
+    commits.push({
+      sha: String(fields['sha'] ?? ''),
+      author: String(fields['author'] ?? ''),
+      email: String(fields['email'] ?? ''),
+      subject: String(fields['subject'] ?? ''),
+    });
+  }
+  return commits;
+}
+
+function entryOf(row: Record<string, unknown>): OutsideEntry {
+  return {
+    id: String(row['id']),
+    repo_id: String(row['repo_id']),
+    branch: String(row['branch']),
+    from_sha: String(row['from_sha']),
+    to_sha: String(row['to_sha']),
+    commits: commitsOf(row['commits_json']),
+    files: textsOf(row['files_json']),
+    touched: textsOf(row['touched_json']),
+    kind: String(row['kind']) as OutsideKind,
+    ack_decision_id:
+      row['ack_decision_id'] === null || row['ack_decision_id'] === undefined ? null : String(row['ack_decision_id']),
+    created_at: String(row['created_at']),
+  };
+}
+
+/** Every outside change recorded, oldest first, or only the ones nobody has acknowledged. */
+export function listOutsideWork(
+  db: DatabaseSync,
+  options: { readonly open?: boolean | undefined; readonly repoId?: string | undefined } = {},
+): OutsideEntry[] {
+  const where: string[] = [];
+  const values: string[] = [];
+  if (options.open === true) where.push('ack_decision_id IS NULL');
+  if (options.repoId !== undefined) {
+    where.push('repo_id = ?');
+    values.push(options.repoId);
+  }
+  const sql = `SELECT * FROM outside_work${where.length === 0 ? '' : ` WHERE ${where.join(' AND ')}`} ORDER BY created_at, id`;
+  const rows = (values.length === 0 ? db.prepare(sql).all() : db.prepare(sql).all(...values)) as Array<
+    Record<string, unknown>
+  >;
+  return rows.map(entryOf);
+}
+
+/** One recorded outside change, or a refusal naming the id nobody holds. */
+export function outsideWorkById(db: DatabaseSync, id: string): OutsideEntry {
+  const row = db.prepare('SELECT * FROM outside_work WHERE id = ?').get(id.trim()) as
+    | Record<string, unknown>
+    | undefined;
+  if (row === undefined) {
+    throw notFoundError(
+      `No outside change has id ${id.trim()}.`,
+      'Run "nova outside list" to see the changes recorded, with their ids.',
+    );
+  }
+  return entryOf(row);
+}
+
+/** Records one outside change and the event that says so, in one transaction. */
+export function recordOutsideWork(db: DatabaseSync, input: OutsideInput, now: Date): OutsideEntry {
+  const id = ulid(now.getTime());
+  const at = now.toISOString();
+  withTx(db, (tx) => {
+    tx.prepare(
+      `INSERT INTO outside_work (id, repo_id, branch, from_sha, to_sha, commits_json, files_json, touched_json, kind, ack_decision_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+    ).run(
+      id,
+      input.repo_id,
+      input.branch,
+      input.from_sha,
+      input.to_sha,
+      JSON.stringify(input.commits),
+      JSON.stringify(input.files),
+      JSON.stringify(input.touched),
+      input.kind,
+      at,
+    );
+    appendEvent(tx, {
+      actor: 'service',
+      route: 'service',
+      type: 'outside.found',
+      subject: input.branch,
+      data: {
+        id,
+        repo: input.repo_id,
+        from: input.from_sha,
+        to: input.to_sha,
+        commits: input.commits.length,
+        files: input.files.length,
+        touched: [...input.touched],
+        kind: input.kind,
+      },
+      now,
+    });
+  });
+  return outsideWorkById(db, id);
+}
+
+/** Every requirement id cited by tasks in the repo that a run has evidence for. */
+export function requirementsWithEvidence(db: DatabaseSync, repoId: string): string[] {
+  const rows = db
+    .prepare(
+      `SELECT t.req_ids_json AS req_ids FROM tasks t
+        WHERE t.repo_id = ?
+          AND EXISTS (SELECT 1 FROM evidence e
+                        JOIN runs r ON r.id = e.run_id
+                        JOIN managed_prs p ON p.id = r.pr_id
+                       WHERE p.task_id = t.id)
+        ORDER BY t.created_at, t.id`,
+    )
+    .all(repoId) as Array<Record<string, unknown>>;
+  const ids = new Set<string>();
+  for (const row of rows) for (const id of textsOf(row['req_ids'])) ids.add(id);
+  return [...ids].sort();
+}
+
+/** True when a path is one of the files a profile's test patterns name. */
+function isTestFile(path: string, patterns: readonly string[]): boolean {
+  for (const glob of patterns) {
+    let pattern = glob;
+    while (pattern !== '') {
+      if (anyPathMatches([pattern], path)) return true;
+      if (!pattern.startsWith('**/')) return false;
+      pattern = pattern.slice('**/'.length);
+    }
+  }
+  return false;
+}
+
+/** What the touched-requirements read needs beside the files an outside change holds. */
+export interface TouchedInput {
+  /** The files each COMPLETED task landed, keyed by task id. */
+  readonly landedFiles: ReadonlyMap<string, readonly string[]>;
+  /** The profile's test patterns, and the files whose change can weaken any judgement. */
+  readonly testPatterns: readonly string[];
+  readonly checkFiles: readonly string[];
+}
+
+/**
+ * The requirements an outside change touches (FR-609.2).
+ *
+ * A requirement is touched when a COMPLETED task on this repo cited it and the change it landed
+ * shares a file with the outside change: the same file is what the outside commit could change
+ * under a judgement that already passed. A change to a test pattern, to `nova.yaml` or to a check
+ * file is touched by every requirement the repo has evidence for, because it can change how any
+ * of them is judged.
+ */
+export function requirementsTouchedBy(
+  db: DatabaseSync,
+  repoId: string,
+  files: readonly string[],
+  input: TouchedInput,
+): string[] {
+  const touched = new Set<string>();
+  const rows = db
+    .prepare(`SELECT id, req_ids_json FROM tasks WHERE repo_id = ? AND state = 'COMPLETED' ORDER BY created_at, id`)
+    .all(repoId) as Array<Record<string, unknown>>;
+  for (const row of rows) {
+    const landed = input.landedFiles.get(String(row['id'])) ?? [];
+    if (!landed.some((path) => files.includes(path))) continue;
+    for (const id of textsOf(row['req_ids_json'])) touched.add(id);
+  }
+  const wide =
+    files.includes('nova.yaml') ||
+    files.some((path) => input.checkFiles.includes(path)) ||
+    files.some((path) => isTestFile(path, input.testPatterns));
+  if (wide) for (const id of requirementsWithEvidence(db, repoId)) touched.add(id);
+  return [...touched].sort();
+}
+
+/**
+ * The requirements that read "not re-verified" now.
+ *
+ * They are the ones an outside change touched, less those a verified landing covered afterwards
+ * on the same target (FR-502.2). Acknowledging the change does not take them out of this list:
+ * the acknowledgement says the owner has seen the change, not that anything was verified.
+ */
+export function notReverifiedRequirements(db: DatabaseSync, repoId: string): string[] {
+  const rows = db
+    .prepare('SELECT branch, touched_json, created_at FROM outside_work WHERE repo_id = ? ORDER BY created_at, id')
+    .all(repoId) as Array<Record<string, unknown>>;
+  const pending = new Set<string>();
+  for (const row of rows) {
+    const covered = new Set<string>();
+    const landings = db
+      .prepare(
+        `SELECT t.req_ids_json AS req_ids
+           FROM tasks t
+           JOIN managed_prs p ON p.task_id = t.id
+           JOIN landings l ON l.pr_id = p.id
+          WHERE t.repo_id = ? AND p.target = ? AND l.created_at > ? AND l.verdict = 'verified'
+          ORDER BY l.created_at`,
+      )
+      .all(repoId, String(row['branch']), String(row['created_at'])) as Array<Record<string, unknown>>;
+    for (const landing of landings) for (const id of textsOf(landing['req_ids'])) covered.add(id);
+    for (const id of textsOf(row['touched_json'])) if (!covered.has(id)) pending.add(id);
+  }
+  return [...pending].sort();
+}
+
+/**
+ * Records the owner's acknowledgement of one outside change.
+ *
+ * It writes the decision id on the row and nothing else: no status, no evidence, no landing and
+ * no task moves, because acknowledging that somebody else changed a branch is not verifying it
+ * (FR-802.2).
+ */
+export function applyOutsideAck(db: DatabaseSync, id: string, decisionId: string, at: Date, route: string): void {
+  const current = db.prepare('SELECT branch, ack_decision_id FROM outside_work WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  if (current === undefined) {
+    throw notFoundError(
+      `No outside change has id ${id}.`,
+      'Run "nova outside list" to see the changes recorded, with their ids.',
+    );
+  }
+  db.prepare('UPDATE outside_work SET ack_decision_id = ? WHERE id = ? AND ack_decision_id IS NULL').run(decisionId, id);
+  appendEvent(db, {
+    actor: 'owner',
+    route,
+    type: 'outside.acked',
+    subject: String(current['branch']),
+    data: { id, decision: decisionId },
+    now: at,
+  });
+}
