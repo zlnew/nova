@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { call } from '../fake/call.ts';
 import type { FakeRepo } from '../fake/state.ts';
+import { bareClonePath } from '../../src/runner/paths.ts';
+import { pushCommit, type PushOutcome } from '../../src/publish/push.ts';
 import { publishSubmission } from '../../src/publish/publish.ts';
 import { loadTask } from '../../src/tasks/store.ts';
 import { ulid } from '../../src/store/id.ts';
@@ -23,6 +25,26 @@ export async function publishedWork(box: PublishBox): Promise<SubmittedWork> {
   const published = await publishSubmission(box.deps(), work.claimed);
   assert.equal(published.kind, 'published', JSON.stringify(published));
   return work;
+}
+
+/**
+ * Pushes one submitted commit the way the service does, through the task's own branch.
+ *
+ * A test uses it where the push itself is the thing being judged: a lease force-push, or a push
+ * whose answer never reached the service.
+ */
+export function pushOf(box: PublishBox, work: SubmittedWork): Promise<PushOutcome> {
+  return pushCommit({
+    db: box.db,
+    clone: bareClonePath(box.layout.clones, box.box.repoId),
+    localPath: box.box.clone,
+    repoId: box.box.repoId,
+    branch: work.task.source,
+    commit: work.commit,
+    now: new Date(box.clock.now()),
+    taskId: work.task.id,
+    env: box.env,
+  });
 }
 
 /** The git calls a test makes itself, in the owner's copy, with its environment. */

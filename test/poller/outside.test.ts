@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { needsDecisions } from '../../src/decisions/needs.ts';
 import { pollWatchedBranches } from '../../src/poller/cycle.ts';
 import { listOutsideWork, notReverifiedRequirements } from '../../src/poller/outside.ts';
+import { ulid } from '../../src/store/id.ts';
 import { foreignCommit } from '../stale/helpers.ts';
-import { landedTask, outsiderCommit, pollBox, publishedWork, watchedTip } from './helpers.ts';
+import { landedTask, outsiderCommit, pollBox, publishedWork, pushOf, watchedTip } from './helpers.ts';
 
 test('FR-609.1 a push Nova made is not outside work', async () => {
   const box = await pollBox();
@@ -85,6 +88,78 @@ test('FR-609.1 a branch whose history was rewritten is outside work, and the who
     assert.equal(row.to_sha, rewritten);
     assert.ok(row.commits.some((commit) => commit.sha === rewritten), 'the commit that replaced the branch is recorded');
     assert.equal(watchedTip(box, work.task.source), rewritten);
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-609.1 a head Nova force-pushed with a lease is not outside work', async () => {
+  const box = await pollBox();
+  try {
+    const first = await box.box.create({ source: 'feature/owned' });
+    const one = await box.work({ task: first });
+    assert.equal((await pushOf(box, one)).kind, 'pushed');
+    // The watch has seen Nova's own push, so the rewritten head is compared with it.
+    await pollWatchedBranches(box.deps());
+    assert.equal(watchedTip(box, one.task.source), one.commit);
+
+    // The branch is free again, and the next attempt branches from the target: its commit does
+    // not descend from what the branch holds, so Nova replaces the head with a lease.
+    box.db.prepare("UPDATE tasks SET state = 'CANCELLED' WHERE id = ?").run(one.task.id);
+    const task = await box.box.create({ source: 'feature/owned' });
+    const two = await box.work({ task, from: 'target' });
+    const forced = await pushOf(box, two);
+    assert.deepEqual(forced, { kind: 'pushed', created: true, forced: true }, JSON.stringify(forced));
+
+    const report = await pollWatchedBranches(box.deps());
+    assert.deepEqual(report.outside, []);
+    assert.equal(listOutsideWork(box.db).length, 0, 'Nova itself rewrote the head');
+    assert.equal(watchedTip(box, 'feature/owned'), two.commit);
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-609.1 a push nobody answered counts as Nova own while the branch holds it', async () => {
+  const box = await pollBox();
+  try {
+    const work = await box.work();
+    // The push landed and its answer was lost: the row stays an intent, and the branch holds the
+    // commit, so the head the cycle finds there is the one Nova pushed.
+    box.git(['push', '--quiet', 'origin', `${work.commit}:refs/heads/${work.task.source}`]);
+    box.sync();
+    box.db
+      .prepare(
+        "INSERT INTO pushes (id, repo_id, branch, sha, created_branch, state, created_at) VALUES (?, ?, ?, ?, 1, 'intent', ?)",
+      )
+      .run(ulid(new Date(box.clock.now()).getTime()), box.box.repoId, work.task.source, work.commit, new Date(box.clock.now()).toISOString());
+
+    const report = await pollWatchedBranches(box.deps());
+    assert.deepEqual(report.outside, []);
+    assert.equal(listOutsideWork(box.db).length, 0);
+    assert.equal(watchedTip(box, work.task.source), work.commit);
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-609.1 a tip the clone cannot read is skipped, and its tip is not written down', async () => {
+  const box = await pollBox();
+  try {
+    const work = await box.work();
+    assert.equal(watchedTip(box, work.task.source), undefined);
+    // The remote reports a head whose object nobody has, as a force-push between the listing and
+    // the fetch leaves: the fetch cannot bring it, so nothing can be judged about it.
+    writeFileSync(
+      join(box.box.remotes, 'app.git', 'refs', 'heads', work.task.source),
+      `${'0123456789'.repeat(4)}\n`,
+    );
+
+    const report = await pollWatchedBranches(box.deps());
+    assert.deepEqual(report.outside, []);
+    assert.equal(listOutsideWork(box.db).length, 0);
+    assert.equal(watchedTip(box, work.task.source), undefined, 'a branch that could not be read notes no tip');
+    assert.ok(report.problems.length > 0, 'the branch that could not be read is reported');
   } finally {
     await box.close();
   }

@@ -114,3 +114,28 @@ test('FR-609.1 a merge of the target on the branch that is not git automatic mer
     await box.close();
   }
 });
+
+test('FR-609.1 several clean updates between two polls leave the newest head, not the oldest', async () => {
+  const box = await reviewBox();
+  try {
+    const work = await acceptedReview(box);
+    const first = cleanUpdate(box, work.task.source);
+    const second = cleanUpdate(box, work.task.source);
+    assert.notEqual(first, second);
+
+    const report = await pollWatchedBranches(box.deps());
+    assert.deepEqual(report.outside, []);
+    assert.equal(listOutsideWork(box.db).length, 0);
+
+    const after = prRow(box.db, work.task.id);
+    assert.equal(after['head_sha'], second, 'the head the branch holds is the newest update');
+    assert.equal(after['content_head'], work.commit, 'both updates kept the content they replaced');
+    assert.equal(watchedTip(box, work.task.source), second);
+
+    const pr = { id: String(after['id']), review_head: String(after['review_head']) };
+    assert.equal(reviewCovers(box.db, pr, second), true);
+    assert.equal(reviewCovers(box.db, pr, first), true);
+  } finally {
+    await box.close();
+  }
+});

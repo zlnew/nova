@@ -100,10 +100,18 @@ function testPatternGlobs(config: Config | undefined): string[] {
   return [...globs];
 }
 
-/** True when a done `pushes` row says Nova pushed this commit to this branch. */
+/**
+ * True when a `pushes` row says Nova pushed this commit to this branch.
+ *
+ * A push the remote never answered stays an `intent`, and it may have landed all the same: the row
+ * says Nova tried exactly this commit on exactly this branch, and the branch holding it is holding
+ * Nova's work. A `failed` row is an attempt the remote refused, so it accounts for nothing.
+ */
 function pushedByNova(db: DatabaseSync, repoId: string, branch: string, sha: string): boolean {
   const row = db
-    .prepare("SELECT 1 AS found FROM pushes WHERE repo_id = ? AND branch = ? AND sha = ? AND state = 'done' LIMIT 1")
+    .prepare(
+      "SELECT 1 AS found FROM pushes WHERE repo_id = ? AND branch = ? AND sha = ? AND state IN ('done', 'intent') LIMIT 1",
+    )
     .get(repoId, branch, sha) as Record<string, unknown> | undefined;
   return row !== undefined;
 }
@@ -150,12 +158,13 @@ async function outsideOf(input: {
   readonly reader: ReturnType<typeof branchReader>;
   readonly db: DatabaseSync;
   readonly config: Config | undefined;
-  readonly landed: ReadonlyMap<string, readonly string[]>;
+  /** Read only once it is needed, so a cycle that finds no outside work reads nothing. */
+  readonly landed: () => Promise<ReadonlyMap<string, readonly string[]>>;
 }): Promise<{ readonly commits: readonly CommitLine[]; readonly files: readonly string[]; readonly touched: readonly string[] }> {
   const commits = (await input.reader.commitsBetween(input.from, input.to)) ?? [];
   const files = (await input.reader.filesBetween(input.from, input.to)) ?? [];
   const touched = requirementsTouchedBy(input.db, input.repoId, files, {
-    landedFiles: input.landed,
+    landedFiles: await input.landed(),
     testPatterns: testPatternGlobs(input.config),
     checkFiles: [],
   });
@@ -254,6 +263,10 @@ async function walkRange(
  * before, because a clean update brings the target in without changing the change. Recording
  * both keeps an accepted review bound to the same content (FR-410.3), and the head it is bound to
  * is the one a later run judges, so the fresh run FR-609.1 asks for is the next submission's.
+ *
+ * The updates are applied oldest first, and each only while the row still holds the head it
+ * replaced: several updates can land between two cycles, and the newest is the one the branch
+ * holds. Returns whether any row moved.
  */
 function recordCleanUpdate(
   db: DatabaseSync,
@@ -262,19 +275,25 @@ function recordCleanUpdate(
   head: string,
   previous: string,
   now: Date,
-): void {
-  withTx(db, (tx) => {
+): boolean {
+  return withTx(db, (tx) => {
     const rows = tx
       .prepare(
-        `SELECT id, head_sha FROM managed_prs
+        `SELECT id FROM managed_prs
           WHERE repo_id = ? AND source = ? AND state NOT IN ('closed', 'merged')
           ORDER BY created_at, id`,
       )
       .all(repoId, watch.branch) as Array<Record<string, unknown>>;
+    let moved = false;
     for (const row of rows) {
       const id = String(row['id']);
       const content = contentHeadOf(tx, id, previous);
-      tx.prepare('UPDATE managed_prs SET head_sha = ?, content_head = ? WHERE id = ?').run(head, content, id);
+      // Only a row that still holds the head this update replaced moves: a submission that
+      // arrived after the update, or a newer update on top of it, is the newer truth.
+      const updated = tx
+        .prepare('UPDATE managed_prs SET head_sha = ?, content_head = ? WHERE id = ? AND head_sha = ?')
+        .run(head, content, id, previous);
+      if (Number(updated.changes) !== 1) continue;
       appendEvent(tx, {
         actor: 'service',
         route: 'service',
@@ -283,7 +302,9 @@ function recordCleanUpdate(
         data: { from: previous, to: head },
         now,
       });
+      moved = true;
     }
+    return moved;
   });
 }
 
@@ -346,7 +367,13 @@ async function watchRepo(
     ...(deps.signal === undefined ? {} : { signal: deps.signal }),
     ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
   });
-  const landed = await landedFilesOf(deps.db, repo.id, reader);
+  // The landed files of the completed tasks are read only when an outside change is found: a
+  // cycle that finds none reads nothing about them.
+  let landed: ReadonlyMap<string, readonly string[]> | null = null;
+  const landedFiles = async (): Promise<ReadonlyMap<string, readonly string[]>> => {
+    if (landed === null) landed = await landedFilesOf(deps.db, repo.id, reader);
+    return landed;
+  };
 
   for (const watch of watches) {
     const tip = remote.heads.get(watch.branch);
@@ -356,10 +383,21 @@ async function watchRepo(
       continue;
     }
 
+    // Nothing is judged about a commit this clone cannot read: a fetch that failed, or a head
+    // that moved between the listing and the fetch, leaves a tip nobody here can walk. The branch
+    // is left as it was and its tip is not written down, so the next cycle reads it again.
+    if ((await reader.treeOf(tip)) === null) {
+      problems.push(`the tip ${tip} of ${watch.branch} could not be read, so the branch was not judged`);
+      continue;
+    }
+
     try {
       let recorded: OutsideInput | null = null;
 
-      if (watch.baseline === null) {
+      if (pushedByNova(deps.db, repo.id, watch.branch, tip)) {
+        // Nova pushed this head, whether or not the answer reached it: what the branch carries is
+        // Nova's own work, and a lease force-push is the same answer as a plain one (FR-609.1).
+      } else if (watch.baseline === null) {
         // The branch did not exist when it started being watched, so anything it holds now was
         // put there by somebody other than Nova — the first push included (FR-609.4).
         const target = watch.targets.length === 0 ? undefined : remote.heads.get(watch.targets[0] ?? '');
@@ -375,7 +413,7 @@ async function watchRepo(
           reader,
           db: deps.db,
           config,
-          landed,
+          landed: landedFiles,
         });
         recorded = { repo_id: repo.id, branch: watch.branch, from_sha: target, to_sha: tip, kind: 'push', ...found };
       } else if ((await reader.ancestor(watch.baseline, tip)) === false) {
@@ -388,7 +426,7 @@ async function watchRepo(
           reader,
           db: deps.db,
           config,
-          landed,
+          landed: landedFiles,
         });
         recorded = {
           repo_id: repo.id,
@@ -402,7 +440,7 @@ async function watchRepo(
         // A landing the merge and landing work recognises as its own.
       } else {
         const walk = await walkRange(deps.db, repo.id, reader, watch, tip, watch.baseline);
-        for (const update of walk.clean) {
+        for (const update of [...walk.clean].reverse()) {
           recordCleanUpdate(deps.db, repo.id, watch, update.head, update.previous, now);
         }
         if (walk.outside.length > 0) {
@@ -418,7 +456,7 @@ async function watchRepo(
             commits: (commits ?? []).filter((commit) => moved.includes(commit.sha)),
             files,
             touched: requirementsTouchedBy(deps.db, repo.id, files, {
-              landedFiles: landed,
+              landedFiles: await landedFiles(),
               testPatterns: testPatternGlobs(config),
               checkFiles: [],
             }),

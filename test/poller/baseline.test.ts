@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { pollWatchedBranches } from '../../src/poller/cycle.ts';
 import { listOutsideWork } from '../../src/poller/outside.ts';
+import { publishSubmission } from '../../src/publish/publish.ts';
 import { loadTask } from '../../src/tasks/store.ts';
 import { firstPushOf, outsiderCommit, pollBox, watchedTip } from './helpers.ts';
 
@@ -79,6 +80,25 @@ test('FR-609.4 any other watched branch baseline is its tip when it was first wa
     assert.equal(rows.length, 1);
     assert.equal(rows[0]?.from_sha, first);
     assert.equal(rows[0]?.branch, 'build/one');
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-609.4 the first push of an absent branch is not outside work when Nova made it', async () => {
+  const box = await pollBox();
+  try {
+    const task = await box.box.create({ source: 'feature/absent' });
+    assert.equal(task.source_base, null);
+    const work = await box.work({ task });
+    // Nova's own push is what makes the branch, so the head the cycle finds there is Nova's.
+    const published = await publishSubmission(box.deps(), work.claimed);
+    assert.equal(published.kind, 'published', JSON.stringify(published));
+
+    const report = await pollWatchedBranches(box.deps());
+    assert.deepEqual(report.outside, []);
+    assert.equal(listOutsideWork(box.db).length, 0, "the branch was made by Nova's own push");
+    assert.equal(watchedTip(box, 'feature/absent'), work.commit);
   } finally {
     await box.close();
   }
