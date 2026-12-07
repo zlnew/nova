@@ -15,9 +15,14 @@
  *
  * What a crash can leave behind is one intent row and nothing else. The step is written to be run
  * again: a branch that already holds the commit answers `already` and is not pushed twice, and the
- * run's verdict was written before this step began, so nothing it does can lose it. A push that
- * keeps being refused is given up on after a few tries, and the run then publishes the head it
- * judged: a branch nobody may move is not a reason to verify the same change forever.
+ * run's verdict was written before this step began, so nothing it does can lose it.
+ *
+ * A refusal is answered by what a retry could change. One that no retry can (the branch is one no
+ * task may push to, or it holds work nobody judged) settles at once: the run publishes the head it
+ * judged, the verdict is posted there, and why is logged, so a pull request is never left on a
+ * pending status that nothing will ever move. One the remote itself made is tried a few times and
+ * settles the same way after that. One that decided nothing — a host that is not there, a git that
+ * could not run — is not counted at all: those are the conditions that do change by themselves.
  */
 import type { DatabaseSync } from 'node:sqlite';
 import type { DecisionEnv } from '../decisions/kinds.ts';
@@ -31,7 +36,7 @@ import { withTx } from '../store/db.ts';
 import type { TaskRow } from '../tasks/store.ts';
 import { pushFastForward } from './push.ts';
 
-/** How many refused pushes of one merge result are tried before the head is published instead. */
+/** How many notifications of a refusal by the remote are tried before the head is published instead. */
 export const MAX_MERGE_PUSH_ATTEMPTS = 3;
 
 /** Everything the step reads: the store, the state directory, and the owner's own git access. */
@@ -50,7 +55,10 @@ export interface MergeStepDeps {
 export type MergePublish =
   /** The run's evidence names a published commit, and the branch holds it. */
   | { readonly kind: 'settled'; readonly commit: string; readonly pushed: boolean }
-  /** The push kept being refused, so the head the run judged is what the run publishes. */
+  /**
+   * The push was refused in a way no retry can change, or was refused by the remote once too
+   * often, so the head the run judged is what the run publishes.
+   */
   | { readonly kind: 'given-up'; readonly commit: string; readonly cause: string }
   /** There was nothing to do: nothing passed, or the pull request is gone. */
   | { readonly kind: 'skipped'; readonly cause: string }
@@ -100,6 +108,28 @@ function markPublished(deps: MergeStepDeps, pr: ManagedPrRow, run: RunRow, commi
 }
 
 /**
+ * Settles a run on the head it judged, because its merge result is not going on the branch.
+ *
+ * The verdict is what the pull request carries from here: posting it on the head the run judged is
+ * the honest answer to a branch Nova may not move, and it is what stops the disclosure from being
+ * retried every cycle for a push that will never land. The refusal is logged once, here, so a
+ * person looking at a green check can find out that the target's commits are not in it.
+ */
+function giveUp(deps: MergeStepDeps, pr: ManagedPrRow, run: RunRow, commit: string, cause: string, attempts: number): MergePublish {
+  markPublished(deps, pr, run, run.head);
+  deps.log?.write({
+    level: 'warn',
+    event: 'pr.merge_not_published',
+    repo: pr.repo_id,
+    branch: pr.source,
+    sha: commit,
+    attempts,
+    cause,
+  });
+  return { kind: 'given-up', commit: run.head, cause };
+}
+
+/**
  * Pushes a passing run's merge result to the task branch, and records it as the run's published
  * commit.
  *
@@ -139,20 +169,7 @@ export async function publishMergeResult(
   if (refused >= MAX_MERGE_PUSH_ATTEMPTS) {
     // A branch nobody may move is not a reason to verify the same change forever: the run keeps
     // the head it judged as what it published, and the refusal stays in the log and in `pushes`.
-    markPublished(deps, pr, run, run.head);
-    deps.log?.write({
-      level: 'warn',
-      event: 'pr.merge_given_up',
-      repo: repo.id,
-      branch: pr.source,
-      sha: commit,
-      attempts: refused,
-    });
-    return {
-      kind: 'given-up',
-      commit: run.head,
-      cause: `the push of ${commit} to ${pr.source} kept being refused, so the head is what the run publishes`,
-    };
+    return giveUp(deps, pr, run, commit, `the remote refused the push of ${commit} to ${pr.source} ${String(refused)} times`, refused);
   }
 
   const pushed = await pushFastForward({
@@ -171,7 +188,22 @@ export async function publishMergeResult(
     ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
   });
   if (pushed.kind === 'failed') {
-    deps.log?.write({ level: 'warn', event: 'pr.merge_push_failed', branch: pr.source, sha: commit, cause: pushed.cause });
+    deps.log?.write({
+      level: 'warn',
+      event: 'pr.merge_push_failed',
+      repo: repo.id,
+      branch: pr.source,
+      sha: commit,
+      refusal: pushed.refusal,
+      cause: pushed.cause,
+    });
+    // Nothing was decided, so nothing counts: a host that is not there, or a git that could not
+    // run, is tried again on the next cycle and is not a refusal anything has to give up on.
+    if (pushed.refusal === 'transient') return { kind: 'failed', cause: pushed.cause };
+    // No retry can change the answer, so waiting for one would leave the pull request pending
+    // forever: the run settles on the head it judged, and the refusal says why.
+    if (pushed.refusal !== 'remote') return giveUp(deps, pr, run, commit, pushed.cause, 0);
+    // The remote answered, and another try may land it: this one is retried, up to the maximum.
     return { kind: 'failed', cause: pushed.cause };
   }
 
