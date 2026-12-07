@@ -119,6 +119,33 @@ function isAncestor(bare: string, env: NodeJS.ProcessEnv, ancestor: string, desc
 }
 
 /**
+ * Copies the branch's own commits onto the target one by one, as GitHub's rebase merge does: each
+ * keeps its author and message, gets GitHub as its committer, and merge commits are left out.
+ * Answers null for a branch with nothing of its own to copy.
+ */
+function rebaseOnto(bare: string, env: NodeJS.ProcessEnv, tip: string, head: string): MergedInRemote | null {
+  const own = gitIn(bare, env, ['rev-list', '--reverse', '--topo-order', '--no-merges', head, '--not', tip])
+    .split('\n')
+    .filter((line) => line !== '');
+  let sha = tip;
+  let parent = tip;
+  let tree = '';
+  for (const commit of own) {
+    tree = gitIn(bare, env, ['merge-tree', '--write-tree', `--merge-base=${commit}^`, sha, commit]).split('\n')[0]?.trim() ?? '';
+    if (tree === '') return null;
+    const [name = '', email = '', date = ''] = gitIn(bare, env, ['log', '-1', '--format=%an%x00%ae%x00%aI', commit]).split('\u0000');
+    const message = gitIn(bare, env, ['log', '-1', '--format=%B', commit]);
+    parent = sha;
+    sha = gitIn(
+      bare,
+      { ...env, GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_AUTHOR_DATE: date },
+      ['-c', 'user.name=GitHub', '-c', 'user.email=noreply@github.com', 'commit-tree', tree, '-p', sha, '-m', message],
+    );
+  }
+  return own.length === 0 ? null : { sha, parents: [parent], tree };
+}
+
+/**
  * Makes the commit one merge of the method calls for, and moves the target branch to it.
  *
  * This is the git half of the fake GitHub's merge: a merge commit of the target tip and the head,
@@ -149,6 +176,18 @@ export function mergeInRemote(options: BridgeOptions, input: MergeInRemoteInput)
     }
   } catch {
     return null;
+  }
+
+  if (input.method === 'rebase') {
+    try {
+      const rebased = rebaseOnto(bare, env, tip, head);
+      if (rebased !== null) {
+        gitIn(bare, env, ['update-ref', `refs/heads/${input.base}`, rebased.sha]);
+        return rebased;
+      }
+    } catch {
+      return null;
+    }
   }
 
   const parents = input.method === 'merge' ? [tip, head] : [tip];

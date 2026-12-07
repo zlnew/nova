@@ -134,3 +134,25 @@ test('a pull request GitHub still has open is published for', async () => {
     await box.close();
   }
 });
+
+test('a pull request closed on GitHub is not opened again before any cycle recorded the close', async () => {
+  const box = await mergingBox({ merger: 'owner' });
+  try {
+    const work = await box.work();
+    assert.equal((await publishSubmission(box.deps(), work.claimed)).kind, 'published');
+    const number = numberFor(box, work);
+
+    const closed = await apiOf(box).patchPull(number, { state: 'closed' });
+    assert.equal(closed.ok, true, JSON.stringify(closed));
+
+    const submitted = await publishSubmission(box.deps(), work.claimed);
+    assert.equal(submitted.kind, 'skipped', JSON.stringify(submitted));
+    const settled = await publishOutcome(box.deps(), work.claimed);
+    assert.equal(settled.kind, 'skipped', JSON.stringify(settled));
+
+    assert.equal(numberFor(box, work), number, 'the row still names the pull request the owner closed');
+    assert.equal(box.repo.pulls.length, 1, 'no second pull request was opened');
+  } finally {
+    await box.close();
+  }
+});

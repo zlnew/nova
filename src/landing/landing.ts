@@ -267,7 +267,7 @@ async function directPushOf(
  *
  * A target the watch walked before this read could know what moved there records the landing's
  * commit as somebody else's push, alone or beside commits that really are somebody else's. Only
- * the landing's own commit is retired: the rest stays, with the files and requirements of what is
+ * the landing's own commits are retired, which for a rebase is the whole chain: the rest stays, with the files and requirements of what is
  * left, and a rewrite row stays even when nothing is left to report (FR-609.1, FR-609.2).
  */
 async function retirementsOf(
@@ -276,10 +276,13 @@ async function retirementsOf(
   pr: ManagedPrRow,
   mergeCommit: string,
 ): Promise<OutsideRetirement[]> {
-  const rows = outsideRowsNaming(deps.db, pr.repo_id, pr.target, mergeCommit);
+  const copies = pr.head_sha === null ? [] : await reader.rebaseCopies(mergeCommit, pr.head_sha);
+  const own = new Set([mergeCommit, ...copies]);
+  const named = [...own].flatMap((sha) => outsideRowsNaming(deps.db, pr.repo_id, pr.target, sha));
+  const rows = new Map(named.map((row) => [row.id, row])).values();
   const retirements: OutsideRetirement[] = [];
   for (const row of rows) {
-    const plan = withoutCommits(row, new Set([mergeCommit]));
+    const plan = withoutCommits(row, own);
     if (plan.remove) {
       retirements.push({
         id: row.id,
@@ -306,7 +309,7 @@ async function retirementsOf(
       id: row.id,
       kind: row.kind,
       from_sha: row.from_sha,
-      to_sha: row.to_sha === mergeCommit ? newest : row.to_sha,
+      to_sha: own.has(row.to_sha) ? newest : row.to_sha,
       commits: plan.commits,
       files,
       touched,
@@ -536,6 +539,15 @@ export function landingSeam(db: DatabaseSync): LandingSeam {
         )
         .get(repoId, branch, sha) as Record<string, unknown> | undefined;
       return row !== undefined;
+    },
+    headOf(repoId, branch, sha) {
+      const row = db
+        .prepare(
+          `SELECT p.head_sha AS head FROM landings l JOIN managed_prs p ON p.id = l.pr_id
+            WHERE p.repo_id = ? AND p.target = ? AND l.merge_commit_sha = ? LIMIT 1`,
+        )
+        .get(repoId, branch, sha) as Record<string, unknown> | undefined;
+      return typeof row?.['head'] === 'string' ? row['head'] : null;
     },
   };
 }

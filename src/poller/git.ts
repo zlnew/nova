@@ -115,6 +115,15 @@ export interface BranchReader {
   commitsBetween(from: string, to: string): Promise<readonly CommitLine[] | null>;
   /** The files one range changes, as git names them. */
   filesBetween(from: string, to: string): Promise<readonly string[] | null>;
+  /**
+   * The commits under `landing` that a rebase merge copied from `head`'s own, newest first.
+   *
+   * GitHub rebases a branch as a chain of new commits and names only the last. A commit counts
+   * while the chain is unbroken: the one above it counts, it changes what one of the head's
+   * commits changes, and it was committed by whoever committed the landing. Empty when the
+   * landing itself copies nothing, or git could not say.
+   */
+  rebaseCopies(landing: string, head: string): Promise<readonly string[]>;
 }
 
 /** One local read: the arguments, and whether an empty answer is a failure. */
@@ -196,6 +205,30 @@ export function branchReader(repo: PollRepoGit, deps: PollGitDeps): BranchReader
         .split('\n')
         .map((line) => line.trim())
         .filter((line) => line !== '');
+    },
+    rebaseCopies: async (landing, head) => {
+      const result = await read(
+        ['-C', cwd, 'log', '--left-right', '--cherry-mark', '--format=%m%x00%H%x00%P%x00%cn%x00%ce', `${landing}...${head}`],
+        { allowEmpty: true },
+      );
+      if (!result.ok) return [];
+      const rows = new Map<string, { equal: boolean; parents: string[]; committer: string }>();
+      for (const line of result.stdout.split('\n')) {
+        const [mark, sha, parents = '', name = '', email = ''] = line.split('\u0000');
+        if (sha === undefined) continue;
+        rows.set(sha, { equal: mark === '=', parents: parents.split(' ').filter((p) => p !== ''), committer: `${name} ${email}` });
+      }
+      const top = rows.get(landing);
+      if (top === undefined || !top.equal || top.parents.length !== 1) return [];
+      const copies: string[] = [];
+      let sha = top.parents[0];
+      while (sha !== undefined) {
+        const row = rows.get(sha);
+        if (row === undefined || !row.equal || row.parents.length !== 1 || row.committer !== top.committer) break;
+        copies.push(sha);
+        sha = row.parents[0];
+      }
+      return copies;
     },
   };
 }

@@ -49,6 +49,8 @@ export interface LandingSeam {
    * one of the three merge methods (FR-608). A landing is accounted work, never outside work.
    */
   isLanding(repoId: string, branch: string, sha: string): boolean;
+  /** The head of the pull request that landed as `sha`, when the store knows it. */
+  headOf?(repoId: string, branch: string, sha: string): string | null;
 }
 
 /** No landing is recognised by this build: the watch sees every move as Nova's or as outside. */
@@ -286,6 +288,8 @@ async function walkRange(
   // Set once the walk has gone below a landing: the commit it was made on top of can be older
   // than the tip this branch is compared from, and nothing below that is in the range judged here.
   let lowered = false;
+  // The commits under a rebase landing that are its copies of the pull request's own.
+  const copies = new Set<string>();
 
   for (let step = 0; step < MAX_WALK && sha !== null && sha !== baseline; step += 1) {
     const current: string = sha;
@@ -294,7 +298,7 @@ async function walkRange(
       boundary = current;
       break;
     }
-    const landing = landings.isLanding(repoId, watch.branch, current);
+    const landing = copies.has(current) || landings.isLanding(repoId, watch.branch, current);
     const previous: string | null = landing ? null : await cleanUpdateOf(reader, watch, current);
     if (previous !== null) {
       clean.push({ previous, head: current });
@@ -307,6 +311,8 @@ async function walkRange(
       // judged on its own.
       boundary = current;
       lowered = true;
+      const head = copies.has(current) ? null : (landings.headOf?.(repoId, watch.branch, current) ?? null);
+      if (head !== null) for (const copy of await reader.rebaseCopies(current, head)) copies.add(copy);
     } else if (!reported.has(current)) {
       outside.push(current);
     }

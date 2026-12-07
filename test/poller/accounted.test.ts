@@ -10,7 +10,7 @@ import {
   withoutCommits,
 } from '../../src/poller/outside.ts';
 import { outsiderCommit } from './helpers.ts';
-import { landingRow, mergingBox, ownerMerge, pollOf, taskOf, verifiedWork } from '../landing/helpers.ts';
+import { landingRow, mergingBox, numberFor, ownerMerge, pollOf, taskOf, verifiedWork } from '../landing/helpers.ts';
 import { prRow } from '../stale/helpers.ts';
 
 test('FR-609.1 a merge the watch could not recognise yet is not left as outside work', async () => {
@@ -225,25 +225,27 @@ test('FR-609.1 a rewrite is not unmade by retiring the landing commit from it', 
   }
 });
 
+/** Verified work on a branch that already held two commits, so a rebase of it is a chain. */
+async function workOnTwoCommits(box: Awaited<ReturnType<typeof mergingBox>>) {
+  const task = await box.box.create({ source: 'feature/two', target: 'main' });
+  box.git(['fetch', '--quiet', 'origin']);
+  box.git(['checkout', '--quiet', '-B', task.source, 'origin/main']);
+  const identity = ['-c', 'user.name=Owner', '-c', 'user.email=owner@example.test'];
+  box.box.write('src/first.txt', 'the first commit\n');
+  box.git(['add', 'src/first.txt']);
+  box.git([...identity, 'commit', '--quiet', '-m', 'feat: a first commit']);
+  box.box.write('src/second.txt', 'the second commit\n');
+  box.git(['add', 'src/second.txt']);
+  box.git([...identity, 'commit', '--quiet', '-m', 'feat: a second commit']);
+  box.git(['push', '--quiet', 'origin', task.source]);
+  box.sync();
+  return verifiedWork(box, 'verified', { task });
+}
+
 test('FR-609.1 a rebase landing of more than one commit is not outside work', async () => {
   const box = await mergingBox({ merger: 'owner' });
   try {
-    // A branch of two commits before the work starts, so the rebase GitHub makes is a chain of
-    // its own commits on the target rather than one commit.
-    const task = await box.box.create({ source: 'feature/two', target: 'main' });
-    box.git(['fetch', '--quiet', 'origin']);
-    box.git(['checkout', '--quiet', '-B', task.source, 'origin/main']);
-    const identity = ['-c', 'user.name=Owner', '-c', 'user.email=owner@example.test'];
-    box.box.write('src/first.txt', 'the first commit\n');
-    box.git(['add', 'src/first.txt']);
-    box.git([...identity, 'commit', '--quiet', '-m', 'feat: a first commit']);
-    box.box.write('src/second.txt', 'the second commit\n');
-    box.git(['add', 'src/second.txt']);
-    box.git([...identity, 'commit', '--quiet', '-m', 'feat: a second commit']);
-    box.git(['push', '--quiet', 'origin', task.source]);
-    box.sync();
-
-    const work = await verifiedWork(box, 'verified', { task });
+    const work = await workOnTwoCommits(box);
     await pollOf(box);
 
     const merged = await ownerMerge(box, work, 'rebase');
@@ -259,5 +261,53 @@ test('FR-609.1 a rebase landing of more than one commit is not outside work', as
     assert.equal(landingRow(box.db, work)['merge_commit_sha'], merged);
   } finally {
     await box.close();
+  }
+});
+
+test('FR-609.1 a rebase landing recorded while its read failed is retired whole', async () => {
+  const box = await mergingBox({ merger: 'owner' });
+  try {
+    const work = await workOnTwoCommits(box);
+    await pollOf(box);
+    await ownerMerge(box, work, 'rebase');
+
+    box.fake.fail({ match: `/repos/acme/app/pulls/${String(numberFor(box, work))}`, status: 422, times: 1 });
+    await pollOf(box);
+    const before = listOutsideWork(box.db).filter((entry) => entry.branch === 'main');
+    assert.equal(before.length, 1, JSON.stringify(before));
+    assert.ok((before[0]?.commits.length ?? 0) > 1, 'the walk recorded the whole chain');
+
+    await pollOf(box);
+    assert.deepEqual(
+      listOutsideWork(box.db).filter((entry) => entry.branch === 'main'),
+      [],
+      'every commit of the rebase is the landing',
+    );
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-609.2 a push under a rebase landing of several commits stays reported, alone', async () => {
+  for (const readFails of [false, true]) {
+    const box = await mergingBox({ merger: 'owner' });
+    try {
+      const work = await workOnTwoCommits(box);
+      await pollOf(box);
+      const pushed = outsiderCommit(box, 'main', { 'src/pushed.txt': 'pushed without a merge\n' }, 'pushed straight to the target');
+      await ownerMerge(box, work, 'rebase');
+
+      if (readFails) {
+        box.fake.fail({ match: `/repos/acme/app/pulls/${String(numberFor(box, work))}`, status: 422, times: 1 });
+        await pollOf(box);
+      }
+      await pollOf(box);
+      const rows = listOutsideWork(box.db).filter((entry) => entry.branch === 'main');
+      assert.equal(rows.length, 1, `readFails=${String(readFails)} ${JSON.stringify(rows)}`);
+      assert.deepEqual(rows[0]?.commits.map((commit) => commit.sha), [pushed], `readFails=${String(readFails)}`);
+      assert.deepEqual(rows[0]?.files, ['src/pushed.txt'], `readFails=${String(readFails)}`);
+    } finally {
+      await box.close();
+    }
   }
 });

@@ -285,19 +285,15 @@ function gone(deps: PublishDeps, subject: RunSubject): string | null {
  * A step that would push for a pull request, write to it or open one for its branch asks GitHub
  * about the pull request the task already has, in the turn it acts: a merge is known only from a
  * read, and neither a row nor a memory of a pass can say whether one happened since. A merged pull
- * request is left to the landing that decides it, and a read that did not answer leaves the step
- * for the next cycle — a guess there opens a second pull request for the same branch and pushes a
+ * request is left to the landing that decides it, one closed without merging is left to the cycle
+ * that records the close, and a read that did not answer leaves the step for the next cycle — a guess there opens a second pull request for the same branch and pushes a
  * branch a merge deleted back into place (FR-608.1).
- *
- * A pull request GitHub closed without merging is not answered differently: nothing landed, and
- * the cycle that reads it is what records the close.
  */
 async function notOpen(api: GitHubApi, pr: ManagedPrRow): Promise<string | null> {
   if (pr.number === null) return null;
   const state = await pullStateOf(api, { number: pr.number, pr_etag: pr.pr_etag });
-  // An open pull request is the step's to write to, and one closed without merging landed
-  // nothing: the row is what the cycle's read records, and the step is not what answers it.
-  if (state.kind === 'open' || state.kind === 'closed') return null;
+  if (state.kind === 'open') return null;
+  if (state.kind === 'closed') return `pull request ${String(pr.number)} is closed on GitHub`;
   if (state.kind === 'merged') {
     return `pull request ${String(pr.number)} is merged, and the landing is what decides its task`;
   }
@@ -325,7 +321,7 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
   const ready = apiFor(deps, repo);
   if ('paused' in ready) return { kind: 'paused', cause: ready.paused };
 
-  // Nothing is pushed for a pull request GitHub does not answer as open or closed: a merge that
+  // Nothing is pushed for a pull request GitHub does not answer as open: a merge that
   // deleted the branch would otherwise have it pushed back, and a second pull request opened.
   const notNow = await notOpen(ready.api, live.pr);
   if (notNow !== null) return { kind: 'skipped', cause: notNow };
