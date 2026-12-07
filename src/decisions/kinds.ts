@@ -20,6 +20,7 @@ import type { BlobStore } from '../store/blobs.ts';
 import { isOpName } from '../service/ops.ts';
 import { configApproveKind } from '../config/kind.ts';
 import { outsideAckKind } from '../poller/kind.ts';
+import { targetPauseKind, targetResumeKind } from '../registry/decision.ts';
 import { passphraseResetKind } from '../ui/passphrase.ts';
 import { specApproveKind } from '../specs/kind.ts';
 import { taskApproveKind, taskCancelKind, taskReviewKind, taskUnblockKind } from '../tasks/kind.ts';
@@ -138,6 +139,8 @@ export const BUILT_IN_DECISION_KINDS: readonly DecisionKind[] = [
   outsideAckKind,
   passphraseResetKind,
   specApproveKind,
+  targetPauseKind,
+  targetResumeKind,
   taskApproveKind,
   taskCancelKind,
   taskReviewKind,
