@@ -104,12 +104,16 @@ export function createLimiter(clock: LimiterClock = systemClock): GitHubLimiter 
     beforeCreate: async (signal, deadlineAt) => {
       // Looked at again after every sleep: while this write waited, the one before it may have
       // ended later than expected, a refusal may have paused everything, or another waiter may
-      // have taken the turn. Taking it and leaving the loop happen together, so only one does.
+      // have taken the turn. Each of those moves the turn past the instant waited for, and only
+      // then is there more to wait. Taking the turn and leaving the loop happen together.
+      let waitedFor = Number.NEGATIVE_INFINITY;
       for (;;) {
         if (aborted(signal)) return false;
-        const wait = Math.max(nextCreateAt - clock.now(), pausedUntil - clock.now());
+        const due = Math.max(nextCreateAt, pausedUntil);
+        const wait = due - clock.now();
         if (deadlineAt !== undefined && clock.now() + wait > deadlineAt) return false;
-        if (wait <= 0) break;
+        if (wait <= 0 || due <= waitedFor) break;
+        waitedFor = due;
         await clock.sleep(wait, signal);
       }
       nextCreateAt = clock.now() + CONTENT_INTERVAL_MS;
