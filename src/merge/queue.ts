@@ -382,6 +382,15 @@ async function reconcileMerges(deps: PublishDeps, now: Date): Promise<MergeEntry
 
     const merged = read.body.merged;
     const sha = read.body.merge_commit_sha;
+    if (!merged && read.body.state === 'closed') {
+      // Closed without a merge: the pull request is over. The row records what GitHub holds, so
+      // nothing queues a merge for it again, and the entry leaves instead of going back in line.
+      withTx(deps.db, (tx) => {
+        tx.prepare("UPDATE managed_prs SET state = 'closed' WHERE id = ? AND state != 'closed'").run(row.pr_id);
+      });
+      entries.push(dropEntry(deps, row.id, row, 'GitHub closed the pull request without merging it', now));
+      continue;
+    }
     withTx(deps.db, (tx) => {
       if (merged) {
         tx.prepare("UPDATE merge_queue SET state = 'done', attempt = 'done', result_sha = ?, reason = NULL WHERE id = ?").run(

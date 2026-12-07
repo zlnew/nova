@@ -373,6 +373,28 @@ test('FR-606.3 a merge call the answer never came back from is not asked again, 
   }
 });
 
+test('FR-701.3 a closed pull request GitHub never merged is dropped, not put back in line', async () => {
+  const box = await mergingBox();
+  try {
+    const work = await verifiedWork(box);
+    const id = queueEntry(box, work);
+    const pull = box.repo.pulls[0];
+    assert.ok(pull !== undefined);
+    // Closed on GitHub by hand while Nova's call was out: there is nothing left to merge.
+    pull.state = 'closed';
+    box.db.prepare("UPDATE merge_queue SET state = 'merging', attempt = 'calling' WHERE id = ?").run(id);
+
+    const entries = await runMergeQueue(box.deps());
+    assert.equal(entries.filter((entry) => entry.kind === 'reconciled').length, 0, JSON.stringify(entries));
+    assert.match(entryOf(entries, 'dropped').cause, /closed/);
+    assert.equal(queueRows(box.db).length, 0);
+    assert.equal(prRow(box.db, work.task.id)['state'], 'closed', 'what GitHub holds is recorded');
+    assert.equal(mergeRequests(box).length, 0);
+  } finally {
+    await box.close();
+  }
+});
+
 test('FR-701.3 a merge call a restart found in flight is settled by reading the pull request, never sent twice', async () => {
   const box = await mergingBox();
   try {
