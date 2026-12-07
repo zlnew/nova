@@ -128,20 +128,26 @@ interface VerifiedTree {
 }
 
 /**
- * The tree the newest run judged, when that run still describes the pull request.
+ * The tree the newest run judged, when that run still describes the pull request and judged it
+ * before the merge.
  *
  * The merge result a passing run built is the content the target would hold, so its tree is the
  * answer to "did what landed get verified". It is only that run's answer while the run describes
- * what merged: a head the run never judged, a spec or a config version approved since, or a
- * verdict that was not a pass leaves nothing to compare with.
+ * what merged: a head the run never judged, a spec or a config version approved since, a verdict
+ * that was not a pass, or a run whose target already held the merge leaves nothing to compare
+ * with. The last one is the difference between a run that judged the work and a run that judged
+ * the work after it was merged: with the head already on the target there is nothing left for a
+ * gate to compare, so a gate that would have failed passes on its own absence.
  */
 function verifiedTreeOf(
   db: DatabaseSync,
   pr: ManagedPrRow,
   run: RunRow | undefined,
   task: TaskRow | undefined,
+  afterMerge: boolean,
 ): VerifiedTree {
   if (run === undefined) return { tree: null, cause: 'the pull request has no finished run' };
+  if (afterMerge) return { tree: null, cause: 'the run judged the target after the merge, not the work' };
   // A run the owner accepted is a pass: the review stands for the gate it closed, and it is a
   // review of this content or the run is still waiting for one (FR-410.2, FR-411.1).
   if (!runIsPassing(db, run, pr)) return { tree: null, cause: `the newest run came to ${run.outcome ?? 'nothing'}` };
@@ -162,6 +168,23 @@ function verifiedTreeOf(
 function subjectOf(repo: LandingRepo | undefined, pr: ManagedPrRow): string {
   const name = repo === undefined ? pr.repo_id : `${repo.gh_owner}/${repo.gh_name}`;
   return `${name}#${pr.number === null ? '' : String(pr.number)}`;
+}
+
+/**
+ * True when a run judged the work after it was merged, so its verdict is about nothing.
+ *
+ * A run whose target tip already holds the landing — the merge commit itself, a commit made on
+ * top of it, or a target the head's own commits are in — judged the work against a target that
+ * already had it. Nothing is left in such a run for a gate to compare, and the merge result it
+ * built is the merge's own content rather than a judgement of the change.
+ */
+async function judgedAfterMerge(reader: BranchReader, run: RunRow | undefined, mergeCommit: string): Promise<boolean> {
+  const tip = run?.target_tip ?? null;
+  if (tip === null) return false;
+  if (tip === mergeCommit) return true;
+  if ((await reader.ancestor(mergeCommit, tip)) === true) return true;
+  const head = run?.head ?? null;
+  return head !== null && (await reader.ancestor(head, tip)) === true;
 }
 
 /** The commit a direct push started from: the tip the run judged, or the head's own parent. */
@@ -376,7 +399,7 @@ export async function recogniseLanding(
   }
 
   const run = latestDoneRun(deps.db, pr.id);
-  const verified = verifiedTreeOf(deps.db, pr, run, task);
+  const verified = verifiedTreeOf(deps.db, pr, run, task, await judgedAfterMerge(reader, run, mergeCommit));
   const direct =
     observed.head_sha === mergeCommit ? await directPushOf(deps, pr.repo_id, reader, mergeCommit, run) : null;
   return writeLanding(
