@@ -432,16 +432,21 @@ async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishO
   const ready = apiFor(deps, repo);
   if ('paused' in ready) return { kind: 'paused', cause: ready.paused };
 
-  const pr = live.pr;
-  const task = live.task;
-  if (pr.number === null) return { kind: 'skipped', cause: 'the pull request has no number yet' };
+  if (live.pr.number === null) return { kind: 'skipped', cause: 'the pull request has no number yet' };
 
   // What the run would land goes on the branch before anything is said about it: the owner reads,
   // and a merge names, the commit the run published rather than the head it was built from
   // (FR-601.2). A push that did not land is reported and tried again on the next cycle, and the
   // verdict it belongs to is already written.
-  const merged = await publishMergeResult(deps, pr, task, findRun(deps.db, subject.run.id) ?? subject.run);
+  const merged = await publishMergeResult(deps, live.pr, live.task, findRun(deps.db, subject.run.id) ?? subject.run);
   if (merged.kind === 'failed') return { kind: 'push-failed', cause: merged.cause };
+
+  // The owner can cancel a task while its merge result is on its way: what the row says after the
+  // push is what counts, so a cancelled task is never told its change is verified.
+  const afterPush = liveRow(deps, subject);
+  if ('skipped' in afterPush) return { kind: 'skipped', cause: afterPush.skipped };
+  const pr = afterPush.pr;
+  const task = afterPush.task;
 
   const run = findRun(deps.db, subject.run.id) ?? subject.run;
   const scope = { task_id: task.id, pr_id: pr.id };
@@ -588,13 +593,15 @@ export async function resumePublishing(given: PublishDeps): Promise<PublishOutco
 const PENDING_PUBLISH = `SELECT p.id AS id, p.repo_id AS repo_id, p.number AS number, p.head_sha AS head_sha, p.state AS state,
               t.id AS task_id
          FROM managed_prs p JOIN tasks t ON t.id = p.task_id
-        WHERE p.head_sha IS NOT NULL AND p.state != 'closed'
-          AND t.state NOT IN ('PROPOSED', 'READY', 'IN_PROGRESS', 'CANCELLED')
+        WHERE p.head_sha IS NOT NULL AND p.state NOT IN ('closed', 'merged')
+          AND t.state NOT IN ('PROPOSED', 'READY', 'IN_PROGRESS', 'CANCELLED', 'COMPLETED')
           AND (p.number IS NULL
                OR NOT EXISTS (SELECT 1 FROM statuses s
                                WHERE s.repo_id = p.repo_id AND s.sha = p.head_sha AND s.outcome = 'posted')
                OR EXISTS (SELECT 1 FROM runs r
-                           WHERE r.pr_id = p.id AND r.state = 'done' AND r.published IS NULL
+                           WHERE r.id = (SELECT n.id FROM runs n WHERE n.pr_id = p.id AND n.state = 'done'
+                                          ORDER BY n.rowid DESC LIMIT 1)
+                             AND r.published IS NULL
                              AND r.outcome IN ('verified', 'review')))`;
 
 /**
@@ -610,8 +617,10 @@ function exclusively<T>(prId: string, work: () => Promise<T>): Promise<T> {
 
 /** The newest run of one pull request, whatever state it came to. */
 function newestRun(db: DatabaseSync, prId: string): RunRow | undefined {
+  // The order runs were queued in, which `rowid` records: a clock two runs share must not decide
+  // which of them is the newest, because only the newest one is ever published.
   const row = db
-    .prepare('SELECT id FROM runs WHERE pr_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
+    .prepare('SELECT id FROM runs WHERE pr_id = ? ORDER BY rowid DESC LIMIT 1')
     .get(prId) as Record<string, unknown> | undefined;
   return row === undefined ? undefined : findRun(db, String(row['id']));
 }
