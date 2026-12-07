@@ -108,6 +108,27 @@ function configOf(deps: PublishDeps, repoId: string): Config | undefined {
   }
 }
 
+/**
+ * The files one set of commits changes, each against its own first parent.
+ *
+ * A range is the wrong question when only some of the commits in it are outside work: the files of
+ * a landing a push was made under belong to the landing, and reporting them as the push's would
+ * claim requirement coverage the push never touched (FR-609.2).
+ */
+export async function filesOfCommits(
+  reader: ReturnType<typeof branchReader>,
+  commits: readonly string[],
+): Promise<string[]> {
+  const files: string[] = [];
+  for (const sha of commits) {
+    const parents = await reader.parentsOf(sha);
+    const from = parents === null || parents.length === 0 ? null : (parents[0] ?? null);
+    if (from === null) continue;
+    for (const file of (await reader.filesBetween(from, sha)) ?? []) if (!files.includes(file)) files.push(file);
+  }
+  return files;
+}
+
 /** The globs a profile's test patterns name, with the defaults for anything it does not. */
 export function testPatternGlobs(config: Config | undefined): string[] {
   const globs = new Set<string>();
@@ -488,7 +509,9 @@ async function watchRepo(
         }
         if (walk.outside.length > 0) {
           const commits = await reader.commitsBetween(walk.boundary, tip);
-          const files = (await reader.filesBetween(walk.boundary, tip)) ?? [];
+          // The files of the commits reported as outside, not of the whole range: a landing can
+          // sit inside the range, and its files are not this push's to claim (FR-609.2).
+          const files = await filesOfCommits(reader, walk.outside);
           const moved = walk.outside;
           recorded = {
             repo_id: repo.id,

@@ -1,15 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { reverifyStalePullRequests } from '../../src/publish/reverify.ts';
 import { publishSubmission } from '../../src/publish/publish.ts';
 import { finishRun } from '../../src/runner/evidence.ts';
-import { claimRun } from '../../src/runner/queue.ts';
+import { claimRun, enqueueRun, type RunRow } from '../../src/runner/queue.ts';
 import { loadTask } from '../../src/tasks/store.ts';
 import type { GateEvidence } from '../../src/runner/types.ts';
 import { checkEvidence, runResult } from '../evidence/helpers.ts';
 import type { PublishBox, SubmittedWork } from '../publish/helpers.ts';
-import { remoteTip, runRow } from '../stale/helpers.ts';
-import { landingRow, mergingBox, ownerMerge, pollOf, publishedOf, taskOf } from './helpers.ts';
+import { prRow, remoteTip, runRow } from '../stale/helpers.ts';
+import { judgedAfterMerge, landingRow, mergingBox, ownerMerge, pollOf, publishedOf, taskOf } from './helpers.ts';
 
 /** The gates of a run whose only failure is the owner's to answer. */
 function weakenedTest(): GateEvidence {
@@ -64,10 +63,16 @@ test('FR-608.1 a run that judged the target after the merge never decides the la
     const merged = await ownerMerge(box, work, 'merge');
     assert.notEqual(merged, '', 'GitHub made a merge commit');
 
-    // The read that made the change stale answered before the merge landed, so the change is
-    // judged again — and this run's target already holds the work it judges.
-    const entries = await reverifyStalePullRequests(box.deps());
-    assert.equal(entries.find((entry) => entry.key === work.task.key)?.requeued, true, JSON.stringify(entries));
+    // A run was queued for the change before the merge landed — a submission, or a run a restart
+    // picked up — and it is claimed after it: what it judges is a target that already holds the
+    // work. Nothing a stale check does reaches a merged pull request, so this is the run that
+    // finds itself on the far side of the merge.
+    enqueueRun(box.db, {
+      pr_id: String(prRow(box.db, work.task.id)['id']),
+      head: publishedOf(box, work),
+      config_digest: work.claimed.config_digest,
+      now: new Date(box.clock.now()),
+    });
     const claimed = claimRun(box.db, { now: new Date(box.clock.now()), env: box.box.env });
     assert.ok(claimed !== null, 'the queued run is claimed');
     const judged = await box.verify(claimed);
@@ -90,4 +95,20 @@ test('FR-608.1 a run that judged the target after the merge never decides the la
   } finally {
     await box.close();
   }
+});
+
+test('FR-608.1 an ancestry answer that could not be read never lets a run decide a landing', async () => {
+  const run = { target_tip: 'a'.repeat(40), head: 'b'.repeat(40) } as unknown as RunRow;
+  const merge = 'c'.repeat(40);
+  // The merge commit is an ancestor of what the run judged: the run happened after the merge.
+  assert.equal(
+    await judgedAfterMerge({ ancestor: async (a, b) => a === merge && b === run.target_tip }, run, merge),
+    true,
+  );
+  // A target tip that is the merge itself.
+  assert.equal(await judgedAfterMerge({ ancestor: async () => false }, { ...run, target_tip: merge }, merge), true);
+  // Neither answer could be read: nothing says the run judged before the merge, so it decides nothing.
+  assert.equal(await judgedAfterMerge({ ancestor: async () => null }, run, merge), true);
+  // A read that answered says the run judged a target the merge is not in.
+  assert.equal(await judgedAfterMerge({ ancestor: async () => false }, run, merge), false);
 });

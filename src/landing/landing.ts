@@ -38,8 +38,16 @@ import type { RunRow } from '../runner/queue.ts';
 import { findManagedPr, type ManagedPrRow } from '../runner/queue.ts';
 import { findTaskById, type TaskRow } from '../tasks/store.ts';
 import { COMPLETED, transition } from '../tasks/states.ts';
-import { recordOutsideWork, requirementsTouchedBy, retireLandingOutsideWork, type OutsideCommit } from '../poller/outside.ts';
-import { landedFilesOf, testPatternGlobs } from '../poller/cycle.ts';
+import {
+  outsideRowsNaming,
+  recordOutsideWork,
+  requirementsTouchedBy,
+  retireOutsideWork,
+  withoutCommits,
+  type OutsideCommit,
+  type OutsideRetirement,
+} from '../poller/outside.ts';
+import { filesOfCommits, landedFilesOf, testPatternGlobs } from '../poller/cycle.ts';
 import { approvedConfig } from '../config/approved.ts';
 import type { Config } from '../config/model.ts';
 import { branchReader, fetchHeads, type BranchReader, type PollGitDeps, type PollRepoGit } from '../poller/git.ts';
@@ -177,14 +185,25 @@ function subjectOf(repo: LandingRepo | undefined, pr: ManagedPrRow): string {
  * top of it, or a target the head's own commits are in — judged the work against a target that
  * already had it. Nothing is left in such a run for a gate to compare, and the merge result it
  * built is the merge's own content rather than a judgement of the change.
+ *
+ * An ancestry read that did not answer says nothing either way, and an unknown answer is not the
+ * pass that decides a landing: only a read that answers that the run judged before the merge lets
+ * it decide.
  */
-async function judgedAfterMerge(reader: BranchReader, run: RunRow | undefined, mergeCommit: string): Promise<boolean> {
+export async function judgedAfterMerge(
+  reader: Pick<BranchReader, 'ancestor'>,
+  run: RunRow | undefined,
+  mergeCommit: string,
+): Promise<boolean> {
   const tip = run?.target_tip ?? null;
   if (tip === null) return false;
   if (tip === mergeCommit) return true;
-  if ((await reader.ancestor(mergeCommit, tip)) === true) return true;
+  // `true` is the merge already in what the run judged; `null` is git not saying, which is the
+  // same answer for this question: the run has not been shown to have judged before the merge.
+  if ((await reader.ancestor(mergeCommit, tip)) !== false) return true;
   const head = run?.head ?? null;
-  return head !== null && (await reader.ancestor(head, tip)) === true;
+  if (head === null) return false;
+  return (await reader.ancestor(head, tip)) !== false;
 }
 
 /** The commit a direct push started from: the tip the run judged, or the head's own parent. */
@@ -243,6 +262,60 @@ async function directPushOf(
   };
 }
 
+/**
+ * What recognising one landing leaves of the outside rows it is part of.
+ *
+ * A target the watch walked before this read could know what moved there records the landing's
+ * commit as somebody else's push, alone or beside commits that really are somebody else's. Only
+ * the landing's own commit is retired: the rest stays, with the files and requirements of what is
+ * left, and a rewrite row stays even when nothing is left to report (FR-609.1, FR-609.2).
+ */
+async function retirementsOf(
+  deps: PublishDeps,
+  reader: BranchReader,
+  pr: ManagedPrRow,
+  mergeCommit: string,
+): Promise<OutsideRetirement[]> {
+  const rows = outsideRowsNaming(deps.db, pr.repo_id, pr.target, mergeCommit);
+  const retirements: OutsideRetirement[] = [];
+  for (const row of rows) {
+    const plan = withoutCommits(row, new Set([mergeCommit]));
+    if (plan.remove) {
+      retirements.push({
+        id: row.id,
+        kind: row.kind,
+        from_sha: row.from_sha,
+        to_sha: row.to_sha,
+        commits: [],
+        files: [],
+        touched: [],
+        remove: true,
+      });
+      continue;
+    }
+    // The row keeps reporting the commits that are not the landing's, so what it says it changed
+    // is theirs and not the landing's.
+    const files = await filesOfCommits(reader, plan.commits.map((commit) => commit.sha));
+    const touched = requirementsTouchedBy(deps.db, pr.repo_id, files, {
+      landedFiles: await landedFilesOf(deps.db, pr.repo_id, reader),
+      testPatterns: testPatternGlobs(configOf(deps, pr.repo_id)),
+      checkFiles: [],
+    });
+    const newest = plan.commits[0]?.sha ?? row.to_sha;
+    retirements.push({
+      id: row.id,
+      kind: row.kind,
+      from_sha: row.from_sha,
+      to_sha: row.to_sha === mergeCommit ? newest : row.to_sha,
+      commits: plan.commits,
+      files,
+      touched,
+      remove: false,
+    });
+  }
+  return retirements;
+}
+
 /** What recognising one pull request came to, before anything is written. */
 interface LandingPlan {
   readonly repo: LandingRepo;
@@ -253,6 +326,8 @@ interface LandingPlan {
   readonly verified: VerifiedTree;
   readonly verdict: LandingVerdict;
   readonly direct_push: DirectPush | null;
+  /** What is left of the outside rows the landing's own commit was recorded in. */
+  readonly retirements: readonly OutsideRetirement[];
 }
 
 /** Writes the landing, the merged row, the completed task and the direct push, once. */
@@ -272,8 +347,9 @@ function writeLanding(deps: PublishDeps, plan: LandingPlan, now: Date): LandingO
 
     tx.prepare("UPDATE managed_prs SET state = 'merged' WHERE id = ? AND state != 'merged'").run(pr.id);
     // A cycle that walked the target before this read could know what moved there recorded the
-    // merge as somebody else's push: this is the read that says it was a landing.
-    retireLandingOutsideWork(tx, { repo_id: pr.repo_id, branch: pr.target, to_sha: plan.merge_commit_sha }, now);
+    // landing's commit as somebody else's push: this is the read that says it was a landing, and
+    // the rows keep what they reported that the landing is not.
+    retireOutsideWork(tx, plan.retirements, now);
     appendEvent(tx, {
       actor: 'service',
       route: 'service',
@@ -402,6 +478,7 @@ export async function recogniseLanding(
   const verified = verifiedTreeOf(deps.db, pr, run, task, await judgedAfterMerge(reader, run, mergeCommit));
   const direct =
     observed.head_sha === mergeCommit ? await directPushOf(deps, pr.repo_id, reader, mergeCommit, run) : null;
+  const retirements = await retirementsOf(deps, reader, pr, mergeCommit);
   return writeLanding(
     deps,
     {
@@ -413,6 +490,7 @@ export async function recogniseLanding(
       verified,
       verdict: verified.tree !== null && verified.tree === landedTree ? 'verified' : 'unverified',
       direct_push: direct,
+      retirements,
     },
     deps.now?.() ?? new Date(),
   );
