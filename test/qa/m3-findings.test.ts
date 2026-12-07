@@ -1,14 +1,11 @@
 /**
- * Milestone 3 findings. Each test states what should happen and fails today; they are skipped
- * unless `M3_FINDINGS=1`, so the suite stays green until the fixes land.
+ * What milestone 3 QA found broken, each case stated as what must happen.
  */
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { box, good, sleep, until, type Box, type BoxOptions } from './m3-rig.ts';
-
-const skip = process.env['M3_FINDINGS'] !== '1';
 
 async function using(options: BoxOptions, body: (b: Box) => Promise<void>): Promise<void> {
   const b = await box(options);
@@ -43,7 +40,7 @@ async function submitBehindTarget(b: Box, key: string): Promise<string> {
   return commit;
 }
 
-test('F1 a squash landing leaves no second pull request', { skip }, () =>
+test('F1 a squash landing leaves no second pull request', () =>
   using({ config: { merger: 'nova', method: 'squash' } }, async (b) => {
     const key = await b.create('feature/add');
     await b.work(key, good());
@@ -53,7 +50,7 @@ test('F1 a squash landing leaves no second pull request', { skip }, () =>
     assert.match(await b.show(key), /pull\/1$/m);
   }));
 
-test('F2 a merged task completes after pull reads failed for a while', { skip }, () =>
+test('F2 a merged task completes after pull reads failed for a while', () =>
   using({ config: { merger: 'owner', method: 'squash' } }, async (b) => {
     const key = await b.create('feature/add');
     await b.work(key, good());
@@ -61,12 +58,13 @@ test('F2 a merged task completes after pull reads failed for a while', { skip },
     await sleep(1500);
     b.proxy.rule({ match: pullRead, status: 502, body: { message: 'Server Error' } });
     await b.ownerMerge(1, 'squash');
-    await until(() => runsFinished(b) >= 2, 'the run queued after the merge', 60_000);
+    await sleep(5000);
+    assert.equal(runsFinished(b), 1, 'nothing is verified again while the pull request cannot be read');
     b.proxy.clear();
     await b.waitState(key, 'COMPLETED', 30_000);
   }));
 
-test('F3 a weakened test merged by hand is never recorded as landed verified', { skip }, () =>
+test('F3 a weakened test merged by hand is never recorded as landed verified', () =>
   using({ config: { merger: 'owner', method: 'merge' } }, async (b) => {
     const key = await b.create('feature/add');
     await b.work(key, { ...good(), 'test/zero.test.js': "import { test } from 'node:test';\ntest('zero', () => {});\n" });
@@ -74,13 +72,14 @@ test('F3 a weakened test merged by hand is never recorded as landed verified', {
     await sleep(1500);
     b.proxy.rule({ match: pullRead, status: 502, body: { message: 'Server Error' } });
     await b.ownerMerge(1, 'merge');
-    await until(() => runsFinished(b) >= 2, 'the run queued after the merge', 60_000);
+    await sleep(5000);
+    assert.equal(runsFinished(b), 1, 'nothing is verified again while the pull request cannot be read');
     b.proxy.clear();
     await b.waitState(key, 'COMPLETED', 60_000);
     assert.match(await b.show(key), /^landing: unverified$/m);
   }));
 
-test('F4 under L1, a task whose target moved ahead is still merged by Nova', { skip }, () =>
+test('F4 under L1, a task whose target moved ahead is still merged by Nova', () =>
   using({ config: { merger: 'nova', method: 'squash' } }, async (b) => {
     b.repo.protect('main', { required_contexts: ['nova/verify'], strict: true, enforce_admins: true });
     const key = await b.create('feature/add');
@@ -90,7 +89,7 @@ test('F4 under L1, a task whose target moved ahead is still merged by Nova', { s
     });
   }));
 
-test('F5 an accepted owner review is merged by Nova when the rule names it', { skip }, () =>
+test('F5 an accepted owner review is merged by Nova when the rule names it', () =>
   using({ config: { merger: 'nova', ownerReview: true, method: 'merge' } }, async (b) => {
     const key = await b.create('feature/add');
     await b.work(key, good());
@@ -99,7 +98,7 @@ test('F5 an accepted owner review is merged by Nova when the rule names it', { s
     await b.waitState(key, 'COMPLETED', 20_000);
   }));
 
-test('F6 an accepted owner review merged by hand lands verified', { skip }, () =>
+test('F6 an accepted owner review merged by hand lands verified', () =>
   using({ config: { merger: 'owner', ownerReview: true, method: 'merge' } }, async (b) => {
     const key = await b.create('feature/add');
     await b.work(key, good());
@@ -111,7 +110,7 @@ test('F6 an accepted owner review merged by hand lands verified', { skip }, () =
     assert.match(await b.show(key), /^landing: verified$/m);
   }));
 
-test("F7 Nova's own merge is not outside work when one pull read is rate limited", { skip }, () =>
+test("F7 Nova's own merge is not outside work when one pull read is rate limited", () =>
   using({ config: { merger: 'nova', method: 'merge' } }, async (b) => {
     const key = await b.create('feature/add');
     const hold = b.proxy.hold((method, path) => method === 'PUT' && path.endsWith('/merge'));
@@ -123,7 +122,7 @@ test("F7 Nova's own merge is not outside work when one pull read is rate limited
     assert.match(await b.ok(['outside', 'list']), /no outside work/);
   }));
 
-test('F8 a direct push to the target is reported even when a landing sits on top of it', { skip }, () =>
+test('F8 a direct push to the target is reported even when a landing sits on top of it', () =>
   using({ config: { merger: 'owner', method: 'squash' } }, async (b) => {
     const key = await b.create('feature/add');
     await b.work(key, good());
@@ -138,7 +137,7 @@ test('F8 a direct push to the target is reported even when a landing sits on top
     assert.match(await b.ok(['outside', 'list']), /main\s+push/, 'the pushed commit is not listed');
   }));
 
-test('F9 a verified pull request does not end pending after it is merged', { skip }, () =>
+test('F9 a verified pull request does not end pending after it is merged', () =>
   using({ config: { merger: 'nova', method: 'merge' } }, async (b) => {
     const key = await b.create('feature/add');
     const commit = await b.work(key, good());
