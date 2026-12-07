@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createServer, type Server } from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
 import { commitDecision, prepareDecision, type PreparedChallenge } from '../../src/decisions/challenge.ts';
 import { createDecisionKinds, type DecisionKinds } from '../../src/decisions/kinds.ts';
@@ -127,6 +128,74 @@ export function commitPause(box: PublishBox, prepared: PreparedChallenge) {
     { challenge_id: prepared.challenge_id, route: 'terminal', typed: prepared.digest, now: new Date(box.clock.now()) },
     decisionEnvOf(box),
   );
+}
+
+/** A loopback proxy a test can hand the service instead of the fake's own URL. */
+export interface AnswerProxy {
+  readonly url: string;
+  close(): Promise<void>;
+}
+
+/**
+ * A proxy in front of the fake that forwards every call and, for a merge, answers the fault after
+ * the fake took it — what a host does whose merge landed and whose answer was lost on the way back.
+ */
+export async function startLostAnswerProxy(
+  upstream: string,
+  fault: { readonly status: number; readonly times?: number },
+): Promise<AnswerProxy> {
+  let left = fault.times ?? Number.POSITIVE_INFINITY;
+  const server: Server = createServer((request, response) => {
+    void (async (): Promise<void> => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+      const body = Buffer.concat(chunks).toString('utf8');
+      const headers: Record<string, string> = {};
+      for (const [name, value] of Object.entries(request.headers)) {
+        if (typeof value === 'string' && !['host', 'connection', 'content-length', 'transfer-encoding'].includes(name)) {
+          headers[name] = value;
+        }
+      }
+      const answer = await fetch(`${upstream}${request.url ?? '/'}`, {
+        method: request.method ?? 'GET',
+        headers,
+        redirect: 'manual',
+        ...(body === '' ? {} : { body }),
+      });
+      const text = Buffer.from(await answer.arrayBuffer());
+      const merge = (request.method ?? 'GET') === 'PUT' && (request.url ?? '').endsWith('/merge');
+      if (merge && left > 0) {
+        left -= 1;
+        const payload = JSON.stringify({ message: 'Server Error' });
+        response.writeHead(fault.status, {
+          'content-type': 'application/json',
+          'content-length': String(Buffer.byteLength(payload)),
+        });
+        response.end(payload);
+        return;
+      }
+      const out: Record<string, string> = {};
+      answer.headers.forEach((value, name) => {
+        if (!['content-length', 'transfer-encoding', 'connection', 'content-encoding'].includes(name)) out[name] = value;
+      });
+      out['content-length'] = String(text.length);
+      response.writeHead(answer.status, out);
+      response.end(text);
+    })().catch(() => response.destroy());
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const address = server.address();
+  if (address === null || typeof address === 'string') throw new Error('the proxy did not take a port');
+  return {
+    url: `http://127.0.0.1:${String(address.port)}`,
+    close: () => {
+      server.closeAllConnections();
+      return new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
 }
 
 /** How many queue rows a test has written itself, so two in one millisecond stay distinct. */

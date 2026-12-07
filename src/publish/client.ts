@@ -377,6 +377,17 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
         }
 
         if (response.status >= 500) {
+          // A 5xx does not say whether GitHub took the request before it failed. For a call whose
+          // answer is decided by reading back what GitHub holds, asking again could repeat it, so
+          // this is reported as unanswered and the caller reads the pull request instead.
+          if (call.resolvedByRead === true) {
+            return {
+              ok: false,
+              kind: 'unreachable',
+              status: response.status,
+              cause: refusal('unreachable', response.status, call.what, text, [token.token]).cause,
+            };
+          }
           if (attempt + 1 >= maxAttempts) {
             return { ok: false, kind: 'unreachable', status: response.status, cause: refusal('unreachable', response.status, call.what, text, [token.token]).cause };
           }

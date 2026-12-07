@@ -16,6 +16,7 @@ import {
   mergingBox,
   queueEntry,
   queueRows,
+  startLostAnswerProxy,
   twoTargetBox,
   verifiedWork,
 } from './helpers.ts';
@@ -279,6 +280,37 @@ test('FR-606.3 the merge is a content-creating call, so it takes its turn from t
     assert.equal(entryOf(merged, 'merged') !== undefined, true);
     assert.deepEqual(turns, ['write'], 'the merge waited for the budget every write pays');
   } finally {
+    await box.close();
+  }
+});
+
+test('FR-606.3 a merge call the answer never came back from is not asked again, and is not listed as refused', async () => {
+  const box = await mergingBox();
+  const proxy = await startLostAnswerProxy(box.fake.url, { status: 504 });
+  try {
+    const work = await verifiedWork(box);
+    // From here the merge reaches GitHub and the answer to it does not reach Nova.
+    box.env['NOVA_GITHUB_API'] = proxy.url;
+
+    const entries = await runMergeQueue(box.deps());
+    assert.equal(mergeRequests(box).length, 1, 'a 504 does not say the merge was not taken, so it is not sent again');
+    assert.equal(box.repo.pulls.filter((pull) => pull.merged).length, 1, 'GitHub had taken it');
+    assert.equal(entryOf(entries, 'waiting').cause.includes('outcome is unknown'), true, JSON.stringify(entries));
+    assert.equal(queueRows(box.db)[0]?.['attempt'], 'calling', 'the intent stays open for the read-back');
+
+    const refused = needsDecisions(box.db, decisionEnvOf(box)).filter((item) => item.kind === 'merge.refused');
+    assert.deepEqual(refused, [], 'a lost answer is not a refusal GitHub gave');
+
+    // The next cycle reads the pull request back and records the commit, without a second call.
+    box.env['NOVA_GITHUB_API'] = box.fake.url;
+    const after = await runMergeQueue(box.deps());
+    assert.equal(entryOf(after, 'reconciled').sha, box.repo.pulls[0]?.merge_commit_sha);
+    assert.equal(mergeRequests(box).length, 1);
+    assert.equal(queueRows(box.db)[0]?.['state'], 'done');
+    assert.equal(queueRows(box.db)[0]?.['result_sha'], box.repo.pulls[0]?.merge_commit_sha);
+    assert.equal(loadTask(box.db, work.task.key).state, 'VERIFIED', 'the landing is recognised by its own step');
+  } finally {
+    await proxy.close();
     await box.close();
   }
 });
