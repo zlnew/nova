@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { commitDecision, prepareDecision, type PreparedChallenge } from '../../src/decisions/challenge.ts';
 import { createDecisionKinds, type DecisionKinds } from '../../src/decisions/kinds.ts';
@@ -14,6 +16,9 @@ import { commitIn } from '../submit/helpers.ts';
 import type { TaskSandbox } from '../tasks/helpers.ts';
 
 export const VERIFY_CONTEXT = 'nova/verify';
+
+/** The requirement ids the tasks these tests create cite: the specs their evidence is about. */
+export const CITED = ['FR-101'];
 
 /** A repo whose approved profile asks the owner to look at a passing change. */
 export async function reviewBox(): Promise<PublishBox> {
@@ -99,6 +104,36 @@ export function foreignCommit(
   box.git(['push', '--quiet', '--force', 'origin', `${commit}:refs/heads/${branch}`]);
   box.sync();
   return commit;
+}
+
+/**
+ * Installs a `pre-receive` hook in the bare remote every push of this repo goes through.
+ *
+ * It is how a test makes the remote itself answer: refuse the push, or hold it open long enough
+ * for something else to happen while it is in flight.
+ */
+export function remoteHook(box: PublishBox, script: string): void {
+  const hooks = join(box.box.remotes, 'app.git', 'hooks');
+  mkdirSync(hooks, { recursive: true });
+  writeFileSync(join(hooks, 'pre-receive'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+}
+
+/**
+ * Takes the bare remote away, so every call to it finds no repository, and answers the undo.
+ *
+ * This is what a host that is not there looks like from git: a call that never got an answer,
+ * rather than a refusal anything could be concluded from.
+ */
+export function hideRemote(box: PublishBox): () => void {
+  const from = join(box.box.remotes, 'app.git');
+  const to = `${from}.hidden`;
+  renameSync(from, to);
+  return () => renameSync(to, from);
+}
+
+/** The path a hook writes when it has the push in its hands. */
+export function pushMarker(box: PublishBox): string {
+  return join(box.box.root, 'push-in-flight');
 }
 
 /** The tip one branch holds on the bare remote, as git sees it. */

@@ -5,6 +5,7 @@ import { currencyOf } from '../../src/runner/current.ts';
 import { loadTask } from '../../src/tasks/store.ts';
 import { claimRun } from '../../src/runner/queue.ts';
 import {
+  CITED,
   currencyPr,
   disclosed,
   newestStatus,
@@ -23,13 +24,13 @@ test('FR-604.1 a target that moves while a managed pull request into it is open 
     await disclosed(box, work);
     const run = runRow(box.db, work.claimed.run.id);
     const pr = currencyPr(box.db, work.task.id);
-    assert.equal(currencyOf(box.db, { pr, run, target_tip: remoteTip(box, 'main') }).current, true);
+    assert.equal(currencyOf(box.db, { pr, run, cited: CITED, target_tip: remoteTip(box, 'main') }).current, true);
 
     // The target moves on the remote; nothing about the pull request changed.
     const moved = targetCommit(box);
     assert.notEqual(moved, run.target_tip);
 
-    const after = currencyOf(box.db, { pr, run, target_tip: remoteTip(box, 'main') });
+    const after = currencyOf(box.db, { pr, run, cited: CITED, target_tip: remoteTip(box, 'main') });
     assert.equal(after.current, false);
     assert.equal(after.cause, 'the target moved');
 
@@ -74,7 +75,7 @@ test('FR-604.1 a target move is read from the remote, so a run made after it is 
 
     const run = runRow(box.db, claimed.run.id);
     assert.equal(run.target_tip, moved, 'the run judged the tip the remote holds now');
-    assert.equal(currencyOf(box.db, { pr: currencyPr(box.db, work.task.id), run, target_tip: remoteTip(box, 'main') }).current, true);
+    assert.equal(currencyOf(box.db, { pr: currencyPr(box.db, work.task.id), run, cited: CITED, target_tip: remoteTip(box, 'main') }).current, true);
   } finally {
     await box.close();
   }

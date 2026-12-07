@@ -12,6 +12,7 @@ import type { GateEvidence } from '../../src/runner/types.ts';
 import { SPEC_PATH, SPEC_TEXT } from '../tasks/helpers.ts';
 import {
   approveSpecText,
+  CITED,
   currencyPr,
   disclosed,
   newestStatus,
@@ -77,32 +78,64 @@ test('FR-408.1 evidence is current only for the same head, target tip, spec dige
     const run = runRow(box.db, work.claimed.run.id);
     const pr = currencyPr(box.db, work.task.id);
     const tip = remoteTip(box, 'main');
-    assert.equal(currencyOf(box.db, { pr, run, target_tip: tip }).current, true);
+    assert.equal(currencyOf(box.db, { pr, run, cited: CITED, target_tip: tip }).current, true);
 
     // The head the pull request holds moved.
-    const head = currencyOf(box.db, { pr: { ...pr, head_sha: 'a'.repeat(40) }, run, target_tip: tip });
+    const head = currencyOf(box.db, { pr: { ...pr, head_sha: 'a'.repeat(40) }, run, cited: CITED, target_tip: tip });
     assert.equal(head.current, false);
     assert.match(head.cause, /head/);
 
     // The target moved.
-    const target = currencyOf(box.db, { pr, run, target_tip: 'b'.repeat(40) });
+    const target = currencyOf(box.db, { pr, run, cited: CITED, target_tip: 'b'.repeat(40) });
     assert.equal(target.current, false);
     assert.match(target.cause, /target/);
 
     // A spec version was approved after the run.
     approveSpecText(box.box, SPEC_PATH, `${SPEC_TEXT}\n- FR-101.2 WHEN a list is written, it SHALL hold every requirement. Verify: auto\n`);
-    const specs = currencyOf(box.db, { pr, run, target_tip: tip });
+    const specs = currencyOf(box.db, { pr, run, cited: CITED, target_tip: tip });
     assert.equal(specs.current, false);
     assert.match(specs.cause, /spec/);
 
     // And an approved config version that is not the one the run used.
     box.box.approveConfig({ checks: {} });
-    const config = currencyOf(box.db, { pr, run, target_tip: tip });
+    const config = currencyOf(box.db, { pr, run, cited: CITED, target_tip: tip });
     assert.equal(config.current, false);
     assert.match(config.cause, /config/);
 
     // The newest run of the pull request is the one the question is about.
     assert.equal(latestDoneRun(box.db, String(pr['id']))?.id, run.id);
+  } finally {
+    await box.close();
+  }
+});
+
+/** A spec the tasks of this repo do not cite, with a requirement of its own. */
+const OTHER_SPEC = `---
+id: app-v2
+phase: 1
+---
+
+### FR-900 A requirement nobody cited · business-rule
+Source: an owner note
+- FR-900.1 WHEN something else happens, it SHALL be listed. Verify: auto
+`;
+
+test('FR-408.1 approving a spec the task does not cite leaves its evidence current', async () => {
+  const box = await verifyingBox();
+  try {
+    const work = await passingRun(box);
+    await disclosed(box, work);
+    const run = runRow(box.db, work.claimed.run.id);
+    const pr = currencyPr(box.db, work.task.id);
+    assert.equal(currencyOf(box.db, { pr, run, cited: CITED, target_tip: remoteTip(box, 'main') }).current, true);
+
+    // A whole new spec version is approved, holding requirements the task never cited.
+    approveSpecText(box.box, 'docs/specs/other.md', OTHER_SPEC);
+
+    const tier = currencyOf(box.db, { pr, run, cited: CITED, target_tip: remoteTip(box, 'main') });
+    assert.equal(tier.current, true, 'a spec nobody cited is not what the evidence is about');
+    assert.deepEqual(await reverifyStalePullRequests(box.deps()), [], 'nothing is verified again');
+    assert.equal(newestStatus(box, work.commit)?.state, 'success');
   } finally {
     await box.close();
   }
@@ -154,7 +187,7 @@ test('FR-408.2 a stale run of a verified pull request is set pending and verifie
 
     const run = runRow(box.db, claimed.run.id);
     assert.equal(run.target_tip, stale);
-    const tier = currencyOf(box.db, { pr: currencyPr(box.db, work.task.id), run, target_tip: remoteTip(box, 'main') });
+    const tier = currencyOf(box.db, { pr: currencyPr(box.db, work.task.id), run, cited: CITED, target_tip: remoteTip(box, 'main') });
     assert.equal(tier.current, true, tier.cause);
 
     // Pushing the new merge result did not start another run.
