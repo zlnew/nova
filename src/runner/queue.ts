@@ -282,9 +282,16 @@ function claimOne(db: DatabaseSync, run: RunRow, options: ClaimOptions): Claimed
   }
   const task = pr.task_id === null ? undefined : findTaskById(db, pr.task_id);
   // A task in SUBMITTED waits for its first run of this head; one in NEEDS_APPROVAL waits for the
-  // run an owner decision asked for — a waiver, or an approved config version. Anything else has
-  // moved past what the run was queued for, so the run is cancelled rather than judged against it.
-  const waitsForRun = task !== undefined && (task.state === 'SUBMITTED' || task.state === 'NEEDS_APPROVAL');
+  // run an owner decision asked for — a waiver, or an approved config version; and one in
+  // VERIFIED or REVIEW waits for the run a stale check queued, which judges the same change
+  // against the inputs that bind now. Anything else has moved past what the run was queued for,
+  // so the run is cancelled rather than judged against it.
+  const waitsForRun =
+    task !== undefined &&
+    (task.state === 'SUBMITTED' ||
+      task.state === 'NEEDS_APPROVAL' ||
+      task.state === 'VERIFIED' ||
+      task.state === 'REVIEW');
   if (task === undefined || !waitsForRun || pr.head_sha !== run.head) {
     cancelQueued(db, run.id);
     return null;
