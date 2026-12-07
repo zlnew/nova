@@ -2,6 +2,10 @@
  * The budget every GitHub call pays: one content-creating request a second, and a pause when
  * GitHub says the account went over a limit.
  *
+ * The second is counted to the moment a write is over, not to the moment it was given its turn:
+ * a write that is slow to leave the process would otherwise eat into the gap GitHub sees between
+ * two writes, and GitHub is the one counting. A read still pays nothing and waits for nothing.
+ *
  * The limiter is one per process and it remembers only what GitHub told it. A `retry-after`
  * header is a number of seconds and is obeyed exactly; a secondary-limit refusal without one
  * waits a minute and doubles on each further refusal, up to five minutes, because a shorter
@@ -61,6 +65,14 @@ export interface GitHubLimiter {
    */
   beforeCreate(signal?: AbortSignal, deadlineAt?: number): Promise<boolean>;
   /**
+   * Records that the content-creating request which took a slot is over, whatever it answered.
+   *
+   * The next write counts its second from here, so a slot granted early and spent late shortens
+   * nothing of what GitHub measures. A call that is not a write never reports this, and so never
+   * moves the budget.
+   */
+  noteCreated(): void;
+  /**
    * Records one answer and answers how long a retry after it has to wait.
    *
    * A `retry-after` header wins whenever it names a number of seconds. Without one, a 403 or 429
@@ -90,15 +102,27 @@ export function createLimiter(clock: LimiterClock = systemClock): GitHubLimiter 
 
   return {
     beforeCreate: async (signal, deadlineAt) => {
-      if (aborted(signal)) return false;
-      const wait = Math.max(nextCreateAt - clock.now(), pausedUntil - clock.now());
-      if (deadlineAt !== undefined && clock.now() + wait > deadlineAt) return false;
-      if (wait > 0) {
-        await clock.sleep(wait, signal);
+      // Looked at again after every sleep: while this write waited, the one before it may have
+      // ended later than expected, a refusal may have paused everything, or another waiter may
+      // have taken the turn. Each of those moves the turn past the instant waited for, and only
+      // then is there more to wait. Taking the turn and leaving the loop happen together.
+      let waitedFor = Number.NEGATIVE_INFINITY;
+      for (;;) {
         if (aborted(signal)) return false;
+        const due = Math.max(nextCreateAt, pausedUntil);
+        const wait = due - clock.now();
+        if (deadlineAt !== undefined && clock.now() + wait > deadlineAt) return false;
+        if (wait <= 0 || due <= waitedFor) break;
+        waitedFor = due;
+        await clock.sleep(wait, signal);
       }
       nextCreateAt = clock.now() + CONTENT_INTERVAL_MS;
       return true;
+    },
+    noteCreated: () => {
+      // Never earlier than the slot already promised: a write that ended at once still owes the
+      // interval it took its turn for.
+      nextCreateAt = Math.max(nextCreateAt, clock.now() + CONTENT_INTERVAL_MS);
     },
     noteResponse: (status, retryAfter) => {
       if (status >= 200 && status < 300) {
