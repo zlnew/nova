@@ -655,7 +655,9 @@ export async function pushFastForward(request: FastForwardRequest): Promise<Fast
   record(request.db, { id, repoId: request.repoId, branch, commit, created: false, now: request.now });
   const pushed = await push({ ...request, branch, commit, lease: null });
   if (!pushed.ok) {
-    settle(request.db, id, 'failed');
+    // Only an answer is a failure. A push nobody answered stays an intent: it counts toward
+    // nothing, and one that landed anyway is settled by what the branch holds next time.
+    if (!pushed.transient) settle(request.db, id, 'failed');
     return {
       kind: 'failed',
       refusal: pushed.transient ? 'transient' : 'remote',

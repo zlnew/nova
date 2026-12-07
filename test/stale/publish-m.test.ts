@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, rmSync } from 'node:fs';
 import { test } from 'node:test';
 import { publishOutcome, publishSubmission, resumePublishing } from '../../src/publish/publish.ts';
 import { MAX_MERGE_PUSH_ATTEMPTS } from '../../src/publish/merged.ts';
@@ -243,6 +243,41 @@ test('FR-601.2 a push that cannot reach the remote never counts toward giving up
       pushRows(box, merge).map((row) => row['state']),
       ['done'],
     );
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-601.2 a push cut off while it is in flight never counts toward giving up', async () => {
+  const box = await publishBox();
+  try {
+    const work = await runWithMergeResult(box);
+    const merge = String(runRow(box.db, work.claimed.run.id).merge_result);
+    const marker = pushMarker(box);
+    // The remote has the push in its hands and does not answer before the service stops.
+    remoteHook(box, `touch '${marker}'\nsleep 2\nexit 1`);
+
+    for (let attempt = 0; attempt <= MAX_MERGE_PUSH_ATTEMPTS; attempt += 1) {
+      rmSync(marker, { force: true });
+      const stopping = new AbortController();
+      const disclosure = publishOutcome({ ...box.deps(), signal: stopping.signal }, work.claimed);
+      await waitFor(() => existsSync(marker), 10_000, 'the push to reach the remote');
+      stopping.abort();
+      const cut = await disclosure;
+      assert.equal(cut.kind, 'push-failed', JSON.stringify(cut));
+      assert.equal(runRow(box.db, work.claimed.run.id).published, null, 'nothing was decided');
+    }
+    assert.equal(
+      pushRows(box, merge).filter((row) => row['state'] === 'failed').length,
+      0,
+      'a push nobody answered is not a refusal',
+    );
+
+    remoteHook(box, 'exit 0');
+    const settled = await publishOutcome(box.deps(), work.claimed);
+    assert.equal(settled.kind, 'status', JSON.stringify(settled));
+    assert.equal(runRow(box.db, work.claimed.run.id).published, merge);
+    assert.equal(remoteTip(box, work.task.source), merge);
   } finally {
     await box.close();
   }
