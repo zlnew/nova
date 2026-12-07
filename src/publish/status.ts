@@ -72,6 +72,19 @@ function lastPosted(
 }
 
 /**
+ * Whether one commit carries a `nova/verify` success, as the last thing posted on it.
+ *
+ * A merge is asked for only once the disclosure of the verdict behind it has landed: GitHub reads
+ * the checks Nova posts, so a call made before them is one GitHub refuses for a check Nova itself
+ * has not posted yet (FR-603.1, FR-606.1). The newest posting is what counts, because a head a
+ * re-verification turned pending again is not one a merge may act on.
+ */
+export function verdictPostedOn(db: DatabaseSync, repoId: string, sha: string): boolean {
+  const posted = lastPosted(db, repoId, sha);
+  return posted !== undefined && posted.state === 'success';
+}
+
+/**
  * The row a retry takes over: an attempt for this same status that never landed on GitHub.
  *
  * A failed row and an intent row are both attempts with nothing on the pull request to show for

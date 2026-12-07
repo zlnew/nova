@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { runMergeQueue } from '../../src/merge/queue.ts';
-import { publishSubmission } from '../../src/publish/publish.ts';
+import { publishReviewOutcomes, publishSubmission } from '../../src/publish/publish.ts';
 import { latestDoneRun, runIsPassing } from '../../src/runner/current.ts';
 import { loadTask } from '../../src/tasks/store.ts';
 import { publishBox, type PublishBox, type SubmittedWork } from '../publish/helpers.ts';
@@ -57,10 +57,19 @@ test('FR-410.2 FR-606.1 a review the owner accepted is what the merge queue merg
     assert.equal(loadTask(box.db, work.task.key).state, 'VERIFIED');
     assert.equal(prRow(box.db, work.task.id)['state'], 'verified');
 
+    // The acceptance is a verdict, and the queue waits for the disclosure of it like any other:
+    // the head still carries the pending status the review asked for.
+    const held = await runMergeQueue(box.deps());
+    assert.deepEqual(held.map((entry) => entry.kind), ['queued', 'waiting'], JSON.stringify(held));
+    assert.equal(box.repo.pulls[0]?.merged, false, 'nothing is merged before Nova says it is verified');
+
+    const posted = await publishReviewOutcomes(box.deps());
+    assert.equal(posted.length, 1, JSON.stringify(posted));
+
     const entries = await runMergeQueue(box.deps());
     assert.deepEqual(
       entries.map((entry) => entry.kind),
-      ['queued', 'merged'],
+      ['merged'],
       JSON.stringify(entries),
     );
     assert.equal(box.repo.pulls[0]?.merged, true, 'the pull request was merged on GitHub');
