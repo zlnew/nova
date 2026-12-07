@@ -10,7 +10,8 @@
  *
  * The body follows the same rule as the section it holds: a pull request Nova opened is written
  * from the task record on every run, and one Nova adopted only has its marked section replaced,
- * so what a person wrote is never rewritten.
+ * so what a person wrote is never rewritten. A pull request another live task already holds is
+ * not this task's to write at all: the number is recorded and the text stays as it is.
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { replaceNovaSection } from './body.ts';
@@ -36,7 +37,7 @@ export interface EnsurePullRequest {
 }
 
 export type EnsurePullResult =
-  | { readonly ok: true; readonly number: number; readonly created: boolean; readonly body: string }
+  | { readonly ok: true; readonly number: number; readonly created: boolean; readonly body: string; readonly shared: boolean }
   /** The step stopped being about anything while its lookup ran, and opened nothing. */
   | { readonly ok: false; readonly gone: string }
   | ({ readonly ok: false } & GitHubFailure);
@@ -44,6 +45,25 @@ export type EnsurePullResult =
 /** Records the number GitHub gave the pull request this branch has now. */
 function recordNumber(db: DatabaseSync, prId: string, number: number): void {
   db.prepare('UPDATE managed_prs SET number = ? WHERE id = ? AND (number IS NULL OR number != ?)').run(number, prId, number);
+}
+
+/**
+ * Whether another live task's row already holds this pull request.
+ *
+ * Two tasks may work on one source branch, so the pull request found for it may be the one the
+ * other task opened and is being verified on. A pull request is not a single task's then, and what
+ * it says belongs to whoever wrote it first.
+ */
+function otherLiveTaskHolds(db: DatabaseSync, pr: ManagedPrRow, number: number): boolean {
+  const row = db
+    .prepare(
+      `SELECT 1 AS found
+         FROM managed_prs p JOIN tasks t ON t.id = p.task_id
+        WHERE p.repo_id = ? AND p.number = ? AND p.task_id IS NOT ? AND t.state NOT IN ('COMPLETED', 'CANCELLED')
+        LIMIT 1`,
+    )
+    .get(pr.repo_id, number, pr.task_id) as Record<string, unknown> | undefined;
+  return row !== undefined;
 }
 
 /**
@@ -99,6 +119,13 @@ export async function ensurePull(request: EnsurePullRequest): Promise<EnsurePull
 
   recordNumber(request.db, request.pr.id, found.number);
 
+  // A pull request another live task holds keeps its title and its text: this task records the
+  // number, and the status it posts is on its own head. Rewriting the body here would replace
+  // what the task being verified says about itself with the words of the task that follows it.
+  if (!created && otherLiveTaskHolds(request.db, request.pr, found.number)) {
+    return { ok: true, number: found.number, created: false, body: held, shared: true };
+  }
+
   // A pull request Nova adopted only ever has the marked section replaced; one Nova opened is
   // written from the task record, so a renamed objective or a new cited requirement shows up.
   const wanted = request.pr.adopted ? replaceNovaSection(held, request.section) : request.body;
@@ -108,7 +135,7 @@ export async function ensurePull(request: EnsurePullRequest): Promise<EnsurePull
     held = patched.notModified ? held : patched.body.body;
   }
 
-  return { ok: true, number: found.number, created, body: held };
+  return { ok: true, number: found.number, created, body: held, shared: false };
 }
 
 export type CloseResult = { readonly ok: true; readonly closed: boolean } | ({ readonly ok: false } & GitHubFailure);

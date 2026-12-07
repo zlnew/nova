@@ -70,6 +70,13 @@ export interface Config {
   readonly version: 1;
   /** Repo-relative globs of the spec files. */
   readonly specs: readonly string[];
+  /**
+   * Globs of branches no task may use as its source.
+   *
+   * Empty when the owner protects nothing beyond the default branch, which no task may use
+   * whatever this says.
+   */
+  readonly protected_sources: readonly string[];
   /** The profile a PR gets when no rule matches. */
   readonly default_profile: string;
   readonly lease_hours: number;

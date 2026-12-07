@@ -5,14 +5,13 @@ import { bareClonePath } from '../../src/runner/paths.ts';
 import { pushCommit } from '../../src/publish/push.ts';
 import { publishSubmission } from '../../src/publish/publish.ts';
 import type { ServiceLogEntry } from '../../src/service/log.ts';
-import { loadTask } from '../../src/tasks/store.ts';
 import { publishBox, type PublishBox, type SubmittedWork } from './helpers.ts';
 
 /**
- * A push goes to a branch that is the task's own and nowhere else: not the branch the remote reads
- * from, not a branch a live task or a rule merges into, and not a branch another live task's open
- * pull request is on. A refusal is decided before git is asked to move a ref, so it leaves the
- * remote as it was and records no attempt of its own.
+ * A push goes to the branch the task works on, whatever else that branch is: the only branches
+ * that refuse it are the branch the remote reads from and one the approved config protects. A
+ * refusal is decided before git is asked to move a ref, so it leaves the remote as it was and
+ * records no attempt of its own.
  */
 
 /** The tip one branch holds on the bare remote, as git sees it. */
@@ -67,61 +66,108 @@ test('a commit is never pushed to the branch the remote reads from', async () =>
   }
 });
 
-test('a commit is never pushed to a branch a rule merges into', async () => {
+test('a commit is pushed to a source branch that a rule also names as a target', async () => {
   const box = await publishBox();
   try {
     box.box.approveConfig({ rules: [{ source: ['feature/*'], target: ['develop'], merger: 'owner', profile: 'standard' }] });
-    const work = await box.work();
-    branchOf(box, work, 'develop');
+    const work = await box.work({ task: await box.box.create({ source: 'develop' }) });
 
     const outcome = await pushOf(box, work, 'develop', true);
-    assert.equal(outcome.kind, 'failed', JSON.stringify(outcome));
-    assert.match(outcome.kind === 'failed' ? outcome.cause : '', /develop matches the target of rule 1 of the approved nova\.yaml/);
-    assert.deepEqual(pushRows(box), [], 'a refused push is not recorded as an attempt');
+    assert.equal(outcome.kind, 'pushed', JSON.stringify(outcome));
+    assert.equal(remoteTip(box, 'develop'), work.commit, 'the branch holds the commit');
   } finally {
     await box.close();
   }
 });
 
-test('a commit is never pushed to a branch a live task merges into', async () => {
+test('a commit is never pushed to a source the approved config protects', async () => {
   const box = await publishBox();
   try {
-    const live = await box.box.create({ source: 'feature/two', target: 'feature/one' });
-    const work = await box.work({ task: await box.box.create({ source: 'feature/other' }) });
+    const work = await box.work({ task: await box.box.create({ source: 'release/1' }) });
+    // The owner protects the branch after the task was made: the push step applies the rule the
+    // create applied, to the config that binds now.
+    box.box.approveConfig({ protected_sources: ['release/*'] });
 
-    // `main` is also the default branch, so this names a branch the store is the only witness of:
-    // the target of a live task that is neither the default branch nor a rule's target.
-    branchOf(box, work, 'feature/one');
-    const outcome = await pushOf(box, work, 'feature/one');
+    const outcome = await pushOf(box, work, 'release/1', true);
     assert.equal(outcome.kind, 'failed', JSON.stringify(outcome));
-    assert.match(outcome.kind === 'failed' ? outcome.cause : '', new RegExp(`feature/one is the target of the live task ${live.key}`));
-    assert.equal(remoteTip(box, 'feature/one'), box.box.feature, 'the target of that task still holds what it held');
+    assert.match(
+      outcome.kind === 'failed' ? outcome.cause : '',
+      /release\/1 matches the protected source "release\/\*" of the approved nova\.yaml/,
+    );
     assert.deepEqual(pushRows(box), [], 'a refused push is not recorded as an attempt');
+    assert.throws(() => remoteTip(box, 'release/1'), 'the branch was not made on the remote');
   } finally {
     await box.close();
   }
 });
 
-test('a commit is never pushed to the branch of another live task\'s open pull request', async () => {
+test('a commit is pushed to a branch a live task merges into, when no other live task has used it', async () => {
+  const box = await publishBox();
+  try {
+    // A live task whose target is `feature/one`, so the branch is a place work lands; the task
+    // that works there is the only task that has used it.
+    await box.box.create({ source: 'feature/two', target: 'feature/one' });
+    const work = await box.work({ task: await box.box.create({ source: 'feature/one' }) });
+
+    const outcome = await pushOf(box, work, 'feature/one');
+    assert.equal(outcome.kind, 'pushed', JSON.stringify(outcome));
+    assert.equal(remoteTip(box, 'feature/one'), work.commit, 'the branch moved forward to the commit');
+  } finally {
+    await box.close();
+  }
+});
+
+test('a commit that does not descend from the head of a shared branch is not pushed, and says to rebase', async () => {
   const box = await publishBox();
   try {
     const first = await box.box.create({ source: 'feature/shared', objective: 'task A' });
-    // A second live task on that branch is refused at create, so it is written into the store.
-    const made = await box.box.create({ source: 'feature/other', objective: 'task B' });
-    box.db.prepare('UPDATE tasks SET source = ? WHERE id = ?').run('feature/shared', made.id);
-    const second = loadTask(box.db, made.key);
+    const second = await box.box.create({ source: 'feature/shared', objective: 'task B' });
     const one = await box.work({ task: first });
     assert.equal((await publishSubmission(box.deps(), one.claimed)).kind, 'published');
 
-    // A second task whose commit does not descend from what the branch holds would rewrite the
-    // head the first task's verification is about, and take over its pull request.
+    // A second task whose commit stands in front of what the branch holds would rewrite the head
+    // the first task's verification is about.
     const two = await box.work({ task: second, from: 'target' });
     const outcome = await publishSubmission(box.deps(), two.claimed);
     assert.equal(outcome.kind, 'push-failed', JSON.stringify(outcome));
-    assert.match(outcome.cause, /feature\/shared is the source branch of the live task APP-1, which has its pull request 1/);
+    assert.match(outcome.cause, /another live task has used feature\/shared/);
+    assert.match(outcome.cause, /rebase onto feature\/shared/);
     assert.equal(remoteTip(box, 'feature/shared'), one.commit, 'the live task keeps the branch');
-    const numbers = (box.db.prepare('SELECT number FROM managed_prs WHERE number IS NOT NULL').all() as Array<Record<string, unknown>>).map((row) => Number(row['number']));
+    assert.equal(
+      (box.db.prepare('SELECT COUNT(*) AS n FROM pushes WHERE branch = ?').get('feature/shared') as Record<string, unknown>)['n'],
+      1,
+      'the second task recorded no attempt at the branch',
+    );
+    const numbers = (box.db.prepare('SELECT number FROM managed_prs WHERE number IS NOT NULL').all() as Array<Record<string, unknown>>).map(
+      (row) => Number(row['number']),
+    );
     assert.deepEqual(numbers, [1], 'the second task took no pull request of its own');
+  } finally {
+    await box.close();
+  }
+});
+
+test('a commit that descends from the head of a shared branch is pushed as a fast-forward', async () => {
+  const box = await publishBox();
+  try {
+    const first = await box.box.create({ source: 'feature/shared', objective: 'task A' });
+    const second = await box.box.create({ source: 'feature/shared', objective: 'task B' });
+    const one = await box.work({ task: first });
+    assert.equal((await publishSubmission(box.deps(), one.claimed)).kind, 'published');
+
+    // The second task starts from what the branch holds, as an agent continuing there does.
+    const two = await box.work({ task: second });
+    const outcome = await pushOf(box, two, 'feature/shared');
+    assert.equal(outcome.kind, 'pushed', JSON.stringify(outcome));
+    assert.equal(outcome.kind === 'pushed' ? outcome.forced : null, false, 'a shared branch is never forced');
+    assert.equal(remoteTip(box, 'feature/shared'), two.commit, 'the branch moved forward to the second commit');
+    // The first task's commit is still part of the branch: the new head descends from it.
+    assert.doesNotThrow(() =>
+      execFileSync('git', ['-C', `${box.box.remotes}/app.git`, 'merge-base', '--is-ancestor', one.commit, two.commit], {
+        stdio: 'ignore',
+        env: box.box.git.env,
+      }),
+    );
   } finally {
     await box.close();
   }
@@ -151,10 +197,7 @@ test('a branch a live task pushed to stays whole when its pull request never got
   const box = await publishBox();
   try {
     const first = await box.box.create({ source: 'feature/shared', objective: 'task A' });
-    // A second live task on that branch is refused at create, so it is written into the store.
-    const made = await box.box.create({ source: 'feature/other', objective: 'task B' });
-    box.db.prepare('UPDATE tasks SET source = ? WHERE id = ?').run('feature/shared', made.id);
-    const second = loadTask(box.db, made.key);
+    const second = await box.box.create({ source: 'feature/shared', objective: 'task B' });
 
     const one = await box.work({ task: first });
     assert.equal((await publishSubmission(box.deps(), one.claimed)).kind, 'published');
@@ -165,13 +208,8 @@ test('a branch a live task pushed to stays whole when its pull request never got
     const two = await box.work({ task: second, from: 'target' });
     const outcome = await publishSubmission(box.deps(), two.claimed);
     assert.equal(outcome.kind, 'push-failed', JSON.stringify(outcome));
-    assert.match(outcome.cause, /feature\/shared is the source branch of the live task/);
+    assert.match(outcome.cause, /another live task has used feature\/shared/);
     assert.equal(remoteTip(box, 'feature/shared'), one.commit, 'the live task keeps what it pushed');
-    assert.equal(
-      (box.db.prepare('SELECT COUNT(*) AS n FROM pushes WHERE branch = ?').get('feature/shared') as Record<string, unknown>)['n'],
-      1,
-      'the second task recorded no attempt at the branch',
-    );
   } finally {
     await box.close();
   }
@@ -194,6 +232,36 @@ test('a publish step that would push to a shared branch is skipped, and its caus
     assert.match(String(note['cause']), /main is the default branch of acme\/app/);
     assert.equal(remoteTip(box, 'main'), box.box.main, 'the default branch still holds what it held');
     assert.deepEqual(pushRows(box), [], 'a refused push is not recorded as an attempt');
+  } finally {
+    await box.close();
+  }
+});
+
+test('a task that only names the branch has not used it: the pushing task still rewrites its own head with a lease', async () => {
+  const box = await publishBox();
+  try {
+    const first = await box.box.create({ source: 'feature/lease', objective: 'task A' });
+    // A second task names the branch and is never claimed, so it has not been there.
+    await box.box.create({ source: 'feature/lease', objective: 'task B' });
+    const one = await box.work({ task: first });
+    assert.equal((await publishSubmission(box.deps(), one.claimed)).kind, 'published');
+
+    // The first task amends its commit: a head that does not descend from the one it pushed.
+    const other = await box.box.create({ source: 'feature/amended', objective: 'task C' });
+    const amended = await box.work({ task: other, from: 'target' });
+    const outcome = await pushCommit({
+      db: box.db,
+      clone: bareClonePath(box.layout.clones, box.box.repoId),
+      localPath: box.box.clone,
+      repoId: box.box.repoId,
+      branch: 'feature/lease',
+      commit: amended.commit,
+      now: new Date(box.clock.now()),
+      taskId: one.task.id,
+      env: box.env,
+    });
+    assert.equal(outcome.kind, 'pushed', JSON.stringify(outcome));
+    assert.equal(remoteTip(box, 'feature/lease'), amended.commit);
   } finally {
     await box.close();
   }

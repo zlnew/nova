@@ -6,19 +6,25 @@
  * A plain push is what a fast-forward needs, and it is what Nova tries first.
  *
  * A force-push is the one thing that can lose somebody's work, so it is allowed only where the
- * head the branch holds now is one nova pushed there: a `pushes` row records the commit, and a
- * rewritten head replaces it only with a lease, so the push lands only if the branch still holds
- * what nova last pushed. A branch holding somebody else's commit is reported instead, never
- * forced — even when nova is the one that made that branch once.
+ * head the branch holds now is one nova pushed there and no other live task has used the branch:
+ * a `pushes` row records the commit, and a rewritten head replaces it only with a lease, so the
+ * push lands only if the branch still holds what nova last pushed. A branch holding somebody
+ * else's commit is reported instead, never forced — even when nova is the one that made that
+ * branch once.
+ *
+ * A branch two live tasks work on is pushed forward only. The task that comes second may add to
+ * what is there — a fast-forward of the head the branch holds — and may not replace it: a commit
+ * that does not descend from that head is not pushed at all, and the refusal says to rebase onto
+ * the branch. Nothing about it changes the run's verdict.
  *
  * Every attempt is a row: an `intent` before git runs, and `done` or `failed` after. That is how
  * a later reader knows which commits of a branch are Nova's own work and which are not (A§9), and
  * how a crash between the intent and the answer is told apart from a push that never happened.
  *
- * Nothing is pushed to a branch that is not the task's own: not the repo's default branch, not a
- * branch a live task or a rule merges into, and not a branch another live task's open pull request
- * is on. The refusal is here as well as at create, because a task row can be written another way,
- * and a refusal never records an attempt and never moves a ref.
+ * Nothing is pushed to a branch a task may not work on: not the repo's default branch, and not one
+ * the approved config protects. The refusal is here as well as at create, because a task row can
+ * be written another way, and a refusal never records an attempt and never moves a ref. What two
+ * live tasks on one branch may do to each other is a separate question, answered below.
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
@@ -26,13 +32,16 @@ import type { DecisionEnv } from '../decisions/kinds.ts';
 import { branchTaken } from '../tasks/branches.ts';
 import { remoteGitEnv } from '../github/access.ts';
 import { runCommand } from '../process/command.ts';
-import { GIT_HARDENED_ARGS, GIT_NO_SUBSTITUTES, GIT_TIMEOUT_MS, gitCause } from '../runner/git.ts';
+import { GIT_HARDENED_ARGS, GIT_NO_SUBSTITUTES, GIT_TIMEOUT_MS, gitCause, localGitEnv } from '../runner/git.ts';
 import type { CommandResult } from '../process/command.ts';
 import { commitId } from '../runner/paths.ts';
 import { ulid } from '../store/id.ts';
 
 /** The characters a branch name may not hold, and the shapes git refuses. */
 const BAD_BRANCH = /[\u0000-\u0020\u007f~^:?*[\\]/;
+
+/** The states a task is no longer live in: it is done, or the owner gave up on it. */
+const DEAD_STATES = "('COMPLETED', 'CANCELLED')";
 
 /** The environment a push runs with: the owner's SSH command, and nothing that can prompt. */
 export interface PushDeps {
@@ -204,6 +213,84 @@ function pushedBefore(db: DatabaseSync, repoId: string, branch: string, sha: str
   return row !== undefined;
 }
 
+/**
+ * Whether another live task has used this branch.
+ *
+ * A `pushes` row names the branch and the commit, never the task that pushed, so it cannot say
+ * whose push it was. A pull request row can: it exists for a task from the moment its run is
+ * claimed, whether or not GitHub ever answered for it, and no task pushes before that. A task
+ * that only names the branch has not been there, and the task asking is never counted against
+ * itself, so its own earlier push is what a lease is for.
+ */
+function otherLiveTaskUsed(db: DatabaseSync, repoId: string, branch: string, exceptTaskId: string | null): boolean {
+  const row = db
+    .prepare(
+      `SELECT 1 AS found
+         FROM tasks t
+        WHERE t.repo_id = ? AND t.source = ? AND t.state NOT IN ${DEAD_STATES} AND t.id != ?
+          AND EXISTS (SELECT 1 FROM managed_prs p WHERE p.task_id = t.id)
+        LIMIT 1`,
+    )
+    .get(repoId, branch, exceptTaskId ?? '') as Record<string, unknown> | undefined;
+  return row !== undefined;
+}
+
+/** True when the clone holds this commit, so git can answer questions about its history. */
+async function holdsCommit(deps: PushDeps & { readonly clone: string }, sha: string): Promise<boolean> {
+  const result = await runCommand('git', [...GIT_HARDENED_ARGS, '-C', deps.clone, 'cat-file', '-e', `${sha}^{commit}`], {
+    env: localGitEnv(deps.env),
+    timeoutMs: deps.timeoutMs ?? GIT_TIMEOUT_MS,
+    ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+  });
+  return result.failure === null && result.code === 0;
+}
+
+/**
+ * Whether one commit is an ancestor of another, or equal to it.
+ *
+ * The clone holds the commit a submission fetched into it, and usually the head the remote holds
+ * as well, because nova pushed it there. A clone that has never seen that head fetches the branch
+ * once, so the answer is about the commits themselves and not about what a stale ref says.
+ */
+async function tipIsAncestor(
+  deps: PushDeps & { readonly clone: string; readonly localPath: string },
+  branch: string,
+  tip: string,
+  commit: string,
+): Promise<{ readonly ok: true; readonly answer: boolean } | { readonly ok: false; readonly cause: string }> {
+  if (!(await holdsCommit(deps, tip))) {
+    const env = await remoteGitEnv(deps.localPath, {
+      env: deps.env,
+      ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+      ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
+    });
+    const fetched = await runCommand(
+      'git',
+      [...GIT_HARDENED_ARGS, '-C', deps.clone, 'fetch', '--quiet', '--no-tags', 'origin', `refs/heads/${branch}`],
+      {
+        env: { ...env, ...GIT_NO_SUBSTITUTES },
+        timeoutMs: deps.timeoutMs ?? GIT_TIMEOUT_MS,
+        ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+      },
+    );
+    if (fetched.failure !== null) return { ok: false, cause: `git could not run: ${fetched.failure}` };
+    if (fetched.code !== 0) return { ok: false, cause: `git fetch of ${branch} failed: ${gitCause(fetched)}` };
+    if (!(await holdsCommit(deps, tip))) {
+      return { ok: false, cause: `the clone does not hold ${tip}, the head ${branch} has on the remote, so the push was not attempted` };
+    }
+  }
+
+  const result = await runCommand('git', [...GIT_HARDENED_ARGS, '-C', deps.clone, 'merge-base', '--is-ancestor', tip, commit], {
+    env: localGitEnv(deps.env),
+    timeoutMs: deps.timeoutMs ?? GIT_TIMEOUT_MS,
+    ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+  });
+  if (result.failure !== null) return { ok: false, cause: `git could not run: ${result.failure}` };
+  if (result.code === 0) return { ok: true, answer: true };
+  if (result.code === 1) return { ok: true, answer: false };
+  return { ok: false, cause: `git could not compare ${commit} with ${branch}: ${gitCause(result)}` };
+}
+
 async function push(
   deps: PushRequest & { readonly branch: string; readonly commit: string; readonly lease: string | null },
 ): Promise<Attempt> {
@@ -248,6 +335,16 @@ function settle(db: DatabaseSync, id: string, state: 'done' | 'failed'): void {
 }
 
 /**
+ * The refusal for a commit that does not descend from what a shared branch holds.
+ *
+ * It names the branch and the head the commit would have stood in front of, and what to do about
+ * it: rebasing onto the branch keeps the other task's commit and puts this one after it.
+ */
+function sharedRefusal(branch: string, tip: string, commit: string): string {
+  return `the push of ${commit} to ${branch} was refused: another live task has used ${branch}, whose head ${tip} is not an ancestor of the commit, so nothing was pushed; rebase onto ${branch} and submit again`;
+}
+
+/**
  * Pushes one commit to one branch, forcing only where Nova made that branch.
  *
  * A plain push that lands is the whole story for a branch that moved forward, or for one Nova is
@@ -284,22 +381,32 @@ export async function pushCommit(request: PushRequest): Promise<PushOutcome> {
 
   const remote = await remoteRefs({ ...request, branch });
   if (!remote.ok) return { kind: 'failed', cause: remote.cause };
-  // A branch that is shared is never pushed to: the work reaches it through a pull request, and
-  // the default branch is the one branch the remote itself says it reads from. The row this run
-  // belongs to is not another task's, so its own open pull request does not close the branch.
+  // The branches no task may work on are the default branch the remote itself reads from and the
+  // ones the approved config protects; the row this task belongs to is not another task's, and
+  // every other branch is the task's to push to.
   const binds = request.decisions === undefined ? undefined : approvedConfig(request.db, request.decisions, request.repoId);
   const taken = branchTaken(request.db, {
     repoId: request.repoId,
     branch,
     defaultBranch: remote.defaultBranch,
     ...(binds === undefined ? {} : { config: binds.config }),
-    exceptTaskId: request.taskId ?? null,
-    step: 'push',
   });
   if (taken !== null) {
     return { kind: 'failed', cause: `the push of ${commit} to ${branch} was refused: ${branch} ${taken.cause}, so nothing was pushed` };
   }
   const tip = remote.tip;
+  // A branch another live task has used is pushed forward only: the task that comes second adds
+  // to what is there or is refused, and never replaces it.
+  const shared = otherLiveTaskUsed(request.db, request.repoId, branch, request.taskId ?? null);
+  if (shared && tip !== null) {
+    const reachable = await tipIsAncestor(request, branch, tip, commit);
+    if (!reachable.ok) return { kind: 'failed', cause: reachable.cause };
+    if (!reachable.answer) {
+      // Nothing is attempted and nothing is recorded: the head the branch holds is somebody's
+      // work, and a commit that would stand in front of it is refused before git is asked.
+      return { kind: 'failed', cause: sharedRefusal(branch, tip, commit) };
+    }
+  }
   const created = createdBefore(request.db, request.repoId, branch) || tip === null;
   // The head the branch holds now has to be one nova put there: a rewrite replaces only what
   // nova wrote, whatever the branch's own history says.
@@ -316,6 +423,13 @@ export async function pushCommit(request: PushRequest): Promise<PushOutcome> {
   if (tip === null) {
     settle(request.db, id, 'failed');
     return { kind: 'failed', cause: `the push of ${commit} to ${branch} was refused: ${direct.cause}` };
+  }
+  if (shared) {
+    settle(request.db, id, 'failed');
+    return {
+      kind: 'failed',
+      cause: `the push of ${commit} to ${branch} was refused: another live task has used ${branch}, so it is only ever pushed forward: ${direct.cause}; rebase onto ${branch} and submit again`,
+    };
   }
   if (!created || !own) {
     settle(request.db, id, 'failed');

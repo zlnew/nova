@@ -128,10 +128,9 @@ export function taskRows(): TaskRows {
 }
 
 /**
- * The branches the sandbox hands out: one per task, so no two tasks it makes share a branch.
- *
- * A second live task on one source branch is refused, so a fixture that needs several tasks
- * gives each of them a branch of its own. The first is the branch the seed remote carries.
+ * The branches the sandbox hands out: one per task, so a fixture that names none gets a branch of
+ * its own. Two tasks may share a source branch, and a test that needs that names the branch itself.
+ * The first is the branch the seed remote carries.
  */
 function branchHandout(): () => string {
   let handed = 0;
