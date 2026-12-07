@@ -128,6 +128,7 @@ test('FR-102.2 an approval shows the diff from the previously approved version',
     assert.equal(facts['path'], SPEC_PATH);
     assert.equal(facts['new_digest'], sha256Hex(V2));
     assert.equal(facts['previous_digest'], sha256Hex(V1));
+    assert.ok(!('no_test' in facts), 'a spec where every criterion has a pointer carries no notice');
 
     const diff = String(facts['diff']);
     assert.match(diff, new RegExp(`^--- ${SPEC_PATH} \\(approved ${sha256Hex(V1).slice(0, 8)}\\)$`, 'm'));
@@ -223,7 +224,100 @@ test('FR-101.2 an id another file of the project already declares is refused, na
   }
 });
 
-test('FR-101.3 an AC without a Verify pointer, or with an undeclared check, is refused and listed', () => {
+test('FR-101.2 an AC id declared twice is refused even when one of them writes no pointer', () => {
+  const box = specSandbox();
+  try {
+    approveConfig(box);
+    box.write(
+      SPEC_PATH,
+      `### FR-101 Read requirements · product
+- FR-101.1 WHEN Nova reads a file, it SHALL list it. Verify: auto
+- FR-101.1 Nova SHALL not appear twice.
+`,
+    );
+    assert.throws(
+      () => prepareSpec(box, SPEC_PATH),
+      (error: unknown) =>
+        isRefused(error) &&
+        /line 3: AC id FR-101\.1 is already declared at line 2/.test(String((error as Error).message)),
+    );
+    assert.equal(versionsOf(box.db, box.repoId).length, 0, 'a refused approval records nothing');
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-101.3 an AC whose Verify marker is in another form is refused, so no check name escapes the check', () => {
+  const box = specSandbox();
+  try {
+    approveConfig(box);
+    box.write(SPEC_PATH, '### FR-101 Read requirements · product\n- FR-101.1 One. **Verify:** check:missing\n');
+    assert.throws(
+      () => prepareSpec(box, SPEC_PATH),
+      (error: unknown) =>
+        isRefused(error) &&
+        /line 2: AC FR-101\.1 has a Verify marker that is not written `Verify: <pointer>`/.test(
+          String((error as Error).message),
+        ),
+    );
+    assert.equal(versionsOf(box.db, box.repoId).length, 0, 'a refused approval records nothing');
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-101.3 an AC with no Verify pointer, or an empty one, is approved and stored with none', () => {
+  const box = specSandbox();
+  try {
+    approveConfig(box);
+    box.write(
+      SPEC_PATH,
+      `### FR-101 Read requirements · product
+- FR-101.1 WHEN Nova reads a file, it SHALL list it.
+- FR-101.2 IF the owner asked, Nova SHALL show it. Verify:
+- FR-101.3 Nova SHALL do the third thing. Verify: check:unit
+`,
+    );
+    const prepared = prepareSpec(box, SPEC_PATH);
+    // The criteria it approves with no pointer are said out loud, before the digest is typed,
+    // so a marker the reader did not recognise costs the owner nothing silently.
+    assert.deepEqual(prepared.shown.facts['no_test'], ['FR-101.1 (line 2)', 'FR-101.2 (line 3)']);
+    assert.ok(
+      renderFacts(prepared.shown).includes('no_test[0]: FR-101.1 (line 2)'),
+      'the notice is part of what the owner is shown',
+    );
+    commit(kinds(), box, prepared);
+
+    const stored = box.db
+      .prepare("SELECT ac_id, verify_json FROM acs WHERE req_id = 'FR-101' ORDER BY ac_id")
+      .all() as Array<Record<string, unknown>>;
+    assert.deepEqual(
+      stored.map((entry) => [entry['ac_id'], entry['verify_json']]),
+      [
+        ['FR-101.1', '[]'],
+        ['FR-101.2', '[]'],
+        ['FR-101.3', '["check:unit"]'],
+      ],
+      'a criterion that writes no pointer is stored with an empty list',
+    );
+
+    // One pointer-less criterion does not keep the ones beside it out, and a row that holds no
+    // pointer reads back as no pointer rather than as a row that cannot be read.
+    const carried = approvedRequirements(box.db, box.repoId, ['FR-101']);
+    assert.deepEqual(
+      carried.flatMap((requirement) => requirement.acs.map((ac) => [ac.id, ac.text, ac.verify])),
+      [
+        ['FR-101.1', 'WHEN Nova reads a file, it SHALL list it.', ''],
+        ['FR-101.2', 'IF the owner asked, Nova SHALL show it.', ''],
+        ['FR-101.3', 'Nova SHALL do the third thing.', 'check:unit'],
+      ],
+    );
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-101.3 an AC naming a check the approved nova.yaml does not declare is refused and listed', () => {
   const box = specSandbox();
   try {
     approveConfig(box);
@@ -239,11 +333,12 @@ test('FR-101.3 an AC without a Verify pointer, or with an undeclared check, is r
       () => prepareSpec(box, SPEC_PATH),
       (error: unknown) =>
         isRefused(error) &&
-        /line 2: AC FR-101.1 has no Verify pointer/.test(String((error as Error).message)) &&
-        /line 3: AC FR-101.2 names the check "missing", which the approved nova\.yaml does not declare/.test(
+        /line 3: AC FR-101\.2 names the check "missing", which the approved nova\.yaml does not declare/.test(
           String((error as Error).message),
         ) &&
-        !/FR-101.3/.test(String((error as Error).message)),
+        // A criterion with no pointer is not a refusal any more, so it is not named here.
+        !/FR-101\.1/.test(String((error as Error).message)) &&
+        !/FR-101\.3/.test(String((error as Error).message)),
     );
     assert.equal(versionsOf(box.db, box.repoId).length, 0, 'a refused approval records nothing');
   } finally {

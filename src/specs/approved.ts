@@ -282,6 +282,23 @@ function checkProblems(parsed: ParsedSpec, config: Config): SpecProblem[] {
   return problems;
 }
 
+/**
+ * The criteria of this file that no pointer proves, as the notice the owner is shown.
+ *
+ * Such a criterion is approved and shown as "no test", so it is never a refusal; saying it
+ * out loud is what keeps a marker the reader did not recognise from costing the owner a
+ * pointer nobody sees again.
+ */
+function noTestNotices(parsed: ParsedSpec): string[] {
+  const notices: string[] = [];
+  for (const requirement of parsed.requirements) {
+    for (const ac of requirement.acs) {
+      if (ac.verify.length === 0) notices.push(`${ac.id} (line ${String(ac.line)})`);
+    }
+  }
+  return notices;
+}
+
 /** Where else in one project an id is already declared, and the line inside that file. */
 interface Declaration {
   readonly path: string;
@@ -386,7 +403,9 @@ function diffAgainst(
  *
  * The file is read and parsed, its ACs are matched against the checks the approved `nova.yaml`
  * declares, and its ids are matched against the rest of the project. Each problem is reported
- * with its line, so a refused approval says exactly what to fix.
+ * with its line, so a refused approval says exactly what to fix. A criterion that writes no
+ * pointer is not one of them: it is approved, and the facts name it under `no_test` so the
+ * owner sees which criteria nothing proves before typing the digest.
  */
 export function approvalFacts(
   db: DatabaseSync,
@@ -409,12 +428,16 @@ export function approvalFacts(
   if (problems.length > 0) throw specRefusal(path, problems);
 
   const previous = approvedVersionOf(db, repo.id, path);
+  const notices = noTestNotices(parsed);
   return {
     repo: nameOf(repo),
     path,
     new_digest: working.digest,
     previous_digest: previous?.digest ?? null,
     diff: diffAgainst(env, path, previous, working),
+    // Nothing to say when every criterion writes a pointer, so the shape of an approval that
+    // has no such notice is the one it always had.
+    ...(notices.length === 0 ? {} : { no_test: notices }),
   };
 }
 

@@ -162,7 +162,8 @@ function worst(results: readonly EvidenceResult[]): EvidenceResult {
  *
  * `auto` lets every check, and so does a pointer that names a test id: the check that reports
  * that test is the one that proves the criterion. A `check:<name>` narrows it to the checks it
- * names, and a criterion proven only by a manual step or an exit test is linked by no check.
+ * names, and a criterion proven only by a manual step or an exit test is linked by no check. So
+ * is one that writes no pointer at all: it names no test, so no result can be said to cover it.
  */
 function checksOf(pointers: readonly string[]): readonly string[] | null {
   if (pointers.includes('auto')) return null;

@@ -78,16 +78,55 @@ test('a file without a phase in its front matter is phase 1', () => {
   assert.equal(parsed.requirements[0]?.phase, 1);
 });
 
-test('an AC without a Verify pointer is a problem, named with its line', () => {
+test('FR-101.3 an AC with no Verify pointer, or an empty one, is read with no pointer', () => {
   const parsed = parseSpec(`### FR-101 First
 - FR-101.1 One with no pointer.
 - FR-101.2 Two with an empty one. Verify:
 `);
-  assert.equal(parsed.requirements[0]?.acs.length, 2);
-  assert.deepEqual(formatProblems(parsed.problems), [
-    'line 2: AC FR-101.1 has no Verify pointer',
-    'line 3: AC FR-101.2 has no Verify pointer',
-  ]);
+  assert.deepEqual(parsed.problems, []);
+  assert.deepEqual(
+    parsed.requirements[0]?.acs.map((ac) => [ac.id, ac.text, [...ac.verify]]),
+    [
+      ['FR-101.1', 'One with no pointer.', []],
+      ['FR-101.2', 'Two with an empty one.', []],
+    ],
+  );
+});
+
+test('FR-101.3 an AC that writes its Verify marker in another form is still a problem', () => {
+  for (const line of [
+    '- FR-1.1 Text. **Verify:** check:missing',
+    '- FR-1.1 Text. *Verify*: auto',
+    '- FR-1.1 Text.Verify: auto',
+    '- FR-1.1 Text. verify: auto',
+    '- FR-1.1 Text. Verify : auto',
+    '- FR-1.1 Text. ***Verify***: check:missing',
+    '- FR-1.1 Text. <b>Verify</b>: check:missing',
+    '- FR-1.1 Text. Verify： check:missing',
+    '- FR-1.1 Text. Ver​ify: check:missing',
+    '- FR-1.1 Text. Verify&colon; check:missing',
+  ]) {
+    const parsed = parseSpec(`### FR-1 One\n${line}\n`);
+    assert.deepEqual(
+      formatProblems(parsed.problems),
+      ['line 2: AC FR-1.1 has a Verify marker that is not written `Verify: <pointer>`'],
+      line,
+    );
+    assert.deepEqual(
+      parsed.requirements[0]?.acs.map((ac) => [...ac.verify]),
+      [[]],
+      `the marker is not read as a pointer: ${line}`,
+    );
+  }
+});
+
+test('FR-101.3 a marker misspelt beyond recognition is no marker, so the criterion is pointer-less', () => {
+  const parsed = parseSpec('### FR-1 One\n- FR-1.1 Text. Verfiy: check:unit\n');
+  assert.deepEqual(parsed.problems, []);
+  assert.deepEqual(
+    parsed.requirements[0]?.acs.map((ac) => [ac.text, [...ac.verify]]),
+    [['Text. Verfiy: check:unit', []]],
+  );
 });
 
 test('a Verify pointer outside the allowed forms is a problem', () => {

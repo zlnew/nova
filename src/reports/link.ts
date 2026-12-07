@@ -8,7 +8,8 @@
  *
  * Only a criterion whose Verify pointers let this check prove it is linked: `auto` lets any
  * check, `check:<name>` only the check it names. A criterion that asks for a manual step or an
- * exit test links no test at all.
+ * exit test links no test at all, and neither does one that writes no pointer: its coverage is
+ * "no test", so a name that happens to hold its id says nothing about it.
  *
  * Matching is bounded by the name: the scan of a name walks forward from one match to the next,
  * so the work is linear in the name and the number of criteria, never quadratic in either.
