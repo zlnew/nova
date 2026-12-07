@@ -8,6 +8,11 @@
  * git credentials or the account's token work, and the item carries the failing half and
  * the cause so the owner knows what to fix.
  *
+ * Outside work is the third: a branch somebody other than Nova moved, which no run judged and
+ * which the owner has to see before it reads as anything but unverified (FR-609.2). The item
+ * carries the commits and their authors and the requirements still reading "not re-verified",
+ * and the next step is the command that acknowledges it.
+ *
  * A task that cannot move by itself is the other: BLOCKED after its third failed verification
  * (FR-205.2), waiting in NEEDS_APPROVAL for a waiver or an approved config version, or waiting in
  * REVIEW for the owner to accept the change or ask for another one (FR-410.1). The cause is the
@@ -18,6 +23,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { githubPaused } from '../github/access.ts';
 import type { RepoRow } from '../registry/types.ts';
+import { listOutsideWork, notReverifiedRequirements } from '../poller/outside.ts';
 import { prUrlOf } from '../tasks/read.ts';
 import { loadTask } from '../tasks/store.ts';
 
@@ -55,6 +61,7 @@ const MAX_CAUSE = 500;
 export function needsDecisions(db: DatabaseSync): NeededDecision[] {
   const items: NeededDecision[] = [];
   collectTasks(db, items);
+  collectOutside(db, items);
   collectRepos(db, items);
   return items.slice(0, LIMIT);
 }
@@ -101,6 +108,38 @@ function collectTasks(db: DatabaseSync, items: NeededDecision[]): void {
       task: key,
       state,
       ...(pr === null ? {} : { pr }),
+    });
+  }
+}
+
+/**
+ * The outside changes nobody has acknowledged, with what they touched.
+ *
+ * A row stays here until the owner acknowledges it (O9); acknowledging it takes it out of this
+ * list and out of no other: the requirements it touched keep reading "not re-verified" until a
+ * verified landing covers them (FR-802.2).
+ */
+function collectOutside(db: DatabaseSync, items: NeededDecision[]): void {
+  for (const entry of listOutsideWork(db, { open: true })) {
+    if (items.length >= LIMIT) return;
+    const repo = db
+      .prepare('SELECT gh_owner, gh_name, local_path FROM repos WHERE id = ?')
+      .get(entry.repo_id) as Record<string, unknown> | undefined;
+    const authors = [...new Set(entry.commits.map((commit) => commit.author))].join(', ');
+    const notReverified = notReverifiedRequirements(db, entry.repo_id);
+    const touched = entry.touched.length === 0 ? 'no requirement was touched' : `${entry.touched.join(', ')} touched`;
+    const pending =
+      notReverified.length === 0 ? '' : `; ${notReverified.join(', ')} still not re-verified`;
+    items.push({
+      kind: `outside.${entry.kind}`,
+      subject: entry.id,
+      repo: repo === undefined ? entry.repo_id : `${String(repo['gh_owner'])}/${String(repo['gh_name'])}`,
+      path: repo === undefined ? '' : String(repo['local_path']),
+      account: '',
+      access: 'ok',
+      cause: bounded(
+        `${entry.branch} moved outside Nova: ${String(entry.commits.length)} commit${entry.commits.length === 1 ? '' : 's'} by ${authors === '' ? 'an unknown author' : authors}; ${touched}${pending}; acknowledge it with "nova outside ack ${entry.id}"`,
+      ),
     });
   }
 }
