@@ -13,3 +13,6 @@ export const TASK_CANCEL_KIND = 'task.cancel';
 
 /** Sending a blocked task back to READY with its retries reset: owner decision O7. */
 export const TASK_UNBLOCK_KIND = 'task.unblock';
+
+/** Accepting the change a profile asks the owner to review, or asking for another: O6. */
+export const TASK_REVIEW_KIND = 'task.review';

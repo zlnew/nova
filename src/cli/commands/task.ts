@@ -7,11 +7,11 @@
  * rule names does not allow. `list` and `show` answer what the tasks are and how each one got
  * there. `claim`, `context`, `note` and `release` are the agent's side of a lease: the claim
  * prints the lease and the package, and every later call has to name that lease. `approve`,
- * `cancel` and `unblock` are owner decisions, so they print what they decide in the terminal and
- * read the digest back; a JSON envelope has no way to carry that.
+ * `review`, `cancel` and `unblock` are owner decisions, so they print what they decide in the
+ * terminal and read the digest back; a JSON envelope has no way to carry that.
  */
 import { decisionRefusedError, usageError } from '../../core/errors.ts';
-import { TASK_APPROVE_KIND, TASK_CANCEL_KIND, TASK_UNBLOCK_KIND } from '../../tasks/names.ts';
+import { TASK_APPROVE_KIND, TASK_CANCEL_KIND, TASK_REVIEW_KIND, TASK_UNBLOCK_KIND } from '../../tasks/names.ts';
 import type { ContextPackage } from '../../tasks/package.ts';
 import type { TaskList, TaskShow, TaskSummary } from '../../tasks/read.ts';
 import { requireFlag, splitList } from '../args.ts';
@@ -290,6 +290,49 @@ export const taskModule: CommandModule = {
         const key = keyOf(context);
         const committed = await decideInTerminal({ kind: TASK_APPROVE_KIND, subject: key, env: context.env, cwd: context.cwd });
         return { data: committed, human: `approved ${key}; it starts as soon as nothing it depends on is open\n` };
+      },
+    },
+    {
+      verb: 'review',
+      command: 'task.review',
+      summary: 'Accept the verified change, or ask for another one with a note; an owner decision',
+      usage: 'nova task review <key> (--accept | --request-changes --note <text>)',
+      positionals: ['key'],
+      flags: [
+        { name: 'accept', kind: 'boolean', description: 'Pass the gate: the change is verified and may land' },
+        { name: 'request-changes', kind: 'boolean', description: 'Send the work back to the agent with the note' },
+        { name: 'note', kind: 'string', placeholder: '<text>', description: 'What has to change; the next context package carries it' },
+      ],
+      examples: [
+        'nova task review APP-12 --accept',
+        'nova task review APP-12 --request-changes --note "the parser drops the last line"',
+      ],
+      run: async (context) => {
+        assertTerminalDecision(context);
+        const key = keyOf(context);
+        const accepted = context.args.has('accept');
+        const changes = context.args.has('request-changes');
+        if (accepted === changes) {
+          throw usageError('A review either accepts the change or asks for another one.', 'Pass --accept, or --request-changes with --note.');
+        }
+        const note = context.args.get('note');
+        if (!accepted && (note === undefined || note.trim() === '')) {
+          throw usageError('Asking for changes needs the note the next holder reads.', 'Pass --request-changes with --note <text>.');
+        }
+        const committed = await decideInTerminal({
+          kind: TASK_REVIEW_KIND,
+          subject: key,
+          input: { decision: accepted ? 'accept' : 'changes', ...(note === undefined ? {} : { note }) },
+          ...(note === undefined ? {} : { note }),
+          env: context.env,
+          cwd: context.cwd,
+        });
+        return {
+          data: committed,
+          human: accepted
+            ? `accepted ${key}; every gate passes and the task is VERIFIED\n`
+            : `requested changes on ${key}; the note is in its next context package\n`,
+        };
       },
     },
     {

@@ -43,7 +43,7 @@ import {
 } from '../runner/queue.ts';
 import type { DecisionEnv } from '../decisions/kinds.ts';
 import { createLimiter } from '../publish/limiter.ts';
-import { closeCancelledPullRequests, resumePublishing, type PublishDeps } from '../publish/publish.ts';
+import { closeCancelledPullRequests, publishReviewOutcomes, resumePublishing, type PublishDeps } from '../publish/publish.ts';
 
 export interface StartServiceOptions {
   /** Defaults to the layout resolved from `env`. */
@@ -356,6 +356,7 @@ async function cycleRepos(
   resumeApprovedTasks(db, log, now(), decisions, runs);
   await closeCancelled(log, signal, publish);
   await retryPublishing(log, signal, publish);
+  await publishReviews(log, signal, publish);
   await recheckRepos(db, log, env, signal);
 }
 
@@ -411,6 +412,36 @@ async function retryPublishing(log: ServiceLogger, signal: AbortSignal, publish:
   } catch (error) {
     if (signal.aborted) return;
     log.write({ level: 'error', event: 'pr.resume_failed', cause: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+/**
+ * Posts what an owner's review decided, once per cycle.
+ *
+ * Accepting a change and asking for another one move the task without a run, so nothing else
+ * would put the line the pull request carries afterwards on it: pending while the owner is
+ * looking, green once they accept, red once they send it back (FR-410.2, C§8).
+ */
+async function publishReviews(log: ServiceLogger, signal: AbortSignal, publish: PublishDeps): Promise<void> {
+  if (signal.aborted) return;
+  try {
+    for (const outcome of await publishReviewOutcomes({ ...publish, signal, log })) {
+      if (outcome.kind !== 'status') {
+        log.write({
+          level: outcome.kind === 'paused' || outcome.kind === 'unauthenticated' ? 'info' : 'warn',
+          event: 'pr.review_failed',
+          kind: outcome.kind,
+          cause: 'cause' in outcome ? outcome.cause : '',
+        });
+        continue;
+      }
+      if (outcome.result.kind === 'failed') {
+        log.write({ level: 'warn', event: 'pr.status_failed', cause: outcome.result.cause });
+      }
+    }
+  } catch (error) {
+    if (signal.aborted) return;
+    log.write({ level: 'error', event: 'pr.review_failed', cause: error instanceof Error ? error.message : String(error) });
   }
 }
 

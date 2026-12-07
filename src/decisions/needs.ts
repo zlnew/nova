@@ -9,13 +9,17 @@
  * the cause so the owner knows what to fix.
  *
  * A task that cannot move by itself is the other: BLOCKED after its third failed verification
- * (FR-205.2), or waiting in NEEDS_APPROVAL for a waiver or an approved config version. The
- * cause is the reason the last transition recorded, so the item says what actually happened
- * rather than that something did, and the next step is the command that moves it.
+ * (FR-205.2), waiting in NEEDS_APPROVAL for a waiver or an approved config version, or waiting in
+ * REVIEW for the owner to accept the change or ask for another one (FR-410.1). The cause is the
+ * reason the last transition recorded, so the item says what actually happened rather than that
+ * something did, and the next step is the command that moves it. A task waiting for review also
+ * carries the pull request the owner reads before deciding.
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { githubPaused } from '../github/access.ts';
 import type { RepoRow } from '../registry/types.ts';
+import { prUrlOf } from '../tasks/read.ts';
+import { loadTask } from '../tasks/store.ts';
 
 /** One item the owner has to settle before the work can move. */
 export interface NeededDecision {
@@ -37,6 +41,8 @@ export interface NeededDecision {
   readonly task?: string | undefined;
   /** The state the task waits in, when the item is a task. */
   readonly state?: string | undefined;
+  /** The pull request the owner reads before deciding, when the item is about one. */
+  readonly pr?: string | undefined;
 }
 
 /** How many items one read returns; a list this long is already more than a person reads. */
@@ -63,7 +69,7 @@ function collectTasks(db: DatabaseSync, items: NeededDecision[]): void {
                 WHERE e.subject = t.key AND e.type = 'task.transition'
                 ORDER BY e.seq DESC LIMIT 1) AS last_event
          FROM tasks t JOIN repos r ON r.id = t.repo_id
-        WHERE t.state IN ('BLOCKED', 'NEEDS_APPROVAL')
+        WHERE t.state IN ('BLOCKED', 'NEEDS_APPROVAL', 'REVIEW')
         ORDER BY t.created_at, t.id`,
     )
     .all() as Array<Record<string, unknown>>;
@@ -77,7 +83,10 @@ function collectTasks(db: DatabaseSync, items: NeededDecision[]): void {
     const next =
       state === 'BLOCKED'
         ? `unblock it with "nova task unblock ${key}" once you have looked, or cancel it with "nova task cancel ${key}"`
-        : `a gate only you can pass is failing; grant a waiver with "nova waiver grant --task ${key} --gate <gate> --rationale <why> --risk <what>" or approve the config version`;
+        : state === 'REVIEW'
+          ? `accept it with "nova task review ${key} --accept", or ask for another change with "nova task review ${key} --request-changes --note <text>"`
+          : `a gate only you can pass is failing; grant a waiver with "nova waiver grant --task ${key} --gate <gate> --rationale <why> --risk <what>" or approve the config version`;
+    const pr = prOf(db, key);
     items.push({
       kind: `task.${state.toLowerCase()}`,
       subject: key,
@@ -85,11 +94,20 @@ function collectTasks(db: DatabaseSync, items: NeededDecision[]): void {
       path: textOf(row['local_path']),
       account: '',
       access: state,
-      cause: bounded(`${reason === null ? '' : `${reason}; `}${failed}; ${next}`),
+      cause:
+        state === 'REVIEW'
+          ? bounded(`${reason === null ? '' : `${reason}; `}${next}`)
+          : bounded(`${reason === null ? '' : `${reason}; `}${failed}; ${next}`),
       task: key,
       state,
+      ...(pr === null ? {} : { pr }),
     });
   }
+}
+
+/** The pull request of one task, as the owner opens it, or null while it has none. */
+function prOf(db: DatabaseSync, key: string): string | null {
+  return prUrlOf(db, loadTask(db, key));
 }
 
 /** The reason the last transition recorded, or null when it recorded none. */

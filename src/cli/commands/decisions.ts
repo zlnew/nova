@@ -4,7 +4,8 @@
  * A read, so it needs the service like every other read. Each item names the repo it hangs
  * from and the cause, which is what the owner has to fix: a paused repo is listed here until
  * its git credentials or the account's token work again, and a task is listed while it stands
- * BLOCKED or waits in NEEDS_APPROVAL for a waiver or an approved config version.
+ * BLOCKED, waits in NEEDS_APPROVAL for a waiver or an approved config version, or waits in REVIEW
+ * for the owner to accept the change or ask for another one — with the pull request to read.
  */
 import type { NeededDecision } from '../../decisions/needs.ts';
 import { table } from '../format.ts';
@@ -15,8 +16,8 @@ import type { CommandModule } from '../types.ts';
 export function renderDecisions(items: readonly NeededDecision[]): string {
   if (items.length === 0) return 'nothing needs your decision\n';
   return table(
-    ['kind', 'repo', 'account', 'access', 'cause'],
-    items.map((item) => [item.kind, item.repo, item.account, item.access, item.cause]),
+    ['kind', 'repo', 'account', 'access', 'pull request', 'cause'],
+    items.map((item) => [item.kind, item.repo, item.account, item.access, item.pr ?? '', item.cause]),
   );
 }
 
