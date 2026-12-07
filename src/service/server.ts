@@ -45,6 +45,8 @@ import type { DecisionEnv } from '../decisions/kinds.ts';
 import { createLimiter } from '../publish/limiter.ts';
 import { closeCancelledPullRequests, publishReviewOutcomes, resumePublishing, type PublishDeps } from '../publish/publish.ts';
 import { reverifyStalePullRequests } from '../publish/reverify.ts';
+import { pollCycle } from '../poller/cycle.ts';
+import { outsideOpHandlers } from '../poller/ops.ts';
 
 export interface StartServiceOptions {
   /** Defaults to the layout resolved from `env`. */
@@ -190,6 +192,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       ...specOpHandlers,
       ...taskOpHandlers,
       ...waiverOpHandlers(),
+      ...outsideOpHandlers,
     });
     for (const [op, handler] of Object.entries(options.handlers ?? {})) ops.register(op, handler);
 
@@ -359,6 +362,7 @@ async function cycleRepos(
   await retryPublishing(log, signal, publish);
   await publishReviews(log, signal, publish);
   await reverifyStale(log, signal, publish, runs, now);
+  await pollWatched(log, signal, publish, now);
   await recheckRepos(db, log, env, signal);
 }
 
@@ -485,6 +489,52 @@ async function reverifyStale(
       event: 'pr.reverify_failed',
       cause: error instanceof Error ? error.message : String(error),
     });
+  }
+}
+
+/**
+ * Compares the watched branches with their remotes and reads every open pull request once.
+ *
+ * It is the one step that both notices work nobody in Nova did and keeps a pull request's status
+ * current, so it runs after the local work and before the access check. One poll at a time: a
+ * cycle that fires while the last one is still waiting on a remote does nothing, so a slow host
+ * cannot start a second walk of the same repositories.
+ */
+let polling = false;
+
+async function pollWatched(
+  log: ServiceLogger,
+  signal: AbortSignal,
+  publish: PublishDeps,
+  now: () => Date,
+): Promise<void> {
+  if (signal.aborted || polling) return;
+  polling = true;
+  try {
+    const report = await pollCycle({ ...publish, signal, log, now });
+    for (const entry of report.outside) {
+      log.write({
+        level: 'warn',
+        event: 'outside.found',
+        branch: entry.branch,
+        kind: entry.kind,
+        commits: entry.commits,
+        authors: entry.authors.join(', '),
+        requirements: entry.touched.join(', '),
+      });
+    }
+    for (const problem of report.problems) {
+      log.write({ level: 'warn', event: 'poller.read_failed', repo: problem.repo, cause: problem.cause });
+    }
+  } catch (error) {
+    if (signal.aborted) return;
+    log.write({
+      level: 'error',
+      event: 'poller.failed',
+      cause: error instanceof Error ? error.message : String(error),
+    });
+  } finally {
+    polling = false;
   }
 }
 
