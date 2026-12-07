@@ -79,7 +79,7 @@ async function loopbackGitHub(): Promise<Loopback> {
   };
 }
 
-/** An api against the loopback, on the real clock and the process's own budget. */
+/** An api against the loopback, on the real clock and a budget of its own. */
 function apiFor(url: string): GitHubApi {
   const env: NodeJS.ProcessEnv = { NOVA_TEST: '1', NOVA_GITHUB_API: url };
   const accounts = new GitHubAccounts({
@@ -159,4 +159,42 @@ test('NFR-09.2 a read is not held back by the interval a write owes', async () =
   } finally {
     await fake.close();
   }
+});
+
+/** A clock whose sleepers wake only when the test moves time past them, so writes can wait together. */
+function sharedClock(start = 1_000_000): LimiterClock & { moveTo(ms: number): Promise<void> } {
+  let at = start;
+  let sleepers: { until: number; wake: () => void }[] = [];
+  const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+  return {
+    now: () => at,
+    sleep: (ms: number) => new Promise<void>((wake) => sleepers.push({ until: at + ms, wake })),
+    moveTo: async (ms: number) => {
+      at = start + ms;
+      const due = sleepers.filter((sleeper) => sleeper.until <= at);
+      sleepers = sleepers.filter((sleeper) => sleeper.until > at);
+      for (const sleeper of due) sleeper.wake();
+      await settle();
+    },
+  };
+}
+
+test('NFR-09.2 writes of two repositories that wait together are still a second apart, from the end of the one before', async () => {
+  const clock = sharedClock();
+  const limiter = createLimiter(clock);
+  const granted: string[] = [];
+  const wait = (name: string): void => void limiter.beforeCreate().then(() => granted.push(name));
+
+  await limiter.beforeCreate();
+  wait('second');
+  wait('third');
+
+  await clock.moveTo(600);
+  limiter.noteCreated(); // the first write ends only now, so the next is due at 1600
+  await clock.moveTo(1000);
+  assert.deepEqual(granted, [], 'a write already waiting counts from the end of the first');
+  await clock.moveTo(1600);
+  assert.deepEqual(granted, ['second'], 'one write takes the turn, not every waiter');
+  await clock.moveTo(2600);
+  assert.deepEqual(granted, ['second', 'third']);
 });
