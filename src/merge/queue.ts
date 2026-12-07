@@ -526,6 +526,7 @@ async function attemptMerge(deps: PublishDeps, target: { repo_id: string; target
   const currency = currencyOf(deps.db, {
     pr: { id: pr.id, repo_id: pr.repo_id, head_sha: pr.head_sha },
     run,
+    cited: task.req_ids,
     target_tip: tip,
   });
   if (!currency.current) {
