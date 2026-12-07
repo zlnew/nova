@@ -19,6 +19,7 @@ import { internalError } from '../core/errors.ts';
 import type { BlobStore } from '../store/blobs.ts';
 import { isOpName } from '../service/ops.ts';
 import { configApproveKind } from '../config/kind.ts';
+import { outsideAckKind } from '../poller/kind.ts';
 import { passphraseResetKind } from '../ui/passphrase.ts';
 import { specApproveKind } from '../specs/kind.ts';
 import { taskApproveKind, taskCancelKind, taskReviewKind, taskUnblockKind } from '../tasks/kind.ts';
@@ -134,6 +135,7 @@ export function createDecisionKinds(initial: readonly DecisionKind[] = []): Deci
  */
 export const BUILT_IN_DECISION_KINDS: readonly DecisionKind[] = [
   configApproveKind,
+  outsideAckKind,
   passphraseResetKind,
   specApproveKind,
   taskApproveKind,
