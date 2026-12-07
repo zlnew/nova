@@ -3,7 +3,8 @@
  *
  * Every call is one request at a time per repository, made with the repo's named account
  * (NFR-02.1: the token is read through `gh`, held in memory and never written), and every
- * content-creating call takes a slot from the process's limiter (NFR-09.2). A refusal is
+ * content-creating call takes a slot from the process's limiter and reports the end of that turn,
+ * so the second between two writes counts from the end of the first (NFR-09.2). A refusal is
  * classified rather than thrown, because the caller decides more than "it failed": a token
  * GitHub refused sends the repo down the access path, a rate limit is waited out, a 5xx or an
  * unreachable host is tried again on git's kind of schedule, and a 404 or a 422 is something the
@@ -257,6 +258,14 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
       : { ok: false, kind: 'rate-limited', status: 0, cause: `${what} would outlast the time this step has, so ${call.what} was not read` };
   }
 
+  /**
+   * The end of a write's turn, whether it landed or not: the next write counts its second from
+   * here, so a request that was slow to reach GitHub does not shorten the gap GitHub sees.
+   */
+  function finishedWrite(call: Call): void {
+    if (call.creates) limiter.noteCreated();
+  }
+
   async function request<T>(call: Call, read: (body: unknown) => T | null): Promise<GitHubAnswer<T>> {
     const endpoint = apiEndpoint(options.env);
     if (endpoint.base === null) {
@@ -295,6 +304,7 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
         } catch (error) {
           const cause = error instanceof Error ? firstLine(error.message) : 'the request failed';
           limiter.noteResponse(0, null);
+          finishedWrite(call);
           // Nothing answered, and nothing says the request was not taken: the caller reads back
           // what GitHub holds instead of risking a second copy of the same write.
           if (call.resolvedByRead === true) {
@@ -309,6 +319,7 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
         }
 
         const text = await response.text().catch(() => '');
+        finishedWrite(call);
         const pause = limiter.noteResponse(response.status, response.headers.get('retry-after'));
 
         if (response.status === 304) {
