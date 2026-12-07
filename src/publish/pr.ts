@@ -70,7 +70,10 @@ function otherLiveTaskHolds(db: DatabaseSync, pr: ManagedPrRow, number: number):
  * The pull request this task's branch belongs to, opened if there is none.
  *
  * A pull request found by branch is the same one the row already names or the one a previous
- * attempt opened; either way it is not opened twice.
+ * attempt opened; either way it is not opened twice. A row that already names one never gets
+ * another: when the open list does not hold it, it was merged or closed since the step asked, or
+ * the list lags behind, and the cycle that reads it is what decides which. A squash leaves the
+ * branch ahead of its target, so GitHub would accept a second pull request there (FR-608.1).
  */
 export async function ensurePull(request: EnsurePullRequest): Promise<EnsurePullResult> {
   const listed = await request.api.listPulls({ head: request.pr.source, base: request.pr.target });
@@ -78,7 +81,9 @@ export async function ensurePull(request: EnsurePullRequest): Promise<EnsurePull
 
   // A list is never asked for conditionally, so a 304 cannot come back here; the type says it
   // could, and an empty list is the honest reading of an answer with no body.
-  let found: PullPayload | null = listed.notModified ? null : (listed.body[0] ?? null);
+  const open = listed.notModified ? [] : listed.body;
+  const own = request.pr.number;
+  let found: PullPayload | null = (own === null ? open[0] : open.find((pull) => pull.number === own)) ?? null;
   let created = false;
   let held = found?.body ?? '';
 
@@ -89,6 +94,10 @@ export async function ensurePull(request: EnsurePullRequest): Promise<EnsurePull
   if (gone !== null) {
     if (found !== null) recordNumber(request.db, request.pr.id, found.number);
     return { ok: false, gone };
+  }
+
+  if (found === null && own !== null) {
+    return { ok: false, gone: `pull request ${String(own)} is not open any more` };
   }
 
   if (found === null) {
