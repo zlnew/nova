@@ -470,6 +470,7 @@ async function configureClone(path: string, options: BareCloneOptions): Promise<
 async function fetchOrigin(
   options: CloneCall & { readonly clone: string; readonly localPath: string },
   args: readonly string[],
+  refspec?: string,
 ): Promise<CommandResult> {
   const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
   const env = await remoteEnv(options);
@@ -479,18 +480,59 @@ async function fetchOrigin(
     '-c',
     'remote.origin.uploadpack=git-upload-pack',
   ];
-  return runCommand('git', [...GIT_HARDENED_ARGS, ...pinned, '-C', options.clone, 'fetch', ...args, 'origin'], {
-    // The owner's own environment names the key this fetch uses, so the substitutions are
-    // added to it rather than inherited from the checkout environment.
-    env: { ...env, ...GIT_NO_SUBSTITUTES },
-    timeoutMs,
-    ...(options.signal === undefined ? {} : { signal: options.signal }),
-  });
+  return runCommand(
+    'git',
+    [
+      ...GIT_HARDENED_ARGS,
+      ...pinned,
+      '-C',
+      options.clone,
+      'fetch',
+      ...args,
+      'origin',
+      ...(refspec === undefined ? [] : [refspec]),
+    ],
+    {
+      // The owner's own environment names the key this fetch uses, so the substitutions are
+      // added to it rather than inherited from the checkout environment.
+      env: { ...env, ...GIT_NO_SUBSTITUTES },
+      timeoutMs,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    },
+  );
 }
 
+/**
+ * The refspec a repair fetch maps every head to, and the flag that stops the configured one.
+ *
+ * The bare clone's `remote.origin.fetch` maps the remote's heads onto its own, which is what a
+ * run's fetch writes and holds a lane for. A repair fetch is the same objects read again and
+ * needs no ref of its own, so it writes them into a namespace of its own and leaves every branch
+ * head where it is: one writer per ref, so no two fetches can race over one.
+ */
+const REFETCH_REFSPEC = '+refs/heads/*:refs/nova/refetch/*';
+
+/** The flag that keeps a fetch from mapping the refs it names through `remote.origin.fetch`. */
+const REFETCH_REFMAP = '--refmap=';
+
 /** Fetches every object of every ref of `origin` again, the owner's access and all. */
-export function refetchClone(options: CloneCall & { readonly clone: string; readonly localPath: string }): Promise<CommandResult> {
-  return fetchOrigin(options, ['--refetch', '--quiet']);
+export function refetchClone(
+  options: CloneCall & { readonly clone: string; readonly localPath: string },
+): Promise<CommandResult> {
+  return fetchOrigin(options, ['--refetch', '--quiet', REFETCH_REFMAP], REFETCH_REFSPEC);
+}
+
+/**
+ * The same repair for a clone with no owner's copy behind it: the caller's own environment, and
+ * `origin` reached with whatever that environment already says.
+ */
+export function refetchCloneHere(options: CloneCall & { readonly clone: string }): Promise<CommandResult> {
+  return runGit(['fetch', '--refetch', '--quiet', REFETCH_REFMAP, 'origin', REFETCH_REFSPEC], {
+    cwd: options.clone,
+    env: localGitEnv(options.env),
+    timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
 }
 
 /**

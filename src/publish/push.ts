@@ -281,7 +281,9 @@ async function holdsCommit(deps: PushDeps & { readonly clone: string }, sha: str
  *
  * The clone holds the commit a submission fetched into it, and usually the head the remote holds
  * as well, because nova pushed it there. A clone that has never seen that head fetches the branch
- * once, so the answer is about the commits themselves and not about what a stale ref says.
+ * once, so the answer is about the commits themselves and not about what a stale ref says. That
+ * fetch reads the commits into the clone and writes no branch head of it — `--refmap=` keeps the
+ * configured refspec out of it — so it takes no lane and cannot race a run's own fetch.
  */
 async function tipIsAncestor(
   deps: PushDeps & { readonly clone: string; readonly localPath: string },
@@ -297,7 +299,7 @@ async function tipIsAncestor(
     });
     const fetched = await runCommand(
       'git',
-      [...GIT_HARDENED_ARGS, '-C', deps.clone, 'fetch', '--quiet', '--no-tags', 'origin', `refs/heads/${branch}`],
+      [...GIT_HARDENED_ARGS, '-C', deps.clone, 'fetch', '--quiet', '--no-tags', '--refmap=', 'origin', `refs/heads/${branch}`],
       {
         env: { ...env, ...GIT_NO_SUBSTITUTES },
         timeoutMs: deps.timeoutMs ?? GIT_TIMEOUT_MS,

@@ -43,6 +43,12 @@ const REVERIFY_STATES = "('VERIFIED', 'REVIEW', 'NEEDS_APPROVAL')";
 /**
  * The pull requests a stale check is about: open, a task's own, and waiting on nobody's run.
  *
+ * A pull request a merge of Nova's has already landed is not one of them, whatever its row still
+ * says: the merge queue's own record is the answer to "is this merged", and it is written before
+ * GitHub is read back. Only the landing completes a task, so without this a merged pull request
+ * with a moved target is verified again before its landing is recognised, and its status turns
+ * pending on a head that is already on the target.
+ *
  * A pull request that is not a task is not here yet: it has no submission, so it is verified
  * again whenever its head or the target moved in any open state, and that belongs with the work
  * that watches branches for what landed outside Nova.
@@ -54,7 +60,8 @@ const CANDIDATES_WHERE = `SELECT p.id AS id, p.repo_id AS repo_id, p.number AS n
           AND p.state NOT IN ('closed', 'merged')
           AND p.head_sha IS NOT NULL
           AND t.state IN ${REVERIFY_STATES}
-          AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.pr_id = p.id AND r.state IN ('queued', 'running'))`;
+          AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.pr_id = p.id AND r.state IN ('queued', 'running'))
+          AND NOT EXISTS (SELECT 1 FROM merge_queue q WHERE q.pr_id = p.id AND q.state = 'done')`;
 
 const CANDIDATES = `${CANDIDATES_WHERE} ORDER BY p.created_at, p.rowid`;
 
