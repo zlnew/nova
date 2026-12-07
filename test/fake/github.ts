@@ -45,6 +45,7 @@ import {
   type PullRequest,
   type StatusState,
 } from './state.ts';
+import type { MergeInRemoteInput, MergedInRemote } from './git-bridge.ts';
 
 export interface FakeGitHubOptions {
   /** The clock every recorded time comes from. */
@@ -54,6 +55,14 @@ export interface FakeGitHubOptions {
    * in step with a git remote the service pushes to (see `git-bridge.ts`).
    */
   bridge?: (() => void | Promise<void>) | undefined;
+  /**
+   * Writes the commit a merge makes into a git remote, and answers it.
+   *
+   * A fake without one names a merge commit of its own, which no clone can read; a test that
+   * compares the tree that landed with the tree a run judged supplies this (see
+   * `mergeInRemote`), so the branch GitHub reports moved really holds that commit.
+   */
+  merge?: ((input: MergeInRemoteInput) => MergedInRemote | null | Promise<MergedInRemote | null>) | undefined;
 }
 
 /** One request that reached the server: the method and the path with its query. */
@@ -128,7 +137,7 @@ export async function startFakeGitHub(options: FakeGitHubOptions = {}): Promise<
     const bridged = delay.then(() => options.bridge?.());
     void bridged
       .catch(() => undefined)
-      .then(() => handle(state, usage, requests, faults, request, response));
+      .then(() => handle(state, usage, requests, faults, request, response, options));
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -173,6 +182,7 @@ async function handle(
   faults: PendingFault[],
   request: IncomingMessage,
   response: ServerResponse,
+  options: FakeGitHubOptions,
 ): Promise<void> {
   const send = (status: number, payload?: unknown, extra?: Record<string, string>): void => {
     if (status !== 304) usage.used += 1;
@@ -267,7 +277,7 @@ async function handle(
     }
 
     if (rest[0] === 'pulls') {
-      await routePulls(state, repo, caller, rest, method, url, request, send, fail, sendResource, root);
+      await routePulls(state, repo, caller, rest, method, url, request, send, fail, sendResource, root, options.merge);
       return;
     }
 
@@ -423,6 +433,7 @@ async function routePulls(
   fail: Fail,
   sendResource: (payload: unknown) => void,
   root: string,
+  merge: FakeGitHubOptions['merge'],
 ): Promise<void> {
   const numberPart = rest[1];
   const action = rest[2];
@@ -542,7 +553,7 @@ async function routePulls(
       return;
     }
     if (action === 'merge' && (method === 'PUT' || method === 'POST')) {
-      await mergePull(repo, caller, pull, request, send, fail);
+      await mergePull(repo, caller, pull, request, send, fail, merge);
       return;
     }
     if (action === 'update-branch' && (method === 'PUT' || method === 'POST')) {
@@ -615,6 +626,7 @@ async function mergePull(
   request: IncomingMessage,
   send: Send,
   fail: Fail,
+  merge: FakeGitHubOptions['merge'],
 ): Promise<void> {
   if (!caller.push) {
     fail(403, MESSAGES.missingPushAccess);
@@ -644,7 +656,7 @@ async function mergePull(
     return;
   }
 
-  const commit = repo.merge(pull, wanted);
+  const commit = repo.merge(pull, wanted, (await merge?.({ repo, base: pull.base_ref, head: pull.head_ref, method: wanted })) ?? undefined);
   const merged: MergeBody = mergedBody(commit.sha);
   send(200, merged);
 }

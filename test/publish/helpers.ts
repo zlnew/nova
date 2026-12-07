@@ -17,7 +17,7 @@ import { submitTask } from '../../src/tasks/submit.ts';
 import { loadTask, type TaskRow } from '../../src/tasks/store.ts';
 import { fakeGh } from '../fake/gh.ts';
 import { startFakeGitHub, type FakeGitHub } from '../fake/github.ts';
-import { syncRepos } from '../fake/git-bridge.ts';
+import { mergeInRemote, syncRepos } from '../fake/git-bridge.ts';
 import type { FakeRepo } from '../fake/state.ts';
 import { pathWith } from '../registry/helpers.ts';
 import { commitIn } from '../submit/helpers.ts';
@@ -114,6 +114,9 @@ export async function publishBox(): Promise<PublishBox> {
     bridge: () => {
       refresh();
     },
+    // A merge writes the commit it made into the bare remote, so the tree that landed is one
+    // anything can read rather than a sha only the fake knows.
+    merge: (input) => mergeInRemote({ remotes: box.remotes, env }, input),
   });
   const repo = fake.state.repo({ owner: 'acme', name: 'app', default_branch: 'main' });
   fake.state.account('octocat', { token: TOKEN });

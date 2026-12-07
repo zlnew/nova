@@ -53,8 +53,10 @@ function mergedPull(box: PublishBox) {
 test('FR-606.1 a verified pull request whose rule names Nova is queued, and one is merged at a time per target', async () => {
   const box = await mergingBox();
   try {
-    const first = await verifiedWork(box);
-    const second = await verifiedWork(box);
+    // Two changes that hold the same file with the same content: the target really does move to
+    // what the first merge landed, and the second has nothing to conflict with in it.
+    const first = await verifiedWork(box, 'verified', { files: { 'src/ok.txt': 'ok\n' } });
+    const second = await verifiedWork(box, 'verified', { files: { 'src/ok.txt': 'ok\n' } });
     assert.equal(queueRows(box.db).length, 0, 'nothing is queued before a cycle runs');
 
     const entries = await runMergeQueue(box.deps());
@@ -76,6 +78,19 @@ test('FR-606.1 a verified pull request whose rule names Nova is queued, and one 
     assert.equal(box.repo.branches.get('main'), pull.merge_commit_sha, 'and it is the target tip');
     // The landing is recognised by its own step, so the task is still where the run left it.
     assert.equal(loadTask(box.db, first.task.key).state, 'VERIFIED');
+
+    // The merge moved the target, so the entry behind it is judged again on the new tip before
+    // it goes, as every cycle does before the queue acts on its evidence (FR-606.2, FR-408.1).
+    // The merged pull request is left to the landing step, which is what records it as merged; a
+    // change the target already holds cannot be judged again on top of itself.
+    box.db.prepare("UPDATE managed_prs SET state = 'merged' WHERE id = ?").run(String(prRow(box.db, first.task.id)['id']));
+    const requeued = await reverifyStalePullRequests(box.deps());
+    assert.equal(requeued.filter((entry) => entry.requeued).length, 1, JSON.stringify(requeued));
+    const judged = claimRun(box.db, { env: box.box.env, now: new Date(box.clock.now()) });
+    assert.ok(judged !== null);
+    const judgedRun = await box.verify(judged);
+    assert.equal(judgedRun.finished.kind === 'done' ? judgedRun.finished.outcome : judgedRun.finished.kind, 'verified');
+    await disclosed(box, { ...second, claimed: judged });
 
     // The next cycle takes the entry that was behind it.
     const again = await runMergeQueue(box.deps());
@@ -287,8 +302,8 @@ test('FR-606.3 the merge is a content-creating call, so it takes its turn from t
 test('FR-606.1 an entry that cannot merge now gives way, so one target is never wedged by it', async () => {
   const box = await mergingBox();
   try {
-    const stuck = await verifiedWork(box);
-    await verifiedWork(box);
+    const stuck = await verifiedWork(box, 'verified', { files: { 'src/ok.txt': 'ok\n' } });
+    const other = await verifiedWork(box, 'verified', { files: { 'src/ok.txt': 'ok\n' } });
     queueEntry(box, stuck);
     // The first entry's task went back to the agent: it cannot merge, and it must not hold the
     // verified pull request behind it.
@@ -305,6 +320,18 @@ test('FR-606.1 an entry that cannot merge now gives way, so one target is never 
 
     // Once it can merge again it does, out of the one row it always had.
     box.db.prepare("UPDATE tasks SET state = 'VERIFIED' WHERE id = ?").run(stuck.task.id);
+    // The merge of the other pull request moved the target, so its evidence is judged again on the
+    // tip it would now merge into, as the cycle does before the queue acts (FR-606.2). The pull
+    // request that landed is recorded by the landing step, which this test stands in for.
+    box.db.prepare("UPDATE managed_prs SET state = 'merged' WHERE id = ?").run(String(prRow(box.db, other.task.id)['id']));
+    const requeued = await reverifyStalePullRequests(box.deps());
+    assert.equal(requeued.filter((entry) => entry.requeued).length, 1, JSON.stringify(requeued));
+    const judged = claimRun(box.db, { env: box.box.env, now: new Date(box.clock.now()) });
+    assert.ok(judged !== null);
+    const judgedRun = await box.verify(judged);
+    assert.equal(judgedRun.finished.kind === 'done' ? judgedRun.finished.outcome : judgedRun.finished.kind, 'verified');
+    await disclosed(box, { ...stuck, claimed: judged });
+
     const after = await runMergeQueue(box.deps());
     assert.equal(entryOf(after, 'merged').number, box.repo.pulls[0]?.number);
     assert.equal(queueRows(box.db).length, 2, 'the entry was never queued twice');
