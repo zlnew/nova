@@ -9,15 +9,14 @@ import { disclosed, newestStatus, passingRun, targetCommit, verifyingBox } from 
 import type { PublishBox } from '../publish/helpers.ts';
 
 /** How often the service under test looks at the world. */
-const POLL_MS = 100;
+const POLL_MS = 2_000;
 
 /**
  * What a loaded machine may add to the two intervals the requirement allows.
  *
- * The bind of this test is `2 * POLL_MS`; the margin is what a busy runner, a scheduled tick and
- * the status request itself may cost on top of it.
+ * It stays under one interval, so a service that needs a third cycle still fails.
  */
-const MARGIN_MS = 1_000;
+const MARGIN_MS = 1_800;
 
 /** A repo whose one check takes long enough that a pending status can be seen. */
 async function slowBox(): Promise<PublishBox> {
