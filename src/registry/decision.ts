@@ -17,11 +17,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { internalError, notFoundError, refusedError, usageError } from '../core/errors.ts';
 import { appendEvent } from '../core/events.ts';
 import type { CommittedDecision, DecisionEnv, DecisionKind, DecisionValues } from '../decisions/kinds.ts';
-
-
-/** The two owner decisions of a target. */
-export const TARGET_PAUSE_KIND = 'target.pause';
-export const TARGET_RESUME_KIND = 'target.resume';
+import { TARGET_PAUSE_KIND, TARGET_RESUME_KIND } from './names.ts';
 
 /** The repo columns the facts read. */
 interface TargetRepoRow {

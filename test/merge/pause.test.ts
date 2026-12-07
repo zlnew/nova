@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { targetModule } from '../../src/cli/commands/target.ts';
 import { BUILT_IN_DECISION_KINDS } from '../../src/decisions/kinds.ts';
@@ -7,6 +9,26 @@ import { TARGET_PAUSE_KIND, TARGET_RESUME_KIND } from '../../src/registry/names.
 import { listTargets } from '../../src/registry/targets.ts';
 import { loadTask } from '../../src/tasks/store.ts';
 import { commitPause, entryOf, mergeRequests, mergingBox, preparePause, queueEntry, queueRows, verifiedWork } from './helpers.ts';
+
+/** Every source file under `src`, so a name declared twice can be found wherever it hides. */
+function sourceFiles(directory: string): string[] {
+  const found: string[] = [];
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) found.push(...sourceFiles(path));
+    else if (entry.name.endsWith('.ts')) found.push(path);
+  }
+  return found;
+}
+
+/** The files that declare one exported constant, so a copy of it shows up by name. */
+function declaredIn(name: string): string[] {
+  const source = new URL('../../src/', import.meta.url).pathname;
+  return sourceFiles(source)
+    .filter((file) => new RegExp(`export const ${name} =`).test(readFileSync(file, 'utf8')))
+    .map((file) => relative(source, file))
+    .sort();
+}
 
 /** The stored target of the box's repo, as `nova target list` reads it. */
 function mainTargetOf(box: Awaited<ReturnType<typeof mergingBox>>) {
@@ -61,6 +83,9 @@ test('FR-611.1 the pause and its lifting are owner decisions this build serves, 
   const verbs = targetModule.verbs.map((verb) => verb.command);
   assert.equal(verbs.includes(TARGET_PAUSE_KIND), true);
   assert.equal(verbs.includes(TARGET_RESUME_KIND), true);
+  // One name, one place: the command side and the store side cannot drift apart.
+  assert.deepEqual(declaredIn('TARGET_PAUSE_KIND'), [join('registry', 'names.ts')]);
+  assert.deepEqual(declaredIn('TARGET_RESUME_KIND'), [join('registry', 'names.ts')]);
 
   const box = await mergingBox();
   try {
