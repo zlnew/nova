@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { box, good, sleep, until, type Box, type BoxOptions } from './m3-rig.ts';
+import { box, good, sleep, type Box, type BoxOptions } from './m3-rig.ts';
 
 async function using(options: BoxOptions, body: (b: Box) => Promise<void>): Promise<void> {
   const b = await box(options);
@@ -18,6 +18,7 @@ async function using(options: BoxOptions, body: (b: Box) => Promise<void>): Prom
 
 const openPulls = (b: Box): number[] => b.pulls().filter((pull) => pull.state === 'open').map((pull) => pull.number);
 const runsFinished = (b: Box): number => b.log().filter((line) => line['event'] === 'run.finished').length;
+const reverified = (b: Box): number => b.log().filter((line) => line['event'] === 'pr.reverify').length;
 const pullRead = (method: string, path: string): boolean => method === 'GET' && /\/pulls\/1$/.test(path);
 const rateLimited = {
   match: pullRead,
@@ -60,6 +61,7 @@ test('F2 a merged task completes after pull reads failed for a while', () =>
     await b.ownerMerge(1, 'squash');
     await sleep(5000);
     assert.equal(runsFinished(b), 1, 'nothing is verified again while the pull request cannot be read');
+    assert.equal(reverified(b), 0, 'and nothing is queued to be');
     b.proxy.clear();
     await b.waitState(key, 'COMPLETED', 30_000);
   }));
@@ -74,6 +76,7 @@ test('F3 a weakened test merged by hand is never recorded as landed verified', (
     await b.ownerMerge(1, 'merge');
     await sleep(5000);
     assert.equal(runsFinished(b), 1, 'nothing is verified again while the pull request cannot be read');
+    assert.equal(reverified(b), 0, 'and nothing is queued to be');
     b.proxy.clear();
     await b.waitState(key, 'COMPLETED', 60_000);
     assert.match(await b.show(key), /^landing: unverified$/m);
