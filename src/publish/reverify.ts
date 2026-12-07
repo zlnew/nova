@@ -215,6 +215,10 @@ export async function reverifyStalePullRequests(given: PublishDeps): Promise<Rev
   const entries: ReverifyEntry[] = [];
   for (const row of rows) {
     const prId = String(row['id']);
+    // A pull request a read could not answer for is not judged again: a merge or a close is known
+    // only from an answer, and acting on the doubt would verify a pull request that is already
+    // merged and turn the status of its head pending again (FR-608.1).
+    if (deps.reads?.unread(prId) === true) continue;
     const repoId = String(row['repo_id']);
     const head = String(row['head_sha']);
     const target = String(row['target']);

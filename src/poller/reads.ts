@@ -23,6 +23,41 @@ import { reposOf, type PollRepo } from './repos.ts';
 export type ReadOutcome = 'read' | 'not-modified' | 'paused' | 'failed';
 
 /**
+ * What a pass's reads could not answer for: the pull requests whose state is in doubt.
+ *
+ * A merge or a close is only ever known from a read, so a pass in which the read of a pull request
+ * did not answer leaves it unknown, and whoever would verify it again, push for it or open a pull
+ * request for its branch asks here first. Nothing about a pull request is in doubt before a read
+ * of it has failed: a pass that has not looked yet changes no answer, and the doubt a failed read
+ * raises stands until a read — or a call that asked GitHub directly — answers again (FR-608.1).
+ */
+export interface PullAnswers {
+  /** Replaces the doubt with what one pass's reads came to: the pull requests they could not answer for. */
+  settle(unanswered: readonly string[]): void;
+  /** Records that GitHub answered about one pull request, which settles the doubt about it. */
+  answer(prId: string): void;
+  /** True when a read of the pull request did not answer and nothing has answered since. */
+  unread(prId: string): boolean;
+}
+
+/** One record of what the newest pass's reads could not answer for, one per service. */
+export function pullAnswers(): PullAnswers {
+  let unanswered: ReadonlySet<string> = new Set<string>();
+  return {
+    settle: (unread: readonly string[]) => {
+      unanswered = new Set<string>(unread);
+    },
+    answer: (prId: string) => {
+      if (!unanswered.has(prId)) return;
+      const next = new Set(unanswered);
+      next.delete(prId);
+      unanswered = next;
+    },
+    unread: (prId: string) => unanswered.has(prId),
+  };
+}
+
+/**
  * What a read of one pull request hands its answer to.
  *
  * The answer of a 200 is the only place a merge or a close is ever reported: a cycle that stored
@@ -46,6 +81,8 @@ export interface PullRead {
 export interface ReadsReport {
   readonly repos: number;
   readonly reads: PullRead[];
+  /** The pull requests this pass's reads could not answer for, by row id. */
+  readonly unread: readonly string[];
   readonly problems: Array<{ readonly repo: string; readonly cause: string }>;
 }
 
@@ -120,7 +157,8 @@ function noteEtag(db: DatabaseSync, prId: string, column: 'pr_etag' | 'status_et
 export async function readOpenPullRequests(given: PublishDeps, observer?: PullObserver | undefined): Promise<ReadsReport> {
   const repos = new Map(reposOf(given.db).map((repo) => [repo.id, repo]));
   const pulls = openPulls(given.db);
-  const report: ReadsReport = { repos: repos.size, reads: [], problems: [] };
+  const report: Omit<ReadsReport, 'unread'> = { repos: repos.size, reads: [], problems: [] };
+  const unread: string[] = [];
   const clients = new Map<string, ReturnType<typeof createGitHubApi> | { readonly paused: string }>();
 
   for (const row of pulls) {
@@ -162,6 +200,9 @@ export async function readOpenPullRequests(given: PublishDeps, observer?: PullOb
       }
     }
     if (pull.ok && consumed) noteEtag(given.db, row.id, 'pr_etag', pull.etag);
+    // What a step for this pull request may act on is an answer: the open state a 200 or the 304
+    // that repeats it, or a merge or close the observer acted on. Anything else leaves it in doubt.
+    if (!(pull.ok && consumed)) unread.push(row.id);
 
     if (row.head_sha === null) {
       report.reads.push({ number: row.number, pull: pullOutcome, statuses: 'failed', cause: 'the pull request has no head' });
@@ -186,5 +227,5 @@ export async function readOpenPullRequests(given: PublishDeps, observer?: PullOb
     if (!pull.ok) report.problems.push({ repo: repo.local_path, cause: pull.cause });
     if (!statuses.ok) report.problems.push({ repo: repo.local_path, cause: statuses.cause });
   }
-  return report;
+  return { ...report, unread };
 }
