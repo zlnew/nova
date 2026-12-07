@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
@@ -32,26 +32,28 @@ function remoteHas(box: TaskSandbox, branch: string): boolean {
 }
 
 /**
- * A `git` first on PATH that leaves one branch out of the first `ls-remote` it is asked for.
+ * A `git` first on PATH that leaves one branch out of the first `calls` listings it is asked for.
  *
  * A branch that appears between the read a create makes and the push it then makes cannot be
- * timed from a test; this puts the branch on the remote before the create and hides it from
- * that one read, which is the same state the create would meet.
+ * timed from a test; this puts the branch on the remote before the create and hides it from the
+ * reads up to the push, which is the same state the create would meet.
  */
-function gitHidingOnce(root: string, branch: string): string {
+function gitHiding(root: string, branch: string, calls: number): string {
   const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
-  const bin = join(root, 'bin-git-once');
+  const bin = join(root, 'bin-git-hiding');
   mkdirSync(bin, { recursive: true });
-  const mark = join(root, 'hidden-once');
+  const mark = join(root, 'hidden-calls');
   writeFileSync(
     join(bin, 'git'),
     `#!/bin/sh
 REAL=${JSON.stringify(real)}
 MARK=${JSON.stringify(mark)}
+LIMIT=${String(calls)}
 case " $* " in
   *" ls-remote "*)
-    if [ ! -e "$MARK" ]; then
-      : > "$MARK"
+    seen=$(cat "$MARK" 2>/dev/null || echo 0)
+    if [ "$seen" -lt "$LIMIT" ]; then
+      echo $((seen + 1)) > "$MARK"
       "$REAL" "$@" | grep -v ${JSON.stringify(`refs/heads/${branch}$`)}
       exit 0
     fi
@@ -62,6 +64,69 @@ exec "$REAL" "$@"
     { mode: 0o755 },
   );
   return bin;
+}
+
+/** A `git` first on PATH that sleeps after a push has run, so a deadline can pass in it. */
+function gitSlowAfterPush(root: string, seconds: string): string {
+  const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const bin = join(root, 'bin-git-slow-push');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(
+    join(bin, 'git'),
+    `#!/bin/sh
+REAL=${JSON.stringify(real)}
+case " $* " in
+  *" push "*)
+    "$REAL" "$@"
+    status=$?
+    sleep ${seconds}
+    exit $status
+    ;;
+esac
+exec "$REAL" "$@"
+`,
+    { mode: 0o755 },
+  );
+  return bin;
+}
+
+/** A `git` first on PATH that sleeps before one subcommand runs, so its timeout can be seen. */
+function gitSlowOn(root: string, subcommand: string, seconds: string): string {
+  const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const bin = join(root, `bin-git-slow-${subcommand}`);
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(
+    join(bin, 'git'),
+    `#!/bin/sh
+REAL=${JSON.stringify(real)}
+case " $* " in
+  *" ${subcommand} "*) sleep ${seconds} ;;
+esac
+exec "$REAL" "$@"
+`,
+    { mode: 0o755 },
+  );
+  return bin;
+}
+
+/** Every ref one repository holds, as `name object`. */
+function refsOf(box: TaskSandbox, path: string): string[] {
+  return execFileSync('git', ['-C', path, 'for-each-ref', '--format=%(refname) %(objectname)'], {
+    encoding: 'utf8',
+    env: box.git.env,
+  })
+    .split('\n')
+    .filter((line) => line !== '')
+    .sort();
+}
+
+/** The refs and the fetch record of the owner's working copy, which nothing here may write. */
+function workingCopyState(box: TaskSandbox): { refs: string[]; fetchHead: string } {
+  const fetchHead = join(box.clone, '.git', 'FETCH_HEAD');
+  return {
+    refs: refsOf(box, box.clone),
+    fetchHead: existsSync(fetchHead) ? readFileSync(fetchHead, 'utf8') : 'absent',
+  };
 }
 
 test('FR-201.1 a task citing only approved requirement ids is READY at once, with its source tip recorded', async () => {
@@ -238,7 +303,7 @@ test('FR-201.3 a target branch that appears while the task is created is used, n
     execFileSync('git', ['-C', join(box.remotes, 'app.git'), 'update-ref', 'refs/heads/release/race', box.feature], {
       env: box.git.env,
     });
-    const bin = gitHidingOnce(box.root, 'release/race');
+    const bin = gitHiding(box.root, 'release/race', 2);
     const task = await box.create({
       target: 'release/race',
       create_target: true,
@@ -291,6 +356,160 @@ test('FR-201.3 asking for the target to be created does not make an invalid bran
     }
     assert.equal(count(box.db, 'tasks'), 0);
     assert.equal(count(box.db, 'pushes'), 0);
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-201.3 making a branch never moves one that is already there, not even one Nova made', async () => {
+  const box = taskSandbox();
+  try {
+    // A first create made the branch at the default branch's tip, and a later push of nova's
+    // moved it on to a commit the default branch does not hold.
+    await box.create({ target: 'release/9', create_target: true });
+    assert.equal(remoteTip(box, 'release/9'), box.main);
+    execFileSync('git', ['-C', join(box.remotes, 'app.git'), 'update-ref', 'refs/heads/release/9', box.feature], {
+      env: box.git.env,
+    });
+    box.db
+      .prepare(
+        "INSERT INTO pushes (id, repo_id, branch, sha, created_branch, state, created_at) VALUES (?, ?, 'release/9', ?, 1, 'done', ?)",
+      )
+      .run('PU0000000000000000000000', box.repoId, box.feature, box.now.toISOString());
+
+    // The read this create makes does not see the branch, so it meets it at the push, where a
+    // branch that is behind the default branch's tip would be a rewind.
+    const bin = gitHiding(box.root, 'release/9', 1);
+    const task = await box.create({
+      source: 'feature/two',
+      target: 'release/9',
+      create_target: true,
+      git: { env: { ...box.git.env, PATH: `${bin}:${String(box.git.env['PATH'])}` }, timeoutMs: 30_000 },
+    });
+    assert.equal(task.target, 'release/9');
+    assert.equal(remoteTip(box, 'release/9'), box.feature, 'the branch stays where the work put it');
+
+    // Only the first create is recorded as a push nova made of that branch.
+    const done = box.db
+      .prepare("SELECT COUNT(*) AS total FROM pushes WHERE branch = 'release/9' AND state = 'done' AND created_branch = 1")
+      .get() as { total?: number };
+    assert.equal(Number(done.total ?? 0), 2, 'the create added no row of its own');
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-201.3 a branch somebody else made that is older than the default tip is not moved by a create', async () => {
+  const box = taskSandbox();
+  try {
+    // The default branch moved on, so a branch made from it earlier is behind the tip a create
+    // would start at.
+    execFileSync(
+      'git',
+      ['-C', box.clone, '-c', 'user.name=Owner', '-c', 'user.email=owner@example.com', 'commit', '--quiet', '--allow-empty', '-m', 'the default branch moved'],
+      { env: box.git.env },
+    );
+    execFileSync('git', ['-C', box.clone, 'push', '--quiet', join(box.remotes, 'app.git'), 'main:main'], {
+      env: box.git.env,
+    });
+    const older = box.main;
+    execFileSync('git', ['-C', join(box.remotes, 'app.git'), 'update-ref', 'refs/heads/release/old', older], {
+      env: box.git.env,
+    });
+
+    const bin = gitHiding(box.root, 'release/old', 2);
+    const task = await box.create({
+      source: 'feature/two',
+      target: 'release/old',
+      create_target: true,
+      git: { env: { ...box.git.env, PATH: `${bin}:${String(box.git.env['PATH'])}` }, timeoutMs: 30_000 },
+    });
+    assert.equal(task.target, 'release/old');
+    assert.equal(remoteTip(box, 'release/old'), older, 'a branch that is behind is not moved forward either');
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-201.3 a target the approved config protects is still a branch a task may merge into', async () => {
+  const box = taskSandbox();
+  try {
+    box.approveConfig({ protected_sources: ['release/*'] });
+
+    // The list closes a branch as a task's own source, and only as that.
+    await assert.rejects(box.create({ source: 'release/9', target: 'main' }), isRefused);
+
+    const task = await box.create({ target: 'release/9', create_target: true });
+    assert.equal(task.target, 'release/9');
+    assert.equal(remoteTip(box, 'release/9'), box.main, 'the protected name is made like any other target');
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-201.3 a branch is made from the service clone, so a pushurl in the working copy changes nothing', async () => {
+  const box = taskSandbox();
+  try {
+    // The owner's working copy would push to this one, if a create pushed from that copy.
+    const decoy = join(box.root, 'decoy.git');
+    execFileSync('git', ['init', '--quiet', '--bare', decoy], { env: box.git.env });
+    execFileSync('git', ['-C', box.clone, 'remote', 'set-url', '--push', 'origin', decoy], { env: box.git.env });
+    const before = workingCopyState(box);
+
+    await box.create({ target: 'release/9', create_target: true });
+
+    assert.equal(remoteTip(box, 'release/9'), box.main, 'the branch is on the remote the repo names');
+    assert.deepEqual(refsOf(box, decoy), [], 'nothing reached the url the working copy pushes to');
+    assert.deepEqual(workingCopyState(box), before, 'the working copy is only ever read');
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-201.3 a deadline that passes while the branch is pushed still leaves the task written', async () => {
+  const box = taskSandbox();
+  try {
+    const bin = gitSlowAfterPush(box.root, '2');
+    const deadline = Date.now() + 1_500;
+    const task = await box.create({
+      target: 'release/9',
+      create_target: true,
+      deadline,
+      git: { env: { ...box.git.env, PATH: `${bin}:${String(box.git.env['PATH'])}` }, timeoutMs: 30_000 },
+    });
+    assert.ok(Date.now() > deadline, 'the deadline passed before the task was written');
+    assert.equal(task.target, 'release/9');
+    assert.equal(task.state, 'READY');
+    assert.equal(remoteTip(box, 'release/9'), box.main, 'the branch is there, so the task is too');
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-201.3 the reads before a branch is made take only the time the caller has left', async () => {
+  const box = taskSandbox();
+  try {
+    // The remote takes 400 ms to answer, and the caller has 120 ms left: the read is cut at the
+    // deadline rather than run to its end and thrown away.
+    const bin = gitSlowOn(box.root, 'ls-remote', '0.4');
+    const deadline = Date.now() + 120;
+    const started = Date.now();
+    await assert.rejects(
+      box.create({
+        target: 'release/9',
+        create_target: true,
+        deadline,
+        git: { env: { ...box.git.env, PATH: `${bin}:${String(box.git.env['PATH'])}` }, timeoutMs: 30_000 },
+      }),
+      (error: unknown) => {
+        assert.equal((error as { exitCode?: number }).exitCode, 5, 'the caller gave up, and is answered as it would answer itself');
+        assert.match((error as Error).message, /gave up before the remote answered/);
+        return true;
+      },
+    );
+    assert.ok(Date.now() - started < 350, `the read was not run to its end (${String(Date.now() - started)} ms)`);
+    assert.equal(remoteHas(box, 'release/9'), false, 'no branch is left behind');
+    assert.equal(count(box.db, 'tasks'), 0);
   } finally {
     box.close();
   }

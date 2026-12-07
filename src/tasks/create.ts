@@ -23,18 +23,22 @@
  * A task may ask for a target the remote does not have yet, and then Nova makes that branch,
  * from the default branch's tip, as the last thing before the row is written: every other
  * answer has been given by then, so a refused task leaves no branch behind. The branch is made
- * by the push a task's own commits travel through, which records it as Nova's, and nothing is
- * forced: a branch that appeared between the read and the push is left as it is and used.
+ * by the push a task's own commits travel through, from the service's own bare clone, and that
+ * push only ever creates: a branch that is there is left as it is and used. Once the branch is
+ * there the task is written even if the caller's deadline has passed, because a branch with no
+ * task is worse than a late answer; the reads and the fetch before it take only the time the
+ * caller has left.
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
 import { matchRule } from '../config/rules.ts';
 import type { Config } from '../config/model.ts';
-import { NOT_FOUND, isNovaError, refusedError, usageError } from '../core/errors.ts';
+import { NOT_FOUND, NovaError, internalError, isNovaError, refusedError, serviceError, usageError } from '../core/errors.ts';
 import type { DecisionEnv } from '../decisions/kinds.ts';
 import { firstLine, runCommand } from '../process/command.ts';
 import { GIT_NO_PROMPT_ARGS, remoteGitEnv } from '../github/access.ts';
-import { pushCommit, remoteBranchTip } from '../publish/push.ts';
+import { createRemoteBranch } from '../publish/push.ts';
+import { ensureBareClone } from '../runner/clone.ts';
 import { GIT_HARDENED_ARGS, GIT_NO_SUBSTITUTES, gitCause } from '../runner/git.ts';
 import { resolveRepo } from '../registry/store.ts';
 import type { ProjectRow, RepoRow } from '../registry/types.ts';
@@ -66,6 +70,11 @@ export interface CreateTaskInput {
   readonly target: string;
   /** True when the task asks for its target branch to be made on the remote if it is absent. */
   readonly create_target?: boolean | undefined;
+  /**
+   * The directory the service keeps its bare clones in, which a create that must make the target
+   * branch pushes from. The service always names it; the owner's working copy is never pushed to.
+   */
+  readonly clones?: string | undefined;
   readonly depends_on?: readonly string[] | undefined;
   readonly allowed_paths?: readonly string[] | undefined;
   /** `owner` or `agent:<label>`, as every event records it. */
@@ -254,6 +263,47 @@ function assertBeforeDeadline(deadline: number | undefined): void {
 }
 
 /**
+ * The answer a caller gets when its own deadline passed while a read was still running.
+ *
+ * The service stops rather than finish, and says so the way the caller's own timeout would have:
+ * the call did not complete in the time it had, and nothing was written.
+ */
+function gaveUpError(): NovaError {
+  return serviceError(
+    'The caller gave up before the remote answered, so nothing was written.',
+    'Call again; a slow remote leaves no half-made task behind.',
+  );
+}
+
+/**
+ * Runs the reads a create makes before the branch exists, bounded by the time the caller has left.
+ *
+ * A read cut short by that bound is not a judgement about the repository or the task: the caller
+ * had already given up, so it is answered the way its own timeout would have answered.
+ */
+async function readsBeforePush<T>(deadline: number | undefined, work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    if (deadline !== undefined && Date.now() > deadline) throw gaveUpError();
+    throw error;
+  }
+}
+
+/**
+ * The git calls a create makes before the branch exists, bounded by the time the caller has left.
+ *
+ * A caller's deadline is the moment it stopped waiting; a read or a fetch that runs past it has
+ * spent time nobody will use. The push itself is not bounded here: once it has run, the branch is
+ * on the remote and the task is written, so cutting it short would leave the branch alone.
+ */
+function withinDeadline(git: GitCall, deadline: number | undefined): GitCall {
+  if (deadline === undefined) return git;
+  const left = Math.max(1, deadline - Date.now());
+  return { ...git, timeoutMs: Math.min(git.timeoutMs ?? left, left) };
+}
+
+/**
  * A source branch the task may not have, refused with the field that is wrong.
  *
  * A task works on a branch of its own, and the branches it may not work on are the repo's default
@@ -287,23 +337,29 @@ interface TargetCreation {
   readonly base: string;
   readonly now: Date;
   readonly env: DecisionEnv;
+  /** The directory the service keeps its bare clones in; the branch is pushed from there. */
+  readonly clones: string;
+  /** The calls before the branch exists, bounded by the time the caller has left. */
   readonly git: GitCall;
+  /** The push itself: once it has run, the branch is there and the task is written. */
+  readonly pushGit: GitCall;
 }
 
 /**
- * Reads the default branch into the clone, so the commit its tip names is here to be pushed.
+ * Reads the default branch into the service's clone, so the commit its tip names is here.
  *
- * The clone the create runs from is the owner's working copy, and it may be behind the remote
- * by the time the branch is made; a fetch of that one branch is what puts the commit the
- * remote holds in it, through the clone's own credentials, without touching anything else.
+ * The clone a create pushes from is the bare clone the runs and the publish step work in, not
+ * the owner's working copy: that copy is only ever read from, and a pushurl or a stale ref in it
+ * never decides where a branch is made. The clone may be behind the remote, so one fetch of the
+ * default branch puts the commit the remote holds in it, through the owner's credentials.
  */
-async function fetchDefaultBranch(creation: TargetCreation): Promise<void> {
+async function fetchDefaultBranch(creation: TargetCreation, clone: string): Promise<void> {
   const { repo, target, defaultBranch: branch, git } = creation;
   const name = `${repo.gh_owner}/${repo.gh_name}`;
   const env = await remoteGitEnv(repo.local_path, git);
   const result = await runCommand(
     'git',
-    [...GIT_HARDENED_ARGS, '-C', repo.local_path, 'fetch', '--quiet', '--no-tags', 'origin', `refs/heads/${branch}`],
+    [...GIT_HARDENED_ARGS, '-C', clone, 'fetch', '--quiet', '--no-tags', 'origin', `refs/heads/${branch}`],
     {
       env: { ...env, ...GIT_NO_SUBSTITUTES },
       timeoutMs: git.timeoutMs ?? 20_000,
@@ -320,46 +376,51 @@ async function fetchDefaultBranch(creation: TargetCreation): Promise<void> {
 }
 
 /**
- * Makes the task's target branch on the remote, from the default branch's tip.
+ * Gets the service's clone ready to make the branch: the clone itself, holding the tip.
  *
- * The branch is made by the push a task's own commits travel through, so the row it leaves
- * says Nova created this branch: a later push to it is not somebody else's work, and the same
- * credentials that push a task's commits are the ones asked here. Nothing is forced and
- * nothing is overwritten — a branch that appeared between the read a create makes and this
- * push is used as it is. A push that fails refuses the create, naming what git said, because a
- * task whose target does not exist is one that could never merge.
+ * The branch is made by the push a task's own commits travel through, from that clone, so the
+ * row it leaves says Nova created this branch: a later push to it is not somebody else's work,
+ * and the same credentials that push a task's commits are the ones asked here. Nothing here
+ * reaches the remote's refs: the clone is made or put back, and the default branch is read.
  */
-async function createTargetBranch(creation: TargetCreation): Promise<void> {
+async function prepareTargetBranch(creation: TargetCreation): Promise<string> {
+  const clone = await ensureBareClone({
+    clonesDir: creation.clones,
+    repoId: creation.repo.id,
+    remoteUrl: creation.repo.remote_url,
+    localPath: creation.repo.local_path,
+    seed: 'local',
+    env: creation.git.env,
+    ...(creation.git.timeoutMs === undefined ? {} : { timeoutMs: creation.git.timeoutMs }),
+    ...(creation.git.signal === undefined ? {} : { signal: creation.git.signal }),
+  });
+  await fetchDefaultBranch(creation, clone);
+  return clone;
+}
+
+/**
+ * Pushes the new branch, and refuses the create when the remote did not take it.
+ *
+ * A push that fails refuses the create, naming what git said, because a task whose target does
+ * not exist is one that could never merge.
+ */
+async function pushTargetBranch(creation: TargetCreation, clone: string): Promise<void> {
   const name = `${creation.repo.gh_owner}/${creation.repo.gh_name}`;
-  await fetchDefaultBranch(creation);
-  const pushed = await pushCommit({
+  const made = await createRemoteBranch({
     db: creation.db,
-    clone: creation.repo.local_path,
+    clone,
     localPath: creation.repo.local_path,
     repoId: creation.repo.id,
     branch: creation.target,
     commit: creation.base,
     now: creation.now,
-    decisions: creation.env,
-    env: creation.git.env,
-    ...(creation.git.timeoutMs === undefined ? {} : { timeoutMs: creation.git.timeoutMs }),
-    ...(creation.git.signal === undefined ? {} : { signal: creation.git.signal }),
+    env: creation.pushGit.env,
+    ...(creation.pushGit.timeoutMs === undefined ? {} : { timeoutMs: creation.pushGit.timeoutMs }),
+    ...(creation.pushGit.signal === undefined ? {} : { signal: creation.pushGit.signal }),
   });
-  if (pushed.kind === 'pushed') return;
-
-  // The push may have been refused because the branch is there after all: somebody made it
-  // between the read and the push, and their branch is theirs, so the task uses it.
-  const now = await remoteBranchTip({
-    clone: creation.repo.local_path,
-    localPath: creation.repo.local_path,
-    branch: creation.target,
-    env: creation.git.env,
-    ...(creation.git.timeoutMs === undefined ? {} : { timeoutMs: creation.git.timeoutMs }),
-    ...(creation.git.signal === undefined ? {} : { signal: creation.git.signal }),
-  });
-  if (now.ok && now.tip !== null) return;
+  if (made.kind !== 'failed') return;
   throw refusedError(
-    `--target ${creation.target} is not a branch on the remote of ${name}, and it could not be created: ${pushed.cause}.`,
+    `--target ${creation.target} is not a branch on the remote of ${name}, and it could not be created: ${made.cause}.`,
     'Nothing was written. Check that the clone may create branches on the remote, then try again.',
   );
 }
@@ -534,10 +595,15 @@ export async function createTask(db: DatabaseSync, input: CreateTaskInput): Prom
   const wanted = { repoId: repo.id, source, ...(binds === undefined ? {} : { config: binds.config }) };
   refuseTakenSource(db, wanted);
 
-  const heads = await remoteHeads(repo, input.git);
+  // A caller that has already given up is answered before anything is read, and the reads that
+  // follow take only the time it has left.
+  assertBeforeDeadline(input.deadline);
+  const git = withinDeadline(input.git, input.deadline);
+
+  const heads = await readsBeforePush(input.deadline, () => remoteHeads(repo, git));
   refuseTakenSource(db, { ...wanted, defaultBranch: heads.defaultBranch });
   // The read that reaches the remote is the only wait before the write; a caller that has
-  // given up by now must not see a task appear afterwards.
+  // given up by now must not see a task appear behind its back.
   assertBeforeDeadline(input.deadline);
   const missingTarget = !heads.heads.has(target);
   if (missingTarget && input.create_target !== true) {
@@ -560,14 +626,41 @@ export async function createTask(db: DatabaseSync, input: CreateTaskInput): Prom
         'Push the branch the task merges into, or name one the remote already has.',
       );
     }
-    assertBeforeDeadline(input.deadline);
-    await createTargetBranch({ db, repo, target, defaultBranch, base, now, env: input.env, git: input.git });
+    const clones = input.clones;
+    if (clones === undefined) {
+      throw internalError(
+        'The service named no clone directory, so a target branch cannot be created.',
+        'This is a bug in the caller: a create that may make a branch passes the directory the service keeps its bare clones in.',
+      );
+    }
+    if (input.deadline !== undefined && Date.now() > input.deadline) throw gaveUpError();
+    const creation: TargetCreation = {
+      db,
+      repo,
+      target,
+      defaultBranch,
+      base,
+      now,
+      env: input.env,
+      clones,
+      git,
+      pushGit: input.git,
+    };
+    const clone = await readsBeforePush(input.deadline, () => prepareTargetBranch(creation));
+    // The branch is made only once every read is done, and a caller that gave up during them
+    // leaves no branch behind.
+    if (input.deadline !== undefined && Date.now() > input.deadline) throw gaveUpError();
+    await pushTargetBranch(creation, clone);
   }
 
   const sourceBase = heads.heads.get(source) ?? null;
+  // The branch is there once it has been made: the task is written even if the caller's
+  // deadline passed while it was pushed, because a branch with no task is worse than a late
+  // answer. Without a branch to show for the wait, the deadline still answers.
+  const madeBranch = missingTarget;
 
   return withTx(db, (tx) => {
-    assertBeforeDeadline(input.deadline);
+    if (!madeBranch) assertBeforeDeadline(input.deadline);
     const key = nextKey(tx, project);
     const at = now.toISOString();
     const id = ulid(now.getTime());

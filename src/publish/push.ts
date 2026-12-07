@@ -25,6 +25,12 @@
  * the approved config protects. The refusal is here as well as at create, because a task row can
  * be written another way, and a refusal never records an attempt and never moves a ref. What two
  * live tasks on one branch may do to each other is a separate question, answered below.
+ *
+ * Making a branch is the other half: a task may ask for a target the remote does not have yet, and
+ * then the branch is created here, at the default branch's tip, by a push that only ever creates.
+ * It never takes the lease path and never moves a branch that is there, not even by a
+ * fast-forward: the push carries git's empty expected value, so a branch that appeared meanwhile
+ * is left as somebody else's work and the task uses it.
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
@@ -68,6 +74,24 @@ export interface PushRequest extends PushDeps {
 
 export type PushOutcome =
   | { readonly kind: 'pushed'; readonly created: boolean; readonly forced: boolean }
+  | { readonly kind: 'failed'; readonly cause: string };
+
+/** Making a branch the remote does not have: the clone it runs from, and what it starts at. */
+export interface CreateBranchRequest extends PushDeps {
+  readonly db: DatabaseSync;
+  readonly clone: string;
+  readonly localPath: string;
+  readonly repoId: string;
+  readonly branch: string;
+  readonly commit: string;
+  readonly now: Date;
+}
+
+export type CreateBranchOutcome =
+  /** The branch was made, and the row says nova made it. */
+  | { readonly kind: 'created' }
+  /** The branch is there already, whoever made it, and nothing was pushed. */
+  | { readonly kind: 'exists' }
   | { readonly kind: 'failed'; readonly cause: string };
 
 /** What git answers for one attempt. */
@@ -345,6 +369,71 @@ function sharedRefusal(branch: string, tip: string, commit: string): string {
 }
 
 /**
+ * The clone reaches the repo the row names, or the reason nothing may be pushed from it.
+ *
+ * The clone is this repo's own copy, and its `origin` is the repo the work belongs in: a clone
+ * pointed anywhere else is refused before git is asked to reach it.
+ */
+async function reachesRegisteredRepo(
+  request: PushDeps & { readonly db: DatabaseSync; readonly clone: string; readonly repoId: string },
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly cause: string }> {
+  const registered = request.db.prepare('SELECT gh_owner, gh_name, remote_url FROM repos WHERE id = ?').get(request.repoId) as
+    | Record<string, unknown>
+    | undefined;
+  if (registered === undefined) {
+    return { ok: false, cause: `the repo ${request.repoId} is not registered, so nothing was pushed` };
+  }
+  const wanted = `${String(registered['gh_owner']).toLowerCase()}/${String(registered['gh_name']).toLowerCase()}`;
+  const origin = await originUrl(request);
+  if (!origin.ok) return { ok: false, cause: origin.cause };
+  // The remote the owner registered is the one the clone was made from, whatever shape it has: an
+  // ssh alias that `ssh -G` resolved to GitHub, a port 443 host or a url with a port. Anything
+  // else has to name the registered repo on github.com. The cause never carries the url itself,
+  // which may hold a credential.
+  const sameRemote = origin.url.trim() === String(registered['remote_url']).trim();
+  const reached = githubRepoOf(origin.url);
+  if (!sameRemote && reached !== wanted) {
+    return {
+      ok: false,
+      cause: `the clone of ${wanted} reaches ${reached ?? 'a remote that is not a GitHub repository'}, which is not that repo, so nothing was pushed`,
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Puts a commit on a branch only if the remote has no such branch, and never moves one.
+ *
+ * The read says whether the branch is there; if it is, nothing is pushed and the answer is
+ * `exists`, because a branch somebody has is theirs to keep. Otherwise the push carries git's
+ * empty expected value — "this ref must not exist" — so a branch that appeared between the read
+ * and the push is not moved, not even by a fast-forward, and the answer is `exists` again. Only a
+ * push that made the branch is recorded as done, and only that row says nova created it.
+ */
+export async function createRemoteBranch(request: CreateBranchRequest): Promise<CreateBranchOutcome> {
+  const branch = branchOf(request.branch);
+  const commit = commitId(request.commit);
+  const reached = await reachesRegisteredRepo(request);
+  if (!reached.ok) return { kind: 'failed', cause: reached.cause };
+
+  const before = await remoteRefs({ ...request, branch });
+  if (!before.ok) return { kind: 'failed', cause: before.cause };
+  if (before.tip !== null) return { kind: 'exists' };
+
+  const id = ulid(request.now.getTime());
+  record(request.db, { id, repoId: request.repoId, branch, commit, created: true, now: request.now });
+  const attempt = await push({ ...request, branch, commit, lease: '' });
+  if (attempt.ok) {
+    settle(request.db, id, 'done');
+    return { kind: 'created' };
+  }
+  settle(request.db, id, 'failed');
+  const after = await remoteBranchTip({ ...request, branch });
+  if (after.ok && after.tip !== null) return { kind: 'exists' };
+  return { kind: 'failed', cause: attempt.cause };
+}
+
+/**
  * Pushes one commit to one branch, forcing only where Nova made that branch.
  *
  * A plain push that lands is the whole story for a branch that moved forward, or for one Nova is
@@ -355,30 +444,8 @@ export async function pushCommit(request: PushRequest): Promise<PushOutcome> {
   const branch = branchOf(request.branch);
   const commit = commitId(request.commit);
 
-  // The clone is this repo's own copy, and its `origin` is the repo the work belongs in: a
-  // clone pointed anywhere else is refused before git is asked to reach it.
-  const registered = request.db.prepare('SELECT gh_owner, gh_name, remote_url FROM repos WHERE id = ?').get(request.repoId) as
-    | Record<string, unknown>
-    | undefined;
-  if (registered === undefined) {
-    return { kind: 'failed', cause: `the repo ${request.repoId} is not registered, so nothing was pushed` };
-  }
-  const wanted = `${String(registered['gh_owner']).toLowerCase()}/${String(registered['gh_name']).toLowerCase()}`;
-  const origin = await originUrl(request);
-  if (!origin.ok) return { kind: 'failed', cause: origin.cause };
-  // The remote the owner registered is the one the clone was made from, whatever shape it has: an
-  // ssh alias that `ssh -G` resolved to GitHub, a port 443 host or a url with a port. Anything
-  // else has to name the registered repo on github.com. The cause never carries the url itself,
-  // which may hold a credential.
-  const sameRemote = origin.url.trim() === String(registered['remote_url']).trim();
-  const reached = githubRepoOf(origin.url);
-  if (!sameRemote && reached !== wanted) {
-    return {
-      kind: 'failed',
-      cause: `the clone of ${wanted} reaches ${reached ?? 'a remote that is not a GitHub repository'}, which is not that repo, so nothing was pushed`,
-    };
-  }
-
+  const reached = await reachesRegisteredRepo(request);
+  if (!reached.ok) return { kind: 'failed', cause: reached.cause };
   const remote = await remoteRefs({ ...request, branch });
   if (!remote.ok) return { kind: 'failed', cause: remote.cause };
   // The branches no task may work on are the default branch the remote itself reads from and the
