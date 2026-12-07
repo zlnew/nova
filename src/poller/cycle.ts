@@ -37,7 +37,7 @@ import { bareClonePath } from '../runner/paths.ts';
 import { testPatternTable } from '../runner/integrity.ts';
 import { withTx } from '../store/db.ts';
 import { branchReader, fetchHeads, remoteHeadsOf, type CommitLine, type PollRepoGit } from './git.ts';
-import { recordOutsideWork, requirementsTouchedBy, type OutsideInput } from './outside.ts';
+import { recordOutsideWork, reportedOutsideCommits, requirementsTouchedBy, type OutsideInput } from './outside.ts';
 import { readOpenPullRequests, type PullObserver, type PullRead } from './reads.ts';
 import { reposOf, type PollRepo } from './repos.ts';
 import { watchList, type Watch } from './watched.ts';
@@ -240,8 +240,11 @@ interface RangeWalk {
  * A commit Nova pushed accounts for the branch it carries, so the walk stops there: everything
  * below it came with Nova's push. A clean update of a pull request's source is accounted for by
  * its shape and the walk goes on below it, because the commits under it are the ones the branch
- * held before. Anything else is outside work, and the walk keeps going under it so the whole
- * change is recorded, not only its tip.
+ * held before. A landing of a managed pull request is accounted for by the run its verdict came
+ * from, and the walk goes on below it for the same reason: what a landing put on the target says
+ * nothing about the commit it was made on top of, which may be a push nobody in Nova made.
+ * Anything else is outside work, and the walk keeps going under it so the whole change is
+ * recorded, not only its tip.
  */
 async function walkRange(
   db: DatabaseSync,
@@ -254,32 +257,46 @@ async function walkRange(
 ): Promise<RangeWalk> {
   const outside: string[] = [];
   const clean: Array<{ readonly previous: string; readonly head: string }> = [];
+  // What an earlier row already reports is not reported again: a landing can carry commits below
+  // it, and the row that named them the first time is still the record of them.
+  const reported = reportedOutsideCommits(db, repoId, watch.branch);
   let boundary = baseline;
   let sha: string | null = tip;
+  // Set once the walk has gone below a landing: the commit it was made on top of can be older
+  // than the tip this branch is compared from, and nothing below that is in the range judged here.
+  let lowered = false;
 
   for (let step = 0; step < MAX_WALK && sha !== null && sha !== baseline; step += 1) {
-    const current = sha;
+    const current: string = sha;
+    if (lowered && (await reader.ancestor(current, baseline)) === true) break;
     if (pushedByNova(db, repoId, watch.branch, current)) {
       boundary = current;
       break;
     }
-    if (landings.isLanding(repoId, watch.branch, current)) {
-      // A landing of a managed pull request: what it carries was judged by the run its verdict
-      // came from, and everything below it was compared before it, so the walk starts below it.
-      boundary = current;
-      break;
-    }
-    const previous = await cleanUpdateOf(reader, watch, current);
+    const landing = landings.isLanding(repoId, watch.branch, current);
+    const previous: string | null = landing ? null : await cleanUpdateOf(reader, watch, current);
     if (previous !== null) {
       clean.push({ previous, head: current });
       sha = previous;
       boundary = previous;
       continue;
     }
-    outside.push(current);
+    if (landing) {
+      // Accounted work: the commit itself is not outside work, and what it was made on top of is
+      // judged on its own.
+      boundary = current;
+      lowered = true;
+    } else if (!reported.has(current)) {
+      outside.push(current);
+    }
     const parents = await reader.parentsOf(current);
     sha = parents === null || parents.length === 0 ? null : (parents[0] ?? null);
     if (sha !== null) boundary = sha;
+  }
+  // What is below the tip the branch is compared from is not part of what moved, so a walk that
+  // ended there reports the range it was given rather than one that starts under it.
+  if (outside.length > 0 && boundary !== baseline && (await reader.ancestor(boundary, baseline)) === true) {
+    boundary = baseline;
   }
   return { outside, boundary, clean };
 }
@@ -464,8 +481,6 @@ async function watchRepo(
           kind: 'rewrite',
           ...found,
         };
-      } else if (landings.isLanding(repo.id, watch.branch, tip)) {
-        // A landing the landing work recognises as its own.
       } else {
         const walk = await walkRange(deps.db, repo.id, reader, watch, tip, watch.baseline, landings);
         for (const update of [...walk.clean].reverse()) {

@@ -38,7 +38,7 @@ import type { RunRow } from '../runner/queue.ts';
 import { findManagedPr, type ManagedPrRow } from '../runner/queue.ts';
 import { findTaskById, type TaskRow } from '../tasks/store.ts';
 import { COMPLETED, transition } from '../tasks/states.ts';
-import { recordOutsideWork, requirementsTouchedBy, type OutsideCommit } from '../poller/outside.ts';
+import { recordOutsideWork, requirementsTouchedBy, retireLandingOutsideWork, type OutsideCommit } from '../poller/outside.ts';
 import { landedFilesOf, testPatternGlobs } from '../poller/cycle.ts';
 import { approvedConfig } from '../config/approved.ts';
 import type { Config } from '../config/model.ts';
@@ -248,6 +248,9 @@ function writeLanding(deps: PublishDeps, plan: LandingPlan, now: Date): LandingO
     if (Number(row.changes) !== 1) return false;
 
     tx.prepare("UPDATE managed_prs SET state = 'merged' WHERE id = ? AND state != 'merged'").run(pr.id);
+    // A cycle that walked the target before this read could know what moved there recorded the
+    // merge as somebody else's push: this is the read that says it was a landing.
+    retireLandingOutsideWork(tx, { repo_id: pr.repo_id, branch: pr.target, to_sha: plan.merge_commit_sha }, now);
     appendEvent(tx, {
       actor: 'service',
       route: 'service',

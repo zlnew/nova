@@ -183,6 +183,64 @@ export function recordOutsideWork(db: DatabaseSync, input: OutsideInput, now: Da
   return outsideWorkById(db, id);
 }
 
+/**
+ * The commits an outside row on one branch already reports.
+ *
+ * A push is judged by the commits it carried, and a commit some row already names is not a second
+ * change: the walk skips what is reported instead of adding the same commit to a second row, so a
+ * landing that carried a commit below it does not report that commit twice (FR-609.2).
+ */
+export function reportedOutsideCommits(db: DatabaseSync, repoId: string, branch: string): ReadonlySet<string> {
+  const rows = db
+    .prepare('SELECT commits_json FROM outside_work WHERE repo_id = ? AND branch = ?')
+    .all(repoId, branch) as Array<Record<string, unknown>>;
+  const shas = new Set<string>();
+  for (const row of rows) for (const commit of commitsOf(row['commits_json'])) shas.add(commit.sha);
+  return shas;
+}
+
+/**
+ * Retires the outside rows a recognised landing accounts for, and answers how many it retired.
+ *
+ * A target that moved with a merge no read had seen yet is recorded by the branch watch as
+ * somebody else's push. The read that recognises the landing is the answer to that: the commit
+ * was the landing of a managed pull request, which is accounted work and not something the owner
+ * has to look at. The rows for it go in the transaction that writes the landing, so no cycle
+ * leaves work behind that nothing is going to cover (FR-609.1).
+ */
+export function retireLandingOutsideWork(
+  db: DatabaseSync,
+  input: { readonly repo_id: string; readonly branch: string; readonly to_sha: string },
+  now: Date,
+): number {
+  const rows = db
+    .prepare(
+      `SELECT id, from_sha, to_sha, commits_json, kind FROM outside_work
+        WHERE repo_id = ? AND branch = ? AND to_sha = ? AND kind != 'direct_push'`,
+    )
+    .all(input.repo_id, input.branch, input.to_sha) as Array<Record<string, unknown>>;
+  for (const row of rows) {
+    const id = String(row['id']);
+    db.prepare('DELETE FROM outside_work WHERE id = ?').run(id);
+    appendEvent(db, {
+      actor: 'service',
+      route: 'service',
+      type: 'outside.retired',
+      subject: input.branch,
+      data: {
+        id,
+        repo: input.repo_id,
+        from: String(row['from_sha']),
+        to: String(row['to_sha']),
+        kind: String(row['kind']),
+        commits: commitsOf(row['commits_json']).length,
+      },
+      now,
+    });
+  }
+  return rows.length;
+}
+
 /** Every requirement id cited by tasks in the repo that a run has evidence for. */
 export function requirementsWithEvidence(db: DatabaseSync, repoId: string): string[] {
   const rows = db
