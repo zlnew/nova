@@ -90,6 +90,10 @@ export const taskOpHandlers: Record<string, ServiceHandler> = {
       maintenance_reason: text(body, 'maintenance_reason'),
       source: requiredText(body, 'source', request.op),
       target: requiredText(body, 'target', request.op),
+      create_target: body['create_target'] === true,
+      // A create that must make the target branch pushes from the service's own bare clone, the
+      // one the runs and the publish step work in; the owner's working copy is never pushed to.
+      clones: layoutOf(context.info.home).clones,
       depends_on: list(body, 'depends_on', request.op),
       allowed_paths: list(body, 'allowed_paths', request.op),
       actor: actorOf(request),

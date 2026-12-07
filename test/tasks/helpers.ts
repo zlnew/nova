@@ -201,6 +201,8 @@ export interface TaskSandbox {
   readonly home: string;
   readonly clone: string;
   readonly remotes: string;
+  /** The directory the service keeps its bare clones in, which a create pushes a new branch from. */
+  readonly clones: string;
   readonly projectId: string;
   readonly repoId: string;
   readonly blobsRoot: string;
@@ -278,6 +280,7 @@ export function taskSandbox(options: TaskSandboxOptions = {}): TaskSandbox {
   const blobsRoot = join(root, 'blobs');
   const decisionEnv: DecisionEnv = { blobs: createBlobStore(blobsRoot) };
   const nextSource = branchHandout();
+  const clones = join(root, 'service-clones');
   const kinds = createDecisionKinds([
     configApproveKind,
     specApproveKind,
@@ -294,6 +297,7 @@ export function taskSandbox(options: TaskSandboxOptions = {}): TaskSandbox {
     home: root,
     clone: seeded.clone,
     remotes: seeded.remotes,
+    clones,
     projectId,
     repoId,
     blobsRoot,
@@ -347,6 +351,7 @@ export function taskSandbox(options: TaskSandboxOptions = {}): TaskSandbox {
         req_ids: ['FR-101'],
         source: nextSource(),
         target: 'main',
+        clones,
         actor: 'owner',
         route: 'terminal',
         now: NOW,

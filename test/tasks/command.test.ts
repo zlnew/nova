@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { main } from '../../src/cli/run.ts';
 import { decisionHandlers } from '../../src/decisions/ops.ts';
+import { ToolArgs } from '../../src/mcp/args.ts';
+import { findTool } from '../../src/mcp/tools.ts';
+import { resolveStateLayout } from '../../src/service/home.ts';
+import { ensureStateDirectory } from '../../src/service/permissions.ts';
 import type { ServiceContext } from '../../src/service/context.ts';
 import type { ServiceHandler, ServiceRequest } from '../../src/service/ops.ts';
 import { TASK_APPROVE_KIND, TASK_CANCEL_KIND } from '../../src/tasks/names.ts';
@@ -54,6 +59,30 @@ const CREATE = {
   source: 'feature/one',
   target: 'main',
 };
+
+/** A service that answers every call the same way, recording what each one asked. */
+async function fakeService(socketPath: string): Promise<{
+  bodies: Array<{ op: string; body: Record<string, unknown> }>;
+  stop(): Promise<void>;
+}> {
+  const bodies: Array<{ op: string; body: Record<string, unknown> }> = [];
+  const server = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on('data', (chunk: Buffer) => chunks.push(chunk));
+    request.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const op = String(request.url).replace('/v1/', '');
+      bodies.push({ op, body: raw === '' ? {} : (JSON.parse(raw) as Record<string, unknown>) });
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ ok: true, data: { key: 'APP-1', state: 'READY' } }));
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen({ path: socketPath }, resolve);
+  });
+  return { bodies, stop: () => new Promise<void>((resolve) => server.close(() => resolve())) };
+}
 
 test('task create, list and show answer one record, and the actor that made it', async () => {
   const box = taskSandbox();
@@ -276,6 +305,97 @@ test('FR-202.1 cancelling is an owner decision the state table governs, and COMP
       );
     });
   } finally {
+    box.close();
+  }
+});
+
+test('FR-201.3 task.create takes the ask to create a missing target, and only a true flag asks', async () => {
+  const box = taskSandbox();
+  const context = contextOf(box);
+  const body = {
+    repo: box.clone,
+    cwd: box.clone,
+    objective: 'add a widget',
+    req_ids: ['FR-101'],
+    source: 'feature/one',
+    target: 'release/9',
+  };
+  try {
+    await inBoxEnvironment(box, async () => {
+      // A route that does not ask for the branch keeps the refusal it always had.
+      for (const ask of [undefined, false, 'yes']) {
+        await assert.rejects(
+          call(taskOpHandlers, request('task.create', { ...body, create_target: ask }, 'mcp'), context),
+          (error: unknown) => {
+            assert.ok(isRefused(error), `${String(ask)} does not ask for the branch`);
+            assert.match((error as Error).message, /--target release\/9/);
+            return true;
+          },
+        );
+      }
+      assert.equal(box.db.prepare('SELECT COUNT(*) AS total FROM tasks').get()?.['total'], 0);
+
+      const created = await call<{ key: string; state: string }>(
+        taskOpHandlers,
+        request('task.create', { ...body, create_target: true }, 'mcp'),
+        context,
+      );
+      assert.deepEqual(created, { key: 'APP-1', state: 'READY' });
+
+      // The branch is made by the push a task's own commits travel through, and the row it
+      // leaves says Nova made it, so a later push is not somebody else's work.
+      const rows = box.db.prepare('SELECT branch, created_branch, state FROM pushes').all() as Array<Record<string, unknown>>;
+      assert.deepEqual(
+        rows.map((row) => [row['branch'], Number(row['created_branch']), row['state']]),
+        [['release/9', 1, 'done']],
+      );
+    });
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-201.3 the propose tool carries the ask to create the target branch into the call', () => {
+  const tool = findTool('nova_propose');
+  assert.ok(tool !== undefined);
+  const build = (args: Record<string, unknown>): Record<string, unknown> =>
+    tool.request(new ToolArgs(args, tool.name, Object.keys(tool.inputSchema.properties)), { cwd: '/repo' }).body;
+
+  const base = { repo: 'app', objective: 'one', source: 'feature/x', target: 'release/9' };
+  assert.equal(build({ ...base, create_target: true })['create_target'], true);
+  assert.equal(build(base)['create_target'], undefined, 'absent means the task does not ask for it');
+  assert.equal(build({ ...base, create_target: false })['create_target'], false);
+});
+
+test('FR-201.3 the create command sends --create-target, and sends nothing when it is not passed', async () => {
+  const box = taskSandbox();
+  const captured = { out: '', err: '' };
+  const streams = {
+    stdout: (text: string) => {
+      captured.out += text;
+    },
+    stderr: (text: string) => {
+      captured.err += text;
+    },
+  };
+  const layout = resolveStateLayout({ env: { NOVA_HOME: box.home }, cwd: box.root });
+  ensureStateDirectory(layout.home);
+  const service = await fakeService(layout.socket);
+  const env = { ...process.env, NOVA_HOME: box.home };
+  const argv = ['task', 'create', '--objective', 'add a widget', '--req', 'FR-101', '--source', 'feature/one', '--target', 'release/9'];
+  try {
+    assert.equal(await main([...argv, '--create-target'], streams, env), 0, captured.err);
+    assert.equal(await main(argv, streams, env), 0, captured.err);
+
+    assert.deepEqual(
+      service.bodies.map((entry) => [entry.op, entry.body['target'], entry.body['create_target']]),
+      [
+        ['task.create', 'release/9', true],
+        ['task.create', 'release/9', false],
+      ],
+    );
+  } finally {
+    await service.stop();
     box.close();
   }
 });
