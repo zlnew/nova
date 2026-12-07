@@ -31,6 +31,7 @@ import { githubPaused } from '../github/access.ts';
 import { mergeRuleOf } from '../merge/queue.ts';
 import type { RepoRow } from '../registry/types.ts';
 import { listOutsideWork, notReverifiedRequirements } from '../poller/outside.ts';
+import { lastFailureOf } from '../runner/evidence.ts';
 import { prUrlOf } from '../tasks/read.ts';
 import { loadTask } from '../tasks/store.ts';
 
@@ -200,7 +201,8 @@ function collectMerges(db: DatabaseSync, env: DecisionEnv, items: NeededDecision
 function collectTasks(db: DatabaseSync, items: NeededDecision[]): void {
   const rows = db
     .prepare(
-      `SELECT t.key AS key, t.state AS state, t.failures AS failures, r.gh_owner AS gh_owner, r.gh_name AS gh_name,
+      `SELECT t.id AS id, t.key AS key, t.state AS state, t.failures AS failures,
+              r.gh_owner AS gh_owner, r.gh_name AS gh_name,
               r.local_path AS local_path,
               (SELECT e.data_json FROM events e
                 WHERE e.subject = t.key AND e.type = 'task.transition'
@@ -217,6 +219,10 @@ function collectTasks(db: DatabaseSync, items: NeededDecision[]): void {
     const failures = Number(row['failures']);
     const reason = reasonOf(row['last_event']);
     const failed = `${String(failures)} failed verification${failures === 1 ? '' : 's'}`;
+    // Which gates sent it back, out of the same stored evidence `nova_status` reports: a count on
+    // its own does not tell the owner what to look at (FR-205.1).
+    const gates = (lastFailureOf(db, textOf(row['id']))?.gates ?? []).map((gate) => gate.summary).join('; ');
+    const whyGates = gates === '' ? '' : `the last run failed ${gates}; `;
     const next =
       state === 'BLOCKED'
         ? `unblock it with "nova task unblock ${key}" once you have looked, or cancel it with "nova task cancel ${key}"`
@@ -234,7 +240,7 @@ function collectTasks(db: DatabaseSync, items: NeededDecision[]): void {
       cause:
         state === 'REVIEW'
           ? bounded(`${reason === null ? '' : `${reason}; `}${next}`)
-          : bounded(`${reason === null ? '' : `${reason}; `}${failed}; ${next}`),
+          : bounded(`${reason === null ? '' : `${reason}; `}${failed}; ${whyGates}${next}`),
       task: key,
       state,
       ...(pr === null ? {} : { pr }),
