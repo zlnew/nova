@@ -48,7 +48,7 @@ const REVERIFY_STATES = "('VERIFIED', 'REVIEW', 'NEEDS_APPROVAL')";
  * that watches branches for what landed outside Nova.
  */
 const CANDIDATES_WHERE = `SELECT p.id AS id, p.repo_id AS repo_id, p.number AS number, p.target AS target,
-              p.head_sha AS head_sha, t.key AS key
+              p.head_sha AS head_sha, t.key AS key, t.req_ids_json AS req_ids_json
          FROM managed_prs p JOIN tasks t ON t.id = p.task_id
         WHERE p.number IS NOT NULL
           AND p.state NOT IN ('closed', 'merged')
@@ -96,6 +96,20 @@ function repoOf(db: DatabaseSync, repoId: string): ReverifyRepo | undefined {
     access: String(row['access']) as RepoRow['access'],
     access_cause: row['access_cause'] === null || row['access_cause'] === undefined ? null : String(row['access_cause']),
   };
+}
+
+/** The requirement ids the task of one candidate cites, as its row stored them. */
+function citedOf(row: Record<string, unknown>): readonly string[] {
+  const raw = row['req_ids_json'];
+  if (typeof raw !== 'string' || raw === '') return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((id): id is string => typeof id === 'string');
+  } catch {
+    // A row that cannot be read cites nothing new; the run's own digests still stand.
+    return [];
+  }
 }
 
 /** The tip one branch holds on the remote, or null when it could not be read. */
@@ -210,6 +224,7 @@ export async function reverifyStalePullRequests(given: PublishDeps): Promise<Rev
     const currency = currencyOf(deps.db, {
       pr: { id: prId, repo_id: repoId, head_sha: head },
       run,
+      cited: citedOf(row),
       target_tip: targetTip,
     });
     if (currency.current) continue;

@@ -1,11 +1,13 @@
 /**
  * Whether the evidence of a pull request still describes what the pull request is about.
  *
- * A run judges one head, merged with one target tip, against one approved spec set and one
- * approved config version, and what it recorded is only true while all four still hold. Anything
- * that moved makes the evidence stale (FR-408.1). Nova's own push of the merge result is not one
- * of those things: the run records what it published, and the head it makes is the head the run
- * already judged (FR-601.2).
+ * A run judges one head, merged with one target tip, against the approved specs its task cites and
+ * one approved config version, and what it recorded is only true while all four still hold.
+ * Anything that moved makes the evidence stale (FR-408.1). A spec the task does not cite is not
+ * one the run's evidence is about, so approving it leaves the run alone.
+ *
+ * Nova's own push of the merge result is not one of those things either: the run records what it
+ * published, and the head it makes is the head the run already judged (FR-601.2).
  *
  * The question is asked of the newest finished run of the pull request, and the answer is what
  * the poll cycle acts on: a pull request whose evidence went stale while it is verified, waiting
@@ -17,7 +19,7 @@
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedVersion } from '../config/approved.ts';
-import { findRun, runOf, specDigests, type RunRow } from './queue.ts';
+import { findRun, runOf, type RunRow } from './queue.ts';
 
 /** One pull request as the question needs it: what the row says its head is now. */
 export interface CurrentPull {
@@ -30,6 +32,8 @@ export interface CurrencyInput {
   readonly pr: CurrentPull;
   /** The newest finished run of the pull request. */
   readonly run: RunRow;
+  /** The requirement ids the pull request's task cites: only their specs are evidence's business. */
+  readonly cited: readonly string[];
   /**
    * The target's tip as the remote holds it now, or null (or absent) when it could not be read.
    */
@@ -43,6 +47,28 @@ export interface Currency {
   readonly stale: readonly string[];
   /** The same, as one line for a status: `the head and the target moved`. */
   readonly cause: string;
+}
+
+/**
+ * The digests of the approved specs that hold the requirements one task cites.
+ *
+ * A spec version is evidence for the requirements it holds, so a spec that holds none of them says
+ * nothing about the run: approving it cannot make the run stale (FR-408.1). A version that
+ * supersedes another is not approved any more, so the answer is one digest per path.
+ */
+export function citedSpecDigests(db: DatabaseSync, repoId: string, reqIds: readonly string[]): Record<string, string> {
+  if (reqIds.length === 0) return {};
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT s.path AS path, s.digest AS digest
+         FROM spec_versions s JOIN requirements q ON q.spec_version_id = s.id
+        WHERE s.repo_id = ? AND s.status = 'approved' AND q.req_id IN (${reqIds.map(() => '?').join(', ')})
+        ORDER BY s.path`,
+    )
+    .all(repoId, ...reqIds) as Array<Record<string, unknown>>;
+  const digests: Record<string, string> = {};
+  for (const row of rows) digests[String(row['path'])] = String(row['digest']);
+  return digests;
 }
 
 /** The same digests, or the difference between two sets of them. */
@@ -78,7 +104,15 @@ export function currencyOf(db: DatabaseSync, input: CurrencyInput): Currency {
   const tip = input.target_tip ?? null;
   if (tip !== null && input.run.target_tip !== null && tip !== input.run.target_tip) stale.push('target');
 
-  if (!digestsMatch(specDigests(db, input.pr.repo_id), input.run.spec_digests)) stale.push('specs');
+  // Only the specs the task cites: a run records every approved digest it saw, and comparing them
+  // all would let an approval of something nobody cited make the evidence stale.
+  const cited = citedSpecDigests(db, input.pr.repo_id, input.cited);
+  const recorded: Record<string, string> = {};
+  for (const path of Object.keys(cited)) {
+    const digest = input.run.spec_digests[path];
+    if (digest !== undefined) recorded[path] = digest;
+  }
+  if (!digestsMatch(cited, recorded)) stale.push('specs');
 
   const approved = approvedVersion(db, input.pr.repo_id);
   if (approved === undefined || approved.digest !== input.run.config_digest) stale.push('config');
