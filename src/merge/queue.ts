@@ -27,6 +27,7 @@ import { matchRule } from '../config/rules.ts';
 import { appendEvent } from '../core/events.ts';
 import type { DecisionEnv } from '../decisions/kinds.ts';
 import { githubPaused } from '../github/access.ts';
+import { firstLine } from '../process/command.ts';
 import { createGitHubApi, type GitHubApi } from '../publish/client.ts';
 import { systemClock } from '../publish/limiter.ts';
 import { RETRY_DEADLINE_MS, type PublishDeps } from '../publish/publish.ts';
@@ -57,9 +58,10 @@ export interface MergeEntry {
    * `queued` the merge joined the queue, `merged` GitHub made the commit, `refused` GitHub said
    * no, `waiting` the entry is still first in line and could not go yet, `paused` the target is
    * paused, `reconciled` a call left behind by a restart was settled by reading the pull request,
-   * `dropped` the entry left the queue because nothing about it can be merged any more.
+   * `dropped` the entry left the queue because nothing about it can be merged any more, `failed`
+   * handling it threw and the target it belongs to was left for the cycle that follows.
    */
-  readonly kind: 'queued' | 'merged' | 'refused' | 'waiting' | 'paused' | 'reconciled' | 'dropped';
+  readonly kind: 'queued' | 'merged' | 'refused' | 'waiting' | 'paused' | 'reconciled' | 'dropped' | 'failed';
   readonly cause: string;
   /** The commit GitHub made, for a merge it accepted. */
   readonly sha: string | null;
@@ -640,6 +642,44 @@ async function rereadProtection(deps: PublishDeps, repo: MergeRepo, now: Date): 
 }
 
 /**
+ * Records that the step handling one target threw, on the entry that was being worked.
+ *
+ * The row keeps the cause beside the place it holds, so the next cycle — and whoever reads the
+ * queue — sees what happened rather than a silent stop. Whether the call it was making landed
+ * is settled by the reconcile step, never by guessing here.
+ */
+function stepFailure(
+  deps: PublishDeps,
+  target: { repo_id: string; target: string },
+  cause: string,
+  now: Date,
+): MergeEntry {
+  const raw = deps.db
+    .prepare(
+      `SELECT ${ENTRY_COLUMNS}
+         FROM merge_queue q JOIN managed_prs p ON p.id = q.pr_id JOIN repos r ON r.id = q.repo_id
+        WHERE q.repo_id = ? AND q.target = ? AND q.state IN ('waiting', 'merging') AND q.attempt != 'done'
+        ORDER BY q.created_at, q.rowid LIMIT 1`,
+    )
+    .get(target.repo_id, target.target) as Record<string, unknown> | undefined;
+  if (raw === undefined) return { number: null, target: target.target, kind: 'failed', cause, sha: null };
+
+  const row = entryOf(raw);
+  withTx(deps.db, (tx) => {
+    tx.prepare('UPDATE merge_queue SET reason = ? WHERE id = ?').run(cause, row.id);
+    appendEvent(tx, {
+      actor: 'service',
+      route: 'service',
+      type: 'merge.step_failed',
+      subject: row.subject,
+      data: { target: row.target, cause },
+      now,
+    });
+  });
+  return { number: row.number, target: row.target, kind: 'failed', cause, sha: null };
+}
+
+/**
  * One cycle of the merge queue: what a restart left, then what is ready to join the queue, then
  * one merge per target.
  *
@@ -661,8 +701,16 @@ export async function runMergeQueue(given: PublishDeps): Promise<MergeEntry[]> {
 
   for (const target of targetsWaiting(deps.db)) {
     if (stopped()) break;
-    const done = await attemptMerge(deps, target, now);
-    if (done !== null) entries.push(done);
+    // One target's trouble is that target's: what failed is recorded on the entry it was working
+    // and the others are still worked, so a target nobody can read does not stop the queue.
+    try {
+      const done = await attemptMerge(deps, target, now);
+      if (done !== null) entries.push(done);
+    } catch (error) {
+      const cause = error instanceof Error ? firstLine(error.message) : firstLine(String(error));
+      deps.log?.write({ level: 'warn', event: 'merge.step_failed', target: target.target, cause });
+      entries.push(stepFailure(deps, target, cause, now));
+    }
   }
   return entries;
 }

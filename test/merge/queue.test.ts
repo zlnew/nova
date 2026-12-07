@@ -8,7 +8,17 @@ import { claimRun } from '../../src/runner/queue.ts';
 import { loadTask } from '../../src/tasks/store.ts';
 import type { PublishBox, SubmittedWork } from '../publish/helpers.ts';
 import { disclosed, foreignCommit, prRow, runRow, targetCommit } from '../stale/helpers.ts';
-import { decisionEnvOf, entryOf, mergeRequests, mergingBox, queueEntry, queueRows, verifiedWork } from './helpers.ts';
+import {
+  decisionEnvOf,
+  entryOf,
+  hotfixTask,
+  mergeRequests,
+  mergingBox,
+  queueEntry,
+  queueRows,
+  twoTargetBox,
+  verifiedWork,
+} from './helpers.ts';
 
 /** The evidence row a gate keeps when a live waiver made the run pass: the failure is still there. */
 function recordFailingGate(box: PublishBox, runId: string, gate: string): void {
@@ -202,6 +212,49 @@ test('FR-606.1 a gate a waiver held up blocks the merge once nothing covers it a
     assert.equal(mergeRequests(box).length, 0, 'a gate a waiver no longer covers is a failing gate again');
     assert.match(entryOf(held, 'waiting').cause, /a waiver no longer covers test-integrity/);
     assert.equal(queueRows(box.db)[0]?.['state'], 'waiting');
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-606.1 one entry whose handling throws is recorded, and the other targets still merge', async () => {
+  const box = await twoTargetBox();
+  try {
+    await verifiedWork(box);
+    const hotfix = await hotfixTask(box);
+    await verifiedWork(box, 'verified', { task: hotfix });
+
+    let turns = 0;
+    const given = box.limiter;
+    const falling: GitHubLimiter = {
+      beforeCreate: (signal, deadlineAt) => {
+        turns += 1;
+        if (turns === 1) return Promise.reject(new Error('the write budget fell over'));
+        return given.beforeCreate(signal, deadlineAt);
+      },
+      noteCreated: () => given.noteCreated(),
+      noteResponse: (status, retryAfter) => given.noteResponse(status, retryAfter),
+    };
+
+    const entries = await runMergeQueue(box.deps({ limiter: falling }));
+    const merged = entries.filter((entry) => entry.kind === 'merged');
+    assert.equal(merged.length, 1, JSON.stringify(entries));
+    assert.equal(merged[0]?.target, 'develop', 'the target that could merge did');
+    const failed = entries.filter((entry) => entry.kind === 'failed');
+    assert.equal(failed.length, 1, JSON.stringify(entries));
+    assert.equal(failed[0]?.target, 'main');
+    assert.match(failed[0]?.cause ?? '', /the write budget fell over/);
+    assert.equal(mergeRequests(box).length, 1);
+
+    // The cause is kept on the entry that failed, so the queue says what happened to it.
+    const stuck = queueRows(box.db).find((row) => row['target'] === 'main');
+    assert.match(String(stuck?.['reason']), /the write budget fell over/);
+
+    // And the entry it belonged to is settled by reading the pull request back, then merged once.
+    const after = await runMergeQueue(box.deps());
+    assert.equal(entryOf(after, 'reconciled').target, 'main');
+    assert.equal(mergeRequests(box).length, 2, 'one read-back, then one merge');
+    assert.equal(queueRows(box.db).filter((row) => row['state'] === 'done').length, 2);
   } finally {
     await box.close();
   }

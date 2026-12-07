@@ -560,7 +560,7 @@ async function mergeQueues(log: ServiceLogger, signal: AbortSignal, publish: Pub
   try {
     for (const entry of await runMergeQueue({ ...publish, signal, log })) {
       log.write({
-        level: entry.kind === 'refused' ? 'warn' : 'info',
+        level: entry.kind === 'refused' || entry.kind === 'failed' ? 'warn' : 'info',
         event: `merge.${entry.kind}`,
         number: entry.number,
         target: entry.target,

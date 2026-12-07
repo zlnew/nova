@@ -5,8 +5,9 @@ import { createDecisionKinds, type DecisionKinds } from '../../src/decisions/kin
 import type { MergeEntry } from '../../src/merge/queue.ts';
 import { targetPauseKind, targetResumeKind } from '../../src/registry/decision.ts';
 import type { FakeRequest } from '../fake/github.ts';
-import { publishBox, type PublishBox, type SubmittedWork } from '../publish/helpers.ts';
-import { disclosed, prRow, settledRun } from '../stale/helpers.ts';
+import { publishBox, type PublishBox, type SubmittedWork, type WorkOptions } from '../publish/helpers.ts';
+import { publishSubmission } from '../../src/publish/publish.ts';
+import { disclosed, prRow } from '../stale/helpers.ts';
 
 /** The commit check and profiles a merging box approves, with the rule below added. */
 const MERGING = {
@@ -47,10 +48,55 @@ export async function mergingBox(
 }
 
 /** One change submitted, opened, run and disclosed: a pull request whose verdict is verified. */
-export async function verifiedWork(box: PublishBox, expected = 'verified'): Promise<SubmittedWork> {
-  const work = await settledRun(box, expected);
+export async function verifiedWork(
+  box: PublishBox,
+  expected = 'verified',
+  options: Pick<WorkOptions, 'files' | 'task'> = {},
+): Promise<SubmittedWork> {
+  const work = await box.work(options);
+  const published = await publishSubmission(box.deps(), work.claimed);
+  assert.equal(published.kind, 'published', JSON.stringify(published));
+  const verified = await box.verify(work.claimed);
+  assert.equal(
+    verified.finished.kind === 'done' ? verified.finished.outcome : verified.finished.kind,
+    expected,
+    JSON.stringify(verified.finished),
+  );
   await disclosed(box, work);
   return work;
+}
+
+/**
+ * A repo whose two rules hand Nova two targets, so what happens to one cannot hide the other.
+ *
+ * The second target is made by its task, from the default branch's tip, which is how a branch a
+ * rule names comes to exist.
+ */
+export async function twoTargetBox(): Promise<PublishBox> {
+  const box = await publishBox();
+  box.box.approveConfig({
+    ...MERGING,
+    rules: [
+      { source: ['feature/*'], target: ['main'], merger: 'nova', profile: 'standard', method: 'squash' },
+      { source: ['hotfix/*'], target: ['develop'], merger: 'nova', profile: 'standard', method: 'merge' },
+    ],
+  });
+  box.trust('main', 'L1');
+  box.trust('develop', 'L1');
+  return box;
+}
+
+/**
+ * A task whose target branch the task itself makes, on the second target of its repo.
+ *
+ * The target is pushed to the remote by the create, so the owner's clone reads it before the work
+ * starts from it — which is what a person continuing on that branch does.
+ */
+export async function hotfixTask(box: PublishBox) {
+  const task = await box.box.create({ source: 'hotfix/one', target: 'develop', create_target: true });
+  box.git(['fetch', '--quiet', 'origin']);
+  box.git(['branch', 'develop', 'origin/develop']);
+  return task;
 }
 
 /** The decision kinds a pause and a resume are made through. */
