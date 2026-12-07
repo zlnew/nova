@@ -34,7 +34,7 @@ import { RETRY_DEADLINE_MS, type PublishDeps } from '../publish/publish.ts';
 import { remoteBranchTip } from '../publish/push.ts';
 import { refreshRepoTargets, type TargetRepo, type TargetRun } from '../registry/targets.ts';
 import type { RepoRow } from '../registry/types.ts';
-import { currencyOf, latestDoneRun } from '../runner/current.ts';
+import { currencyOf, latestDoneRun, runIsPassing } from '../runner/current.ts';
 import { bareClonePath } from '../runner/paths.ts';
 import { findManagedPr, type ManagedPrRow, type RunRow } from '../runner/queue.ts';
 import { createBlobStore, type BlobStore } from '../store/blobs.ts';
@@ -553,7 +553,9 @@ async function turnOf(deps: PublishDeps, row: EntryRow, now: Date): Promise<Turn
 
   const run = latestDoneRun(deps.db, pr.id);
   if (run === undefined) return { kind: 'give-way', cause: 'the pull request has no finished run' };
-  if (run.outcome !== 'verified') {
+  // A run that passed every gate but the owner's review is a pass once the owner accepted that
+  // content: the queue merges what they accepted, and holds what they have not read (FR-410.2).
+  if (!runIsPassing(deps.db, run, pr)) {
     return { kind: 'give-way', cause: `the newest run came to ${run.outcome ?? 'nothing'}` };
   }
 
