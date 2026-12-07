@@ -14,13 +14,19 @@
  * Unblocking is the way back from BLOCKED: the table allows it to READY for the owner, and the
  * failures used are reset to zero, so the task gets its three attempts again (FR-205.2). It does
  * not submit anything, so the next attempt starts when an agent claims it and submits.
+ *
+ * Reviewing is what a task waits for once every gate passed on a profile that asks the owner to
+ * look (FR-410). What the owner is shown is the pull request, the head that was verified, the tree
+ * the run judged and the gates it came to, so accepting passes the gate and asking for changes
+ * sends the work back with a note the next holder reads.
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
 import { matchRule } from '../config/rules.ts';
-import { internalError, refusedError } from '../core/errors.ts';
+import { internalError, refusedError, usageError } from '../core/errors.ts';
 import type { CommittedDecision, DecisionEnv, DecisionKind, DecisionValues } from '../decisions/kinds.ts';
-import { TASK_APPROVE_KIND, TASK_CANCEL_KIND, TASK_UNBLOCK_KIND } from './names.ts';
+import { addNote } from './leases.ts';
+import { TASK_APPROVE_KIND, TASK_CANCEL_KIND, TASK_REVIEW_KIND, TASK_UNBLOCK_KIND } from './names.ts';
 import { prUrlOf } from './read.ts';
 import { isAllowedTransition, settleReady, transition } from './states.ts';
 import { dependencyKeysOf, loadTask, type TaskRow } from './store.ts';
@@ -201,4 +207,173 @@ export const taskUnblockKind: DecisionKind = {
   name: TASK_UNBLOCK_KIND,
   facts: (db, subject, input, env) => unblockFacts(db, subject, input, env),
   effect: (db, decision, env) => applyTaskUnblock(db, decision, env),
+};
+
+/** The two ways a review ends: the gates pass, or the change goes back to the agent. */
+type ReviewDecision = 'accept' | 'changes';
+
+/** One value of an input, when it is text and not blank. */
+function textIn(input: DecisionValues, key: string): string | undefined {
+  const value = input[key];
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+}
+
+/** The decision a review calls for, as the command that shaped it named it. */
+function reviewDecisionOf(input: DecisionValues): ReviewDecision {
+  const value = input['decision'];
+  if (value === 'accept' || value === 'changes') return value;
+  throw usageError(
+    'A review decides one thing: accept the change, or ask for another one.',
+    'Pass "decision" as "accept" or "changes", as "nova task review" does.',
+  );
+}
+
+/** What the run that put a task in REVIEW judged: the gates it came to, and the tree it merged. */
+interface ReviewedRun {
+  readonly run: string | null;
+  readonly gates: readonly DecisionValues[];
+  readonly tree: string | null;
+}
+
+/**
+ * The run a review is about, read from the transition that brought the task to REVIEW.
+ *
+ * The gates are the ones the run settled with — a waived gate reads WAIVED there — so what the
+ * owner is shown is the verdict the state was reached on, not a fresh reading that could differ.
+ */
+function reviewedRunOf(db: DatabaseSync, task: TaskRow): ReviewedRun {
+  const row = db
+    .prepare(
+      `SELECT data_json AS data FROM events
+        WHERE type = 'task.transition' AND subject = ? AND json_extract(data_json, '$.to') = 'REVIEW'
+        ORDER BY seq DESC LIMIT 1`,
+    )
+    .get(task.key) as Record<string, unknown> | undefined;
+  if (row === undefined) return { run: null, gates: [], tree: null };
+
+  let data: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(String(row['data']));
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) data = parsed as Record<string, unknown>;
+  } catch {
+    data = {};
+  }
+  const run = typeof data['run'] === 'string' ? data['run'] : null;
+  const settled = data['gates'];
+  const gates = Array.isArray(settled)
+    ? settled.filter((gate): gate is DecisionValues => gate !== null && typeof gate === 'object' && !Array.isArray(gate))
+    : [];
+  return { run, gates, tree: run === null ? null : mergedTreeOf(db, run) };
+}
+
+/** The merge result the tree of one run was taken from, or null when it judged no merge result. */
+function mergedTreeOf(db: DatabaseSync, runId: string): string | null {
+  const row = db.prepare('SELECT merge_tree FROM runs WHERE id = ?').get(runId) as Record<string, unknown> | undefined;
+  return row === undefined || row['merge_tree'] === null || row['merge_tree'] === undefined ? null : String(row['merge_tree']);
+}
+
+/** The pull request a review is about: its row, its URL and the head the owner is shown. */
+function pullUnderReview(db: DatabaseSync, task: TaskRow): { readonly id: string | null; readonly url: string | null; readonly head: string | null } {
+  const url = prUrlOf(db, task);
+  if (task.pr_id === null) return { id: null, url, head: null };
+  const row = db.prepare('SELECT head_sha FROM managed_prs WHERE id = ?').get(task.pr_id) as Record<string, unknown> | undefined;
+  const head = row === undefined || row['head_sha'] === null || row['head_sha'] === undefined ? null : String(row['head_sha']);
+  return { id: task.pr_id, url, head };
+}
+
+/**
+ * Everything the owner is shown before reviewing a change.
+ *
+ * The head is the one the review is recorded against: accepting binds the review to it, so a run
+ * of anything else is not what the owner passed. Requesting changes needs the note, because the
+ * note is the whole of what the next holder is given.
+ */
+export function reviewFacts(db: DatabaseSync, key: string, input: DecisionValues | undefined, _env: DecisionEnv): DecisionValues {
+  const task = loadTask(db, key);
+  if (task.state !== 'REVIEW') {
+    throw refusedError(
+      `Task ${task.key} is ${task.state}, so it is not waiting for your review.`,
+      'Only a task whose gates all passed on a profile that asks for review waits for one.',
+    );
+  }
+
+  const values = input ?? {};
+  const decision = reviewDecisionOf(values);
+  const note = textIn(values, 'note');
+  if (decision === 'changes' && note === undefined) {
+    throw usageError(
+      `Asking for changes on ${task.key} needs the note the next holder reads.`,
+      'Pass the note with the decision: it is what the next context package carries.',
+    );
+  }
+
+  const pull = pullUnderReview(db, task);
+  if (decision === 'accept' && pull.head === null) {
+    throw refusedError(
+      `Task ${task.key} has no verified head to accept.`,
+      'A review accepts a pull request head; submit the work again and let the run verify it.',
+    );
+  }
+
+  const reviewed = reviewedRunOf(db, task);
+  return {
+    key: task.key,
+    state: task.state,
+    repo: ownerOf(db, task).repo,
+    pr: pull.url,
+    head: pull.head,
+    verified_tree: reviewed.tree,
+    gates: reviewed.gates.map((gate) => ({ gate: gate['gate'] ?? null, result: gate['result'] ?? null })),
+    decision,
+    note: note ?? null,
+    effect:
+      decision === 'accept'
+        ? 'every gate passes, the task becomes VERIFIED and the pull request is reported as verified'
+        : `the task becomes CHANGES_REQUESTED with this note, and that attempt counts as one of its three`,
+  };
+}
+
+/**
+ * Records the review, and moves the task along the edge the state table holds for it.
+ *
+ * Accepting passes the gate: the task becomes VERIFIED and the review is bound to the head it
+ * was made on, so a later run can tell whether the owner has already passed this content.
+ * Requesting changes sends the work back, counts one of the task's three attempts and leaves the
+ * note the next holder reads in the task itself, where every later package carries it.
+ */
+export function applyTaskReview(db: DatabaseSync, decision: CommittedDecision, env: DecisionEnv): void {
+  const accepted = decision.facts['decision'] === 'accept';
+  const head = decision.facts['head'] === null || decision.facts['head'] === undefined ? null : String(decision.facts['head']);
+  const note = decision.facts['note'] === null || decision.facts['note'] === undefined ? null : String(decision.facts['note']);
+  const prId = pullUnderReview(db, loadTask(db, decision.subject)).id;
+
+  transition(db, {
+    key: decision.subject,
+    to: accepted ? 'VERIFIED' : 'CHANGES_REQUESTED',
+    by: 'owner',
+    actor: 'owner',
+    route: decision.route,
+    now: decision.at,
+    data: { decision: accepted ? 'accept' : 'changes', head, note },
+    apply: (inner, current) => {
+      if (accepted) {
+        if (prId !== null) inner.prepare("UPDATE managed_prs SET state = 'verified', review_head = ? WHERE id = ?").run(head, prId);
+        return;
+      }
+      // The edge the table holds for a request for changes counts as one of the task's three
+      // attempts, which is what the next failure is measured against.
+      inner.prepare('UPDATE tasks SET failures = ? WHERE id = ?').run(current.failures + 1, current.id);
+      if (prId !== null) inner.prepare("UPDATE managed_prs SET state = 'changes_requested' WHERE id = ?").run(prId);
+    },
+  });
+
+  if (note !== null) addNote(db, { key: decision.subject, text: note, now: decision.at, env });
+}
+
+export const taskReviewKind: DecisionKind = {
+  name: TASK_REVIEW_KIND,
+  facts: (db, subject, input, env) => reviewFacts(db, subject, input, env),
+  effect: (db, decision, env) => applyTaskReview(db, decision, env),
 };
