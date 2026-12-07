@@ -36,7 +36,7 @@ import { refreshRepoTargets, type TargetRepo, type TargetRun } from '../registry
 import type { RepoRow } from '../registry/types.ts';
 import { currencyOf, latestDoneRun } from '../runner/current.ts';
 import { bareClonePath } from '../runner/paths.ts';
-import { findManagedPr, type ManagedPrRow } from '../runner/queue.ts';
+import { findManagedPr, type ManagedPrRow, type RunRow } from '../runner/queue.ts';
 import { createBlobStore, type BlobStore } from '../store/blobs.ts';
 import { withTx } from '../store/db.ts';
 import { ulid } from '../store/id.ts';
@@ -465,66 +465,98 @@ function mergedEntry(deps: PublishDeps, row: EntryRow, sha: string, method: Merg
   return { number: row.number, target: row.target, kind: 'merged', cause: '', sha };
 }
 
-/**
- * Works the first entry of one target: reads everything the merge must still hold, and merges
- * once GitHub has been asked with the head the run published.
- */
-async function attemptMerge(deps: PublishDeps, target: { repo_id: string; target: string }, now: Date): Promise<MergeEntry | null> {
-  if (inFlight(deps.db, target.repo_id, target.target)) return null;
-
-  const raw = deps.db
+/** Every entry of one target that is waiting its turn, oldest first. */
+function waitingEntriesOf(db: DatabaseSync, target: { repo_id: string; target: string }): EntryRow[] {
+  const rows = db
     .prepare(
       `SELECT ${ENTRY_COLUMNS}
          FROM merge_queue q JOIN managed_prs p ON p.id = q.pr_id JOIN repos r ON r.id = q.repo_id
         WHERE q.repo_id = ? AND q.target = ? AND q.state = 'waiting' AND q.attempt = 'none'
-        ORDER BY q.created_at, q.rowid LIMIT 1`,
+        ORDER BY q.created_at, q.rowid`,
     )
-    .get(target.repo_id, target.target) as Record<string, unknown> | undefined;
-  if (raw === undefined) return null;
-  const row = entryOf(raw);
-  if (row.number === null) return dropEntry(deps, row.id, row, 'the pull request has no number', now);
+    .all(target.repo_id, target.target) as Array<Record<string, unknown>>;
+  return rows.map(entryOf);
+}
+
+/** True while a pull request has a run waiting or going: its verdict is being judged again. */
+function beingVerified(db: DatabaseSync, prId: string): boolean {
+  return (
+    db.prepare("SELECT 1 AS found FROM runs WHERE pr_id = ? AND state IN ('queued', 'running')").get(prId) !== undefined
+  );
+}
+
+/** What may happen to one entry now. */
+type Turn =
+  /** Everything the merge was verified against still holds: it may be merged. */
+  | { readonly kind: 'ready'; readonly pr: ManagedPrRow; readonly task: TaskRow; readonly run: RunRow; readonly rule: MergeRule }
+  /** Nothing about it can be merged, now or later: it leaves the queue. */
+  | { readonly kind: 'drop'; readonly cause: string }
+  /**
+   * It cannot go now and the reason may pass, so it keeps its place and the entries behind it are
+   * worked instead — a change sent back, blocked, waiting for the owner, or whose verdict the
+   * queue is not sure of must not hold a target still.
+   */
+  | { readonly kind: 'give-way'; readonly cause: string }
+  /**
+   * Its verdict is being judged again right now, so it is about to be mergeable: it keeps its
+   * place and the target waits with it, which is what keeps one target's merges in order.
+   */
+  | { readonly kind: 'hold'; readonly cause: string };
+
+/**
+ * Whether one entry may be merged now, and what becomes of it when it may not.
+ *
+ * The checks run from the cheapest and most final to the ones that reach outside the store: what
+ * cannot merge ever leaves the queue, what may not merge yet gives way to the entries behind it,
+ * and only a verdict that is being re-judged now holds the whole target.
+ */
+async function turnOf(deps: PublishDeps, row: EntryRow, now: Date): Promise<Turn> {
+  if (row.number === null) return { kind: 'drop', cause: 'the pull request has no number' };
 
   const repo = repoOf(deps.db, row.repo_id);
-  if (repo === undefined) return dropEntry(deps, row.id, row, 'the repo the pull request belongs to is gone', now);
-
-  // The owner's pause is the first thing asked: a paused target keeps being verified, and no
-  // entry of it is merged while the pause holds (FR-611.1).
-  if (pausedTarget(deps.db, row.repo_id, row.target)) {
-    return holdEntry(deps, row.id, row, 'the owner paused merges into this target', now);
-  }
+  if (repo === undefined) return { kind: 'drop', cause: 'the repo the pull request belongs to is gone' };
 
   const pr = findManagedPr(deps.db, row.pr_id);
-  if (pr === undefined) return dropEntry(deps, row.id, row, 'the pull request is not there any more', now);
-  if (pr.state === 'closed' || pr.state === 'merged') {
-    return dropEntry(deps, row.id, row, `the pull request is ${pr.state}`, now);
-  }
+  if (pr === undefined) return { kind: 'drop', cause: 'the pull request is not there any more' };
+  if (pr.state === 'closed' || pr.state === 'merged') return { kind: 'drop', cause: `the pull request is ${pr.state}` };
+
   const task = pr.task_id === null ? undefined : findTaskById(deps.db, pr.task_id);
-  if (task === undefined) return dropEntry(deps, row.id, row, 'the task the pull request belongs to is gone', now);
-  if (!mergeable(task, pr)) {
-    if (task.state === 'CANCELLED' || task.state === 'COMPLETED') {
-      return dropEntry(deps, row.id, row, `the task is ${task.state}`, now);
-    }
-    return holdEntry(deps, row.id, row, `the task is ${task.state} and the pull request is ${pr.state}`, now);
+  if (task === undefined) return { kind: 'drop', cause: 'the task the pull request belongs to is gone' };
+  if (task.state === 'CANCELLED' || task.state === 'COMPLETED') {
+    return { kind: 'drop', cause: `the task is ${task.state}` };
+  }
+
+  // A run is judging this change again: it is about to be mergeable, so the target waits.
+  if (beingVerified(deps.db, pr.id) || pr.state === 'queued' || pr.state === 'verifying') {
+    return { kind: 'hold', cause: 'the pull request is being verified again' };
+  }
+
+  // A change sent back, blocked, waiting for the owner or waiting for an approval is not a
+  // verdict a merge may act on — but it can become one, so its entry waits and gives way.
+  if (task.state !== 'VERIFIED' || pr.state !== 'verified') {
+    return { kind: 'give-way', cause: `the task is ${task.state} and the pull request is ${pr.state}` };
   }
 
   const rule = mergeRuleOf(deps.db, { blobs: storeOf(deps) }, pr);
-  if (rule === undefined) return holdEntry(deps, row.id, row, 'no approved rule binds this repository', now);
-  if (rule.merger !== 'nova') return dropEntry(deps, row.id, row, `the approved rule names the ${rule.merger} as the merger`, now);
-  if (rule.method === null) return dropEntry(deps, row.id, row, 'the approved rule names no merge method', now);
+  if (rule === undefined) return { kind: 'drop', cause: 'no approved rule binds this repository' };
+  if (rule.merger !== 'nova') return { kind: 'drop', cause: `the approved rule names the ${rule.merger} as the merger` };
+  if (rule.method === null) return { kind: 'drop', cause: 'the approved rule names no merge method' };
 
   const run = latestDoneRun(deps.db, pr.id);
-  if (run === undefined) return holdEntry(deps, row.id, row, 'the pull request has no finished run', now);
-  if (run.outcome !== 'verified') return holdEntry(deps, row.id, row, `the newest run came to ${run.outcome ?? 'nothing'}`, now);
+  if (run === undefined) return { kind: 'give-way', cause: 'the pull request has no finished run' };
+  if (run.outcome !== 'verified') {
+    return { kind: 'give-way', cause: `the newest run came to ${run.outcome ?? 'nothing'}` };
+  }
 
   // A verdict a live waiver held up stops holding the moment that waiver expires or is revoked:
   // the gate fails again, and a merge is not made on it (FR-409.3).
   const failed = unwaivedFailures(deps.db, { task_id: task.id, pr_id: pr.id }, run.id, now);
-  if (failed.length > 0) {
-    return holdEntry(deps, row.id, row, `a waiver no longer covers ${failed.join(', ')}`, now);
-  }
+  if (failed.length > 0) return { kind: 'give-way', cause: `a waiver no longer covers ${failed.join(', ')}` };
 
+  // A tip nothing could read says nothing: every entry of the target gives way, so nothing is
+  // merged onto a target whose shape is unknown, and the next cycle reads it again.
   const tip = await tipOf(deps, repo, pr.target);
-  if (tip === null) return holdEntry(deps, row.id, row, 'the target tip could not be read', now);
+  if (tip === null) return { kind: 'give-way', cause: 'the target tip could not be read' };
   const currency = currencyOf(deps.db, {
     pr: { id: pr.id, repo_id: pr.repo_id, head_sha: pr.head_sha },
     run,
@@ -532,17 +564,40 @@ async function attemptMerge(deps: PublishDeps, target: { repo_id: string; target
     target_tip: tip,
   });
   if (!currency.current) {
-    // What the run judged is not what the pull request is; the next run judges it as it stands
-    // and this entry stays first in line until then (FR-606.2).
-    return holdEntry(deps, row.id, row, `the evidence is stale: ${currency.cause}`, now);
+    // What the run judged is not what the pull request is; the entry that keeps its place here is
+    // the one a re-verification is already coming for (FR-606.2).
+    return { kind: 'give-way', cause: `the evidence is stale: ${currency.cause}` };
+  }
+
+  return { kind: 'ready', pr, task, run, rule };
+}
+
+/**
+ * Merges one entry GitHub has been asked about, and records what came of it.
+ *
+ * The intent is committed before the call, so a service that stops with a call in flight is
+ * settled by reading the pull request back rather than by asking again.
+ */
+async function mergeReady(
+  deps: PublishDeps,
+  repo: MergeRepo,
+  row: EntryRow,
+  ready: Extract<Turn, { kind: 'ready' }>,
+  target: string,
+  now: Date,
+): Promise<MergeEntry> {
+  const { run } = ready;
+  const method = ready.rule.method;
+  if (row.number === null || method === null) {
+    return { number: row.number, target, kind: 'failed', cause: 'the entry cannot be merged', sha: null };
   }
 
   // Protection is read again before every merge Nova makes, so the trust level a report carries
   // is the one GitHub enforces now. A level that is not L1 does not stop the merge: the rule does.
   await rereadProtection(deps, repo, now);
 
-  const ready = apiFor(deps, repo);
-  if ('paused' in ready) return holdEntry(deps, row.id, row, ready.paused, now);
+  const api = apiFor(deps, repo);
+  if ('paused' in api) return holdEntry(deps, row.id, row, api.paused, now);
 
   const verified = run.published ?? run.head;
   const calling = withTx(deps.db, (tx) => {
@@ -555,33 +610,29 @@ async function attemptMerge(deps: PublishDeps, target: { repo_id: string; target
       route: 'service',
       type: 'merge.calling',
       subject: row.subject,
-      data: { target: row.target, sha: verified, method: rule.method },
+      data: { target, sha: verified, method },
       now,
     });
     return true;
   });
-  if (!calling) return null;
+  if (!calling) {
+    return { number: row.number, target, kind: 'waiting', cause: 'another step took the entry', sha: null };
+  }
 
-  const answer = await ready.api.mergePull(row.number, { sha: verified, merge_method: rule.method });
+  const answer = await api.api.mergePull(row.number, { sha: verified, merge_method: method });
   if (answer.ok && !answer.notModified) {
-    deps.log?.write({
-      level: 'info',
-      event: 'merge.merged',
-      target: row.target,
-      number: row.number,
-      sha: answer.body.sha,
-    });
-    return mergedEntry(deps, row, answer.body.sha, rule.method, now);
+    deps.log?.write({ level: 'info', event: 'merge.merged', target, number: row.number, sha: answer.body.sha });
+    return mergedEntry(deps, row, answer.body.sha, method, now);
   }
   if (answer.ok) return releaseEntry(deps, row, 'GitHub answered a merge call with no merge', now);
 
   if (answer.kind === 'unreachable') {
     // The call may have landed: the intent stays `calling` and the next cycle reads the pull
     // request rather than asking again.
-    deps.log?.write({ level: 'warn', event: 'merge.outcome_unknown', target: row.target, number: row.number, cause: answer.cause });
+    deps.log?.write({ level: 'warn', event: 'merge.outcome_unknown', target, number: row.number, cause: answer.cause });
     return {
       number: row.number,
-      target: row.target,
+      target,
       kind: 'waiting',
       cause: `the merge call's outcome is unknown: ${answer.cause}`,
       sha: null,
@@ -590,24 +641,68 @@ async function attemptMerge(deps: PublishDeps, target: { repo_id: string; target
   if (answer.kind === 'rate-limited' || answer.kind === 'unauthenticated') {
     // Neither is a refusal of the merge: a budget that ran out and a token that needs the access
     // path both leave the pull request mergeable, so the entry keeps its place and waits.
-    deps.log?.write({ level: 'warn', event: 'merge.held', target: row.target, number: row.number, cause: answer.cause });
+    deps.log?.write({ level: 'warn', event: 'merge.held', target, number: row.number, cause: answer.cause });
     return releaseEntry(deps, row, answer.cause, now);
   }
   if (answer.kind === 'not-found') {
     return dropEntry(deps, row.id, row, `GitHub no longer has the pull request: ${answer.cause}`, now);
   }
-  deps.log?.write({ level: 'warn', event: 'merge.refused', target: row.target, number: row.number, cause: answer.cause });
+  deps.log?.write({ level: 'warn', event: 'merge.refused', target, number: row.number, cause: answer.cause });
   return refusedEntry(deps, row, answer.cause, now);
 }
 
 /**
- * True while the verdict allows a merge: the task is VERIFIED and its pull request is verified.
+ * Works one target: its first entry that may be merged now, and at most one merge call.
  *
- * A task waiting for the owner's review, waiting for an approval or sent back is not a verdict a
- * merge may act on, whatever its pull request row still says.
+ * An entry that cannot go yet gives way to the ones behind it, so a target is never held still by
+ * a change that was sent back, blocked or left without an approved rule — the case that would
+ * otherwise stop every verified pull request behind it for good. The one exception is a verdict
+ * being judged again right now: that entry keeps its place and the target waits with it, which is
+ * what keeps the merges of one target in the order they queued (FR-606.2). Nothing here ever makes
+ * two merge calls for one target.
  */
-function mergeable(task: TaskRow, pr: ManagedPrRow): boolean {
-  return task.state === 'VERIFIED' && pr.state === 'verified';
+async function attemptMerge(deps: PublishDeps, target: { repo_id: string; target: string }, now: Date): Promise<MergeEntry[]> {
+  if (inFlight(deps.db, target.repo_id, target.target)) return [];
+
+  const rows = waitingEntriesOf(deps.db, target);
+  if (rows.length === 0) return [];
+
+  // The owner's pause comes first: a paused target keeps being verified, and no entry of it is
+  // merged while the pause holds (FR-611.1).
+  if (pausedTarget(deps.db, target.repo_id, target.target)) {
+    const head = rows[0] as EntryRow;
+    return [holdEntry(deps, head.id, head, 'the owner paused merges into this target', now)];
+  }
+
+  const entries: MergeEntry[] = [];
+  for (const row of rows) {
+    if (deps.signal?.aborted === true) break;
+    const turn = await turnOf(deps, row, now);
+    if (turn.kind === 'drop') {
+      entries.push(dropEntry(deps, row.id, row, turn.cause, now));
+      continue;
+    }
+    if (turn.kind === 'give-way') {
+      // It keeps its place and the next entry is asked, so one change that cannot go never stops
+      // the target.
+      entries.push(holdEntry(deps, row.id, row, turn.cause, now));
+      continue;
+    }
+    if (turn.kind === 'hold') {
+      entries.push(holdEntry(deps, row.id, row, turn.cause, now));
+      break;
+    }
+
+    const repo = repoOf(deps.db, row.repo_id);
+    if (repo === undefined) {
+      entries.push(dropEntry(deps, row.id, row, 'the repo the pull request belongs to is gone', now));
+      continue;
+    }
+    entries.push(await mergeReady(deps, repo, row, turn, target.target, now));
+    // One merge per target per cycle: what is behind it waits for the target to have it.
+    break;
+  }
+  return entries;
 }
 
 /**
@@ -704,8 +799,7 @@ export async function runMergeQueue(given: PublishDeps): Promise<MergeEntry[]> {
     // One target's trouble is that target's: what failed is recorded on the entry it was working
     // and the others are still worked, so a target nobody can read does not stop the queue.
     try {
-      const done = await attemptMerge(deps, target, now);
-      if (done !== null) entries.push(done);
+      entries.push(...(await attemptMerge(deps, target, now)));
     } catch (error) {
       const cause = error instanceof Error ? firstLine(error.message) : firstLine(String(error));
       deps.log?.write({ level: 'warn', event: 'merge.step_failed', target: target.target, cause });

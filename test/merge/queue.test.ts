@@ -284,6 +284,64 @@ test('FR-606.3 the merge is a content-creating call, so it takes its turn from t
   }
 });
 
+test('FR-606.1 an entry that cannot merge now gives way, so one target is never wedged by it', async () => {
+  const box = await mergingBox();
+  try {
+    const stuck = await verifiedWork(box);
+    await verifiedWork(box);
+    queueEntry(box, stuck);
+    // The first entry's task went back to the agent: it cannot merge, and it must not hold the
+    // verified pull request behind it.
+    box.db.prepare("UPDATE tasks SET state = 'BLOCKED' WHERE id = ?").run(stuck.task.id);
+
+    const entries = await runMergeQueue(box.deps());
+    const merged = entryOf(entries, 'merged');
+    assert.equal(merged.number, box.repo.pulls[1]?.number, 'the entry that could merge did');
+    assert.equal(mergeRequests(box).length, 1);
+
+    const stuckRow = queueRows(box.db).find((row) => row['pr_id'] === String(prRow(box.db, stuck.task.id)['id']));
+    assert.equal(stuckRow?.['state'], 'waiting', 'the entry that gave way keeps its place');
+    assert.match(String(stuckRow?.['reason']), /BLOCKED/);
+
+    // Once it can merge again it does, out of the one row it always had.
+    box.db.prepare("UPDATE tasks SET state = 'VERIFIED' WHERE id = ?").run(stuck.task.id);
+    const after = await runMergeQueue(box.deps());
+    assert.equal(entryOf(after, 'merged').number, box.repo.pulls[0]?.number);
+    assert.equal(queueRows(box.db).length, 2, 'the entry was never queued twice');
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-606.2 an entry being verified again keeps its place, and the ones behind it wait', async () => {
+  const box = await mergingBox();
+  try {
+    const first = await verifiedWork(box);
+    queueEntry(box, first);
+    targetCommit(box);
+    await verifiedWork(box);
+    const requeued = await reverifyStalePullRequests(box.deps());
+    assert.equal(requeued.filter((entry) => entry.requeued).length, 1);
+
+    const held = await runMergeQueue(box.deps());
+    assert.equal(mergeRequests(box).length, 0, 'a merge is not made past the change being judged again');
+    assert.match(entryOf(held, 'waiting').cause, /verified again/);
+
+    // The run it waits for comes out verified, and the entry it belongs to goes first.
+    const next = claimRun(box.db, { env: box.box.env, now: new Date(box.clock.now()) });
+    assert.ok(next !== null);
+    const again = await box.verify(next);
+    assert.equal(again.finished.kind === 'done' ? again.finished.outcome : again.finished.kind, 'verified');
+    await disclosed(box, { ...first, claimed: next });
+
+    const ordered = await runMergeQueue(box.deps());
+    assert.equal(entryOf(ordered, 'merged').number, box.repo.pulls[0]?.number, 'the entry that kept its place goes first');
+    assert.equal(mergeRequests(box).length, 1);
+  } finally {
+    await box.close();
+  }
+});
+
 test('FR-606.3 a merge call the answer never came back from is not asked again, and is not listed as refused', async () => {
   const box = await mergingBox();
   const proxy = await startLostAnswerProxy(box.fake.url, { status: 504 });
