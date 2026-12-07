@@ -33,7 +33,7 @@ import { existsSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { appendEvent } from '../core/events.ts';
 import { bareClonePath } from '../runner/paths.ts';
-import { currencyOf, latestDoneRun } from '../runner/current.ts';
+import { currencyOf, latestDoneRun, runIsPassing } from '../runner/current.ts';
 import type { RunRow } from '../runner/queue.ts';
 import { findManagedPr, type ManagedPrRow } from '../runner/queue.ts';
 import { findTaskById, type TaskRow } from '../tasks/store.ts';
@@ -142,7 +142,9 @@ function verifiedTreeOf(
   task: TaskRow | undefined,
 ): VerifiedTree {
   if (run === undefined) return { tree: null, cause: 'the pull request has no finished run' };
-  if (run.outcome !== 'verified') return { tree: null, cause: `the newest run came to ${run.outcome ?? 'nothing'}` };
+  // A run the owner accepted is a pass: the review stands for the gate it closed, and it is a
+  // review of this content or the run is still waiting for one (FR-410.2, FR-411.1).
+  if (!runIsPassing(db, run, pr)) return { tree: null, cause: `the newest run came to ${run.outcome ?? 'nothing'}` };
   if (run.merge_tree === null) return { tree: null, cause: 'the run recorded no merge result' };
   const currency = currencyOf(db, {
     pr: { id: pr.id, repo_id: pr.repo_id, head_sha: pr.head_sha },

@@ -168,6 +168,11 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       env,
       accounts,
       limiter,
+      // The steps read an approved config version out of the state directory whenever they push,
+      // open or settle a pull request, so they are handed the store this process owns rather
+      // than opening one of their own per call.
+      blobs: createBlobStore(layout.blobs),
+      log,
       ...(options.now === undefined ? {} : { now: options.now }),
     };
     const pool = createRunPool({

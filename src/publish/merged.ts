@@ -31,7 +31,7 @@ import type { ManagedPrRow, RunRow } from '../runner/queue.ts';
 import { bareClonePath } from '../runner/paths.ts';
 import type { StateLayout } from '../service/home.ts';
 import type { ServiceLogger } from '../service/log.ts';
-import type { BlobStore } from '../store/blobs.ts';
+import { createBlobStore, type BlobStore } from '../store/blobs.ts';
 import { withTx } from '../store/db.ts';
 import type { TaskRow } from '../tasks/store.ts';
 import { pushFastForward } from './push.ts';
@@ -182,7 +182,7 @@ export async function publishMergeResult(
     expected: run.head,
     now: deps.now?.() ?? new Date(),
     taskId: pr.task_id,
-    decisions: { blobs: deps.blobs } satisfies DecisionEnv,
+    decisions: { blobs: deps.blobs ?? createBlobStore(deps.layout.blobs) } satisfies DecisionEnv,
     env: deps.env,
     ...(deps.signal === undefined ? {} : { signal: deps.signal }),
     ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),

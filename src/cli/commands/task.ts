@@ -13,11 +13,13 @@
  * terminal and read the digest back; a JSON envelope has no way to carry that.
  */
 import { decisionRefusedError, usageError } from '../../core/errors.ts';
+import type { LastFailure } from '../../runner/evidence.ts';
 import { TASK_APPROVE_KIND, TASK_CANCEL_KIND, TASK_REVIEW_KIND, TASK_UNBLOCK_KIND } from '../../tasks/names.ts';
 import type { ContextPackage } from '../../tasks/package.ts';
 import type { TaskList, TaskShow, TaskSummary } from '../../tasks/read.ts';
 import { requireFlag, splitList } from '../args.ts';
 import { callService } from '../client.ts';
+import { shortId } from '../format.ts';
 import { decideInTerminal } from '../terminal-decision.ts';
 import type { CliContext, CommandModule } from '../types.ts';
 
@@ -30,6 +32,18 @@ function line(task: TaskSummary): string {
 function renderList(list: TaskList): string {
   if (list.tasks.length === 0) return 'no task matches\n';
   return `${list.tasks.map(line).join('\n')}\n`;
+}
+
+/**
+ * The gates the last failed run of a task failed, one line each.
+ *
+ * The summaries are the ones the run recorded and `nova_status` answers with, so a task that was
+ * sent back says which gate sent it back rather than only how often it happened (FR-205.1).
+ */
+export function renderFailureGates(failure: LastFailure | null): string {
+  if (failure === null || failure.gates.length === 0) return '';
+  const header = `failing gates (run ${shortId(failure.run_id)}):`;
+  return [header, ...failure.gates.map((gate) => `  ${gate.summary}`)].join('\n');
 }
 
 /** One task in full, its timeline last, because that is how it got to the state above. */
@@ -46,6 +60,8 @@ function renderShow(task: TaskShow): string {
   if (task.relies_on.length > 0) rows.push(`depends on: ${task.relies_on.join(', ')}`);
   if (task.allowed_paths.length > 0) rows.push(`allowed paths: ${task.allowed_paths.join(', ')}`);
   rows.push(`failures: ${String(task.failures)}`);
+  const failedGates = renderFailureGates(task.last_failure);
+  if (failedGates !== '') rows.push(failedGates);
   if (task.prior_state !== null) rows.push(`claimed from: ${task.prior_state}`);
   rows.push(`approved: ${task.approved ? 'yes' : 'no'}`);
   rows.push(

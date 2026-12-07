@@ -19,6 +19,7 @@
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedVersion } from '../config/approved.ts';
+import { reviewCovers } from './content.ts';
 import { findRun, runOf, type RunRow } from './queue.ts';
 
 /** One pull request as the question needs it: what the row says its head is now. */
@@ -118,6 +119,28 @@ export function currencyOf(db: DatabaseSync, input: CurrencyInput): Currency {
   if (approved === undefined || approved.digest !== input.run.config_digest) stale.push('config');
 
   return { current: stale.length === 0, stale, cause: describe(stale) };
+}
+
+/**
+ * Whether one finished run's verdict is a pass, as the queue and a landing read it now.
+ *
+ * A run whose gates all passed on a profile that asks the owner for review settles as `review`,
+ * which is a pass with one gate still open. The owner accepting that content closes it: the
+ * review is bound to the content rather than to a commit, so it covers the run while the pull
+ * request still holds what they accepted, and the run counts as a pass for the merge queue and
+ * for a landing (FR-410.2, FR-411.1). An accepted review of content the pull request has since
+ * changed covers nothing, and the run is still waiting for the owner (FR-410.3).
+ */
+export function runIsPassing(
+  db: DatabaseSync,
+  run: RunRow,
+  pr: { readonly id: string; readonly review_head: string | null; readonly head_sha: string | null },
+): boolean {
+  if (run.outcome === 'verified') return true;
+  if (run.outcome !== 'review') return false;
+  const head = pr.head_sha;
+  if (head === null) return false;
+  return reviewCovers(db, { id: pr.id, review_head: pr.review_head }, head);
 }
 
 /**

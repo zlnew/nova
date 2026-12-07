@@ -8,6 +8,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { refusedError } from '../core/errors.ts';
 import { resolveRepo } from '../registry/store.ts';
+import { lastFailureOf, type LastFailure } from '../runner/evidence.ts';
 import { TASK_STATES, isTaskState, type TaskState } from './states.ts';
 import { dependencyKeysOf, loadTask, taskOf, type TaskRow } from './store.ts';
 
@@ -76,6 +77,8 @@ export interface TaskShow extends TaskSummary {
   readonly allowed_paths: readonly string[];
   readonly prior_state: TaskState | null;
   readonly failures: number;
+  /** The gates the last failed run failed, read from its evidence, or null when none failed. */
+  readonly last_failure: LastFailure | null;
   readonly approved: boolean;
   readonly lease: TaskLeaseView | null;
   /** The pull request URL, once one is open for the task. */
@@ -203,6 +206,7 @@ export function showTask(db: DatabaseSync, key: string): TaskShow {
     allowed_paths: [...task.allowed_paths],
     prior_state: task.prior_state,
     failures: task.failures,
+    last_failure: lastFailureOf(db, task.id),
     approved: task.approved_decision_id !== null,
     lease:
       task.lease_id === null

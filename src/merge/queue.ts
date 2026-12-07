@@ -31,10 +31,11 @@ import { firstLine } from '../process/command.ts';
 import { createGitHubApi, type GitHubApi } from '../publish/client.ts';
 import { systemClock } from '../publish/limiter.ts';
 import { RETRY_DEADLINE_MS, type PublishDeps } from '../publish/publish.ts';
+import { verdictPostedOn } from '../publish/status.ts';
 import { remoteBranchTip } from '../publish/push.ts';
 import { refreshRepoTargets, type TargetRepo, type TargetRun } from '../registry/targets.ts';
 import type { RepoRow } from '../registry/types.ts';
-import { currencyOf, latestDoneRun } from '../runner/current.ts';
+import { currencyOf, latestDoneRun, runIsPassing } from '../runner/current.ts';
 import { bareClonePath } from '../runner/paths.ts';
 import { findManagedPr, type ManagedPrRow, type RunRow } from '../runner/queue.ts';
 import { createBlobStore, type BlobStore } from '../store/blobs.ts';
@@ -442,8 +443,14 @@ function releaseEntry(deps: PublishDeps, row: EntryRow, cause: string, now: Date
   return { number: row.number, target: row.target, kind: 'waiting', cause, sha: null };
 }
 
-/** Cuts the merge call: the outcome of a call GitHub refused, recorded once. */
-function refusedEntry(deps: PublishDeps, row: EntryRow, cause: string, now: Date): MergeEntry {
+/**
+ * Cuts the merge call: the outcome of a call GitHub refused, recorded once.
+ *
+ * The refusal names the run it was about, because a refusal is about one verdict — one head,
+ * merged with one target tip. That is what a later run is compared with when the entry is
+ * offered a second attempt.
+ */
+function refusedEntry(deps: PublishDeps, row: EntryRow, run: string, cause: string, now: Date): MergeEntry {
   withTx(deps.db, (tx) => {
     tx.prepare("UPDATE merge_queue SET state = 'failed', attempt = 'done', reason = ? WHERE id = ?").run(cause, row.id);
     appendEvent(tx, {
@@ -451,11 +458,82 @@ function refusedEntry(deps: PublishDeps, row: EntryRow, cause: string, now: Date
       route: 'service',
       type: 'merge.refused',
       subject: row.subject,
-      data: { target: row.target, cause },
+      data: { target: row.target, run, pr: row.pr_id, cause },
       now,
     });
   });
   return { number: row.number, target: row.target, kind: 'refused', cause, sha: null };
+}
+
+/** The run whose merge call GitHub refused, as the refusal recorded it. */
+function refusedRunOf(db: DatabaseSync, prId: string): string | null {
+  const row = db
+    .prepare(
+      `SELECT data_json AS data FROM events
+        WHERE type = 'merge.refused' AND json_extract(data_json, '$.pr') = ?
+        ORDER BY seq DESC LIMIT 1`,
+    )
+    .get(prId) as Record<string, unknown> | undefined;
+  if (row === undefined) return null;
+  try {
+    const data: unknown = JSON.parse(text(row['data']));
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) return null;
+    const run = (data as Record<string, unknown>)['run'];
+    return typeof run === 'string' && run !== '' ? run : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Puts a refused merge back in line when a later run passed.
+ *
+ * The refusal was about one verdict; a passing run after it is a verdict GitHub has not been
+ * asked about, so the entry gets one attempt of its own — once per run, which is what the refusal
+ * recording its run is for. Nothing else reopens it: the entry keeps its refusal, and stays in
+ * front of the owner, until a later verdict is one to merge (FR-606.3).
+ */
+function retryRefusedMerges(deps: PublishDeps, now: Date): MergeEntry[] {
+  const rows = deps.db
+    .prepare(
+      `SELECT ${ENTRY_COLUMNS}
+         FROM merge_queue q JOIN managed_prs p ON p.id = q.pr_id JOIN repos r ON r.id = q.repo_id
+        WHERE q.state = 'failed' AND p.state NOT IN ('merged', 'closed')
+        ORDER BY q.created_at, q.rowid`,
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const entries: MergeEntry[] = [];
+  for (const raw of rows) {
+    const row = entryOf(raw);
+    const refused = refusedRunOf(deps.db, row.pr_id);
+    if (refused === null) continue;
+    const run = latestDoneRun(deps.db, row.pr_id);
+    if (run === undefined || run.id === refused) continue;
+    const pr = findManagedPr(deps.db, row.pr_id);
+    if (pr === undefined || !runIsPassing(deps.db, run, pr)) continue;
+    withTx(deps.db, (tx) => {
+      tx.prepare("UPDATE merge_queue SET state = 'waiting', attempt = 'none', reason = NULL WHERE id = ? AND state = 'failed'").run(
+        row.id,
+      );
+      appendEvent(tx, {
+        actor: 'service',
+        route: 'service',
+        type: 'merge.requeued',
+        subject: row.subject,
+        data: { target: row.target, run: run.id, refused_run: refused },
+        now,
+      });
+    });
+    entries.push({
+      number: row.number,
+      target: row.target,
+      kind: 'queued',
+      cause: 'a run passed after the merge GitHub refused',
+      sha: null,
+    });
+  }
+  return entries;
 }
 
 /** Records the commit GitHub made, and leaves the entry waiting for the landing to be seen. */
@@ -553,7 +631,9 @@ async function turnOf(deps: PublishDeps, row: EntryRow, now: Date): Promise<Turn
 
   const run = latestDoneRun(deps.db, pr.id);
   if (run === undefined) return { kind: 'give-way', cause: 'the pull request has no finished run' };
-  if (run.outcome !== 'verified') {
+  // A run that passed every gate but the owner's review is a pass once the owner accepted that
+  // content: the queue merges what they accepted, and holds what they have not read (FR-410.2).
+  if (!runIsPassing(deps.db, run, pr)) {
     return { kind: 'give-way', cause: `the newest run came to ${run.outcome ?? 'nothing'}` };
   }
 
@@ -576,6 +656,14 @@ async function turnOf(deps: PublishDeps, row: EntryRow, now: Date): Promise<Turn
     // What the run judged is not what the pull request is; the entry that keeps its place here is
     // the one a re-verification is already coming for (FR-606.2).
     return { kind: 'give-way', cause: `the evidence is stale: ${currency.cause}` };
+  }
+
+  // Last, because it is the one reason that answers nothing about the change: the verdict stands,
+  // and the status that carries it is still on its way to the pull request. GitHub reads that
+  // check, so a call now would be refused for a line Nova has not posted yet (FR-603.1, FR-606.1).
+  const head = run.published ?? run.head;
+  if (!verdictPostedOn(deps.db, pr.repo_id, head)) {
+    return { kind: 'hold', cause: 'the status of the head the merge names is not posted yet' };
   }
 
   return { kind: 'ready', pr, task, run, rule };
@@ -657,7 +745,7 @@ async function mergeReady(
     return dropEntry(deps, row.id, row, `GitHub no longer has the pull request: ${answer.cause}`, now);
   }
   deps.log?.write({ level: 'warn', event: 'merge.refused', target, number: row.number, cause: answer.cause });
-  return refusedEntry(deps, row, answer.cause, now);
+  return refusedEntry(deps, row, run.id, answer.cause, now);
 }
 
 /**
@@ -801,6 +889,7 @@ export async function runMergeQueue(given: PublishDeps): Promise<MergeEntry[]> {
 
   entries.push(...(await reconcileMerges(deps, now)));
   if (stopped()) return entries;
+  entries.push(...retryRefusedMerges(deps, now));
   entries.push(...enqueueVerifiedMerges(deps, now));
 
   for (const target of targetsWaiting(deps.db)) {

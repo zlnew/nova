@@ -564,27 +564,34 @@ export async function resumePublishing(given: PublishDeps): Promise<PublishOutco
   for (const row of rows) {
     // The worker may be publishing this very pull request, and what it has done by the time the
     // turn comes is what counts: the question is asked again inside it.
-    const done = await exclusively(String(row['id']), async (): Promise<PublishOutcome[]> => {
-      const still = deps.db.prepare(`${PENDING_PUBLISH} AND p.id = ?`).get(String(row['id']));
-      if (still === undefined) return [];
-      const pr = findManagedPr(deps.db, String(row['id']));
-      const task = pr?.task_id === null || pr?.task_id === undefined ? undefined : findTaskById(deps.db, pr.task_id);
-      if (pr === undefined || task === undefined) return [];
-      const run = newestRun(deps.db, pr.id);
-      if (run === undefined) return [];
+    try {
+      const done = await exclusively(String(row['id']), async (): Promise<PublishOutcome[]> => {
+        const still = deps.db.prepare(`${PENDING_PUBLISH} AND p.id = ?`).get(String(row['id']));
+        if (still === undefined) return [];
+        const pr = findManagedPr(deps.db, String(row['id']));
+        const task = pr?.task_id === null || pr?.task_id === undefined ? undefined : findTaskById(deps.db, pr.task_id);
+        if (pr === undefined || task === undefined) return [];
+        const run = newestRun(deps.db, pr.id);
+        if (run === undefined) return [];
 
-      const subject: RunSubject = { run, pr, task };
-      if (pr.number !== null) {
-        // The body's marked section and the status travel together, so a cycle that restores one
-        // never leaves the other behind.
-        return [await settled(deps, subject)];
-      }
-      // The pull request never got opened: the whole step is done again, and the status that
-      // follows it says what the run it belongs to came to.
-      const published = await submission(deps, subject);
-      return published.kind === 'published' ? [published, await settled(deps, subject)] : [published];
-    });
-    outcomes.push(...done);
+        const subject: RunSubject = { run, pr, task };
+        if (pr.number !== null) {
+          // The body's marked section and the status travel together, so a cycle that restores one
+          // never leaves the other behind.
+          return [await settled(deps, subject)];
+        }
+        // The pull request never got opened: the whole step is done again, and the status that
+        // follows it says what the run it belongs to came to.
+        const published = await submission(deps, subject);
+        return published.kind === 'published' ? [published, await settled(deps, subject)] : [published];
+      });
+      outcomes.push(...done);
+    } catch (error) {
+      // One pull request that could not be published is that pull request's problem: the entries
+      // after it are still retried in this pass, and the one that failed keeps its place for the
+      // cycle that follows.
+      outcomes.push({ kind: 'failed', cause: error instanceof Error ? error.message : String(error) });
+    }
   }
   return outcomes;
 }
