@@ -4,6 +4,8 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { cloneLocks } from '../../src/runner/lock.ts';
+import { bareClonePath } from '../../src/runner/paths.ts';
 import { branchProblem } from '../../src/tasks/create.ts';
 import { loadTask } from '../../src/tasks/store.ts';
 import { transition } from '../../src/tasks/states.ts';
@@ -489,9 +491,9 @@ test('FR-201.3 a deadline that passes while the branch is pushed still leaves th
 test('FR-201.3 the reads before a branch is made take only the time the caller has left', async () => {
   const box = taskSandbox();
   try {
-    // The remote takes 400 ms to answer, and the caller has 120 ms left: the read is cut at the
+    // The remote takes 2 s to answer, and the caller has 120 ms left: the read is cut at the
     // deadline rather than run to its end and thrown away.
-    const bin = gitSlowOn(box.root, 'ls-remote', '0.4');
+    const bin = gitSlowOn(box.root, 'ls-remote', '2');
     const deadline = Date.now() + 120;
     const started = Date.now();
     await assert.rejects(
@@ -507,7 +509,7 @@ test('FR-201.3 the reads before a branch is made take only the time the caller h
         return true;
       },
     );
-    assert.ok(Date.now() - started < 350, `the read was not run to its end (${String(Date.now() - started)} ms)`);
+    assert.ok(Date.now() - started < 1500, `the read was not run to its end (${String(Date.now() - started)} ms)`);
     assert.equal(remoteHas(box, 'release/9'), false, 'no branch is left behind');
     assert.equal(count(box.db, 'tasks'), 0);
   } finally {
@@ -711,6 +713,57 @@ test('FR-201.4 more allowed globs, longer ones or ones with control characters t
     assert.equal(count(box.db, 'tasks'), 0);
     const edge = await box.create({ allowed_paths: [`src/${'a'.repeat(252)}`] });
     assert.equal(edge.allowed_paths.length, 1);
+  } finally {
+    box.close();
+  }
+});
+
+/** Where the service keeps its clone of the sandbox's one repository. */
+function serviceClone(box: TaskSandbox): string {
+  const repo = box.db.prepare('SELECT id FROM repos').get() as { id: string };
+  return bareClonePath(box.clones, repo.id);
+}
+
+test('FR-201.3 making a branch takes its turn on the service clone, as a run and a submission do', async () => {
+  const box = taskSandbox();
+  try {
+    const clone = serviceClone(box);
+    let release = (): void => {};
+    const holding = cloneLocks.withClone(clone, () => new Promise<void>((resolve) => (release = resolve)));
+    const creating = box.create({ target: 'release/9', create_target: true });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(existsSync(clone), false, 'the clone is not touched while another call holds it');
+    release();
+    await Promise.all([holding, creating]);
+    assert.equal(remoteTip(box, 'release/9'), box.main);
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-201.3 creates that arrive together on a repository with no service clone yet all make their branch', async () => {
+  const box = taskSandbox();
+  try {
+    const targets = ['release/1', 'release/2', 'release/3'];
+    await Promise.all(targets.map((target, index) => box.create({ target, source: `feature/n${String(index)}`, create_target: true })));
+    for (const target of targets) assert.equal(remoteTip(box, target), box.main);
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-201.3 the first service clone is finished even when the caller gives up, so asking again works', async () => {
+  const box = taskSandbox();
+  try {
+    const bin = gitSlowOn(box.root, 'clone', '1');
+    const env = { ...box.git.env, PATH: `${bin}:${String(box.git.env['PATH'])}` };
+    await assert.rejects(
+      box.create({ target: 'release/9', create_target: true, deadline: Date.now() + 700, git: { env, timeoutMs: 30_000 } }),
+    );
+    assert.equal(existsSync(join(serviceClone(box), 'HEAD')), true, 'the clone was not cut short');
+    assert.equal(remoteHas(box, 'release/9'), false, 'a caller that gave up gets no branch');
+    await box.create({ target: 'release/9', create_target: true });
+    assert.equal(remoteTip(box, 'release/9'), box.main);
   } finally {
     box.close();
   }

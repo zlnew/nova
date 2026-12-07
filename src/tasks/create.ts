@@ -39,6 +39,8 @@ import { firstLine, runCommand } from '../process/command.ts';
 import { GIT_NO_PROMPT_ARGS, remoteGitEnv } from '../github/access.ts';
 import { createRemoteBranch } from '../publish/push.ts';
 import { ensureBareClone } from '../runner/clone.ts';
+import { cloneLocks } from '../runner/lock.ts';
+import { bareClonePath } from '../runner/paths.ts';
 import { GIT_HARDENED_ARGS, GIT_NO_SUBSTITUTES, gitCause } from '../runner/git.ts';
 import { resolveRepo } from '../registry/store.ts';
 import type { ProjectRow, RepoRow } from '../registry/types.ts';
@@ -339,8 +341,10 @@ interface TargetCreation {
   readonly env: DecisionEnv;
   /** The directory the service keeps its bare clones in; the branch is pushed from there. */
   readonly clones: string;
-  /** The calls before the branch exists, bounded by the time the caller has left. */
+  /** The reads before the branch exists, bounded by the time the caller has left. */
   readonly git: GitCall;
+  /** Making the service's clone, which is kept and so is not cut short for one caller. */
+  readonly cloneGit: GitCall;
   /** The push itself: once it has run, the branch is there and the task is written. */
   readonly pushGit: GitCall;
 }
@@ -357,9 +361,17 @@ async function fetchDefaultBranch(creation: TargetCreation, clone: string): Prom
   const { repo, target, defaultBranch: branch, git } = creation;
   const name = `${repo.gh_owner}/${repo.gh_name}`;
   const env = await remoteGitEnv(repo.local_path, git);
+  // The two keys that decide which program a fetch runs are pinned to what the owner's own
+  // setup says, so a value written into the clone's config is not what this call uses.
+  const pinned = [
+    '-c',
+    `core.sshCommand=${env['GIT_SSH_COMMAND'] ?? 'ssh -o BatchMode=yes -o ConnectTimeout=10'}`,
+    '-c',
+    'remote.origin.uploadpack=git-upload-pack',
+  ];
   const result = await runCommand(
     'git',
-    [...GIT_HARDENED_ARGS, '-C', clone, 'fetch', '--quiet', '--no-tags', 'origin', `refs/heads/${branch}`],
+    [...GIT_HARDENED_ARGS, ...pinned, '-C', clone, 'fetch', '--quiet', '--no-tags', 'origin', `refs/heads/${branch}`],
     {
       env: { ...env, ...GIT_NO_SUBSTITUTES },
       timeoutMs: git.timeoutMs ?? 20_000,
@@ -384,18 +396,23 @@ async function fetchDefaultBranch(creation: TargetCreation, clone: string): Prom
  * reaches the remote's refs: the clone is made or put back, and the default branch is read.
  */
 async function prepareTargetBranch(creation: TargetCreation): Promise<string> {
-  const clone = await ensureBareClone({
-    clonesDir: creation.clones,
-    repoId: creation.repo.id,
-    remoteUrl: creation.repo.remote_url,
-    localPath: creation.repo.local_path,
-    seed: 'local',
-    env: creation.git.env,
-    ...(creation.git.timeoutMs === undefined ? {} : { timeoutMs: creation.git.timeoutMs }),
-    ...(creation.git.signal === undefined ? {} : { signal: creation.git.signal }),
-  });
-  await fetchDefaultBranch(creation, clone);
-  return clone;
+  const path = bareClonePath(creation.clones, creation.repo.id);
+  // The same turns a run and a submission take: making or repairing the clone in the clone
+  // lane, and the fetch in the remote lane. Neither is held while the other is.
+  await cloneLocks.withClone(path, () =>
+    ensureBareClone({
+      clonesDir: creation.clones,
+      repoId: creation.repo.id,
+      remoteUrl: creation.repo.remote_url,
+      localPath: creation.repo.local_path,
+      seed: 'local',
+      env: creation.cloneGit.env,
+      ...(creation.cloneGit.timeoutMs === undefined ? {} : { timeoutMs: creation.cloneGit.timeoutMs }),
+      ...(creation.cloneGit.signal === undefined ? {} : { signal: creation.cloneGit.signal }),
+    }),
+  );
+  await cloneLocks.withRemote(path, () => fetchDefaultBranch(creation, path));
+  return path;
 }
 
 /**
@@ -644,6 +661,7 @@ export async function createTask(db: DatabaseSync, input: CreateTaskInput): Prom
       env: input.env,
       clones,
       git,
+      cloneGit: input.git,
       pushGit: input.git,
     };
     const clone = await readsBeforePush(input.deadline, () => prepareTargetBranch(creation));
