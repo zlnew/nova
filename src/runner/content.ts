@@ -30,10 +30,6 @@ import type { DatabaseSync } from 'node:sqlite';
  */
 export const MAX_CONTENT_DEPTH = 32;
 
-/**
- * The commit whose content a head holds: the head itself, or the first commit under Nova's own
- * merge results.
- */
 /** The event that says a clean update replaced one head of a pull request with another. */
 export const CLEAN_UPDATE_EVENT = 'pull.clean_update';
 
@@ -64,6 +60,10 @@ function cleanUpdateFrom(db: DatabaseSync, prId: string, head: string): string |
   return null;
 }
 
+/**
+ * The commit whose content a head holds: the head itself, or the first commit under Nova's own
+ * merge results and the clean updates the branch watch recorded.
+ */
 export function contentHeadOf(db: DatabaseSync, prId: string, head: string): string {
   let sha = head;
   const seen = new Set<string>([sha]);
