@@ -74,6 +74,100 @@ export function syncRepos(fake: FakeGitHub, options: BridgeOptions): void {
     for (const commit of commitsOf(bare, options.env)) {
       repo.commit({ sha: commit.sha, parents: [...commit.parents], tree: commit.tree });
     }
-    for (const [name, sha] of headsOf(bare, options.env)) repo.branch(name, sha);
+    for (const [name, sha] of headsOf(bare, options.env)) {
+      repo.branch(name, sha);
+      // A push that lands the head of an open pull request on its target is a merge GitHub
+      // records itself: the pull request closes, with the pushed commit as the merge commit.
+      repo.push({ ref: name, sha });
+    }
+  }
+}
+
+/** One merge call, as the fake hands it to whoever writes the commit into a git remote. */
+export interface MergeInRemoteInput {
+  readonly repo: FakeRepo;
+  /** The branch the pull request merges into. */
+  readonly base: string;
+  /** The branch the pull request comes from. */
+  readonly head: string;
+  readonly method: 'merge' | 'squash' | 'rebase';
+}
+
+/** The commit one merge landed, in the terms the fake and git both read it. */
+export interface MergedInRemote {
+  readonly sha: string;
+  readonly parents: readonly string[];
+  readonly tree: string;
+}
+
+function gitIn(bare: string, env: NodeJS.ProcessEnv, args: readonly string[]): string {
+  return execFileSync('git', ['-C', bare, ...args], { encoding: 'utf8', env, timeout: 30_000 }).trim();
+}
+
+/** True when `ancestor` is reachable from `descendant` in this clone. */
+function isAncestor(bare: string, env: NodeJS.ProcessEnv, ancestor: string, descendant: string): boolean {
+  try {
+    execFileSync('git', ['-C', bare, 'merge-base', '--is-ancestor', ancestor, descendant], {
+      env,
+      timeout: 30_000,
+      stdio: 'ignore',
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Makes the commit one merge of the method calls for, and moves the target branch to it.
+ *
+ * This is the git half of the fake GitHub's merge: a merge commit of the target tip and the head,
+ * or the squashed and rebased commits, whose tree is what git itself would land — the head's own
+ * tree when it already holds the target, and git's automatic merge of the two otherwise. Without
+ * it a merge would exist only in the fake's memory and nothing could compare the tree that landed
+ * with the tree a run judged.
+ *
+ * Answers null where the repository has no bare clone, or where git cannot build the merge: the
+ * fake then names a commit of its own, as it does for a repository no test put on a remote.
+ */
+export function mergeInRemote(options: BridgeOptions, input: MergeInRemoteInput): MergedInRemote | null {
+  const bare = options.bareOf?.(input.repo) ?? join(options.remotes, `${input.repo.name}.git`);
+  if (bare === null || !existsSync(bare)) return null;
+  const env = options.env;
+
+  let head: string;
+  let tip: string;
+  let tree: string;
+  try {
+    head = gitIn(bare, env, ['rev-parse', `refs/heads/${input.head}^{commit}`]);
+    tip = gitIn(bare, env, ['rev-parse', '--verify', '--quiet', `refs/heads/${input.base}`]);
+    tree = gitIn(bare, env, ['rev-parse', `${head}^{tree}`]);
+    if (!isAncestor(bare, env, tip, head)) {
+      // The two sides differ: the tree that lands is git's automatic merge of both.
+      tree = gitIn(bare, env, ['merge-tree', '--write-tree', tip, head]).split('\n')[0]?.trim() ?? '';
+      if (tree === '') return null;
+    }
+  } catch {
+    return null;
+  }
+
+  const parents = input.method === 'merge' ? [tip, head] : [tip];
+  try {
+    const sha = gitIn(bare, env, [
+      '-c',
+      'user.name=GitHub',
+      '-c',
+      'user.email=noreply@github.com',
+      'commit-tree',
+      tree,
+      ...parents.flatMap((parent) => ['-p', parent]),
+      '-m',
+      `${input.method} ${input.head} into ${input.base}`,
+    ]);
+    if (sha === '') return null;
+    gitIn(bare, env, ['update-ref', `refs/heads/${input.base}`, sha]);
+    return { sha, parents, tree };
+  } catch {
+    return null;
   }
 }

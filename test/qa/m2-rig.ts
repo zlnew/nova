@@ -13,7 +13,7 @@ import { createTask, type CreateTaskInput } from '../../src/tasks/create.ts';
 import { TASK_CANCEL_KIND } from '../../src/tasks/names.ts';
 import { taskCancelKind } from '../../src/tasks/kind.ts';
 import { startFakeGitHub, type FakeGitHub } from '../fake/github.ts';
-import { syncRepos } from '../fake/git-bridge.ts';
+import { syncRepos, mergeInRemote } from '../fake/git-bridge.ts';
 import type { FakeRepo, PullRequest, StatusRecord } from '../fake/state.ts';
 import { connectMcp, dataOf, payloadOf, type McpProcess } from '../mcp/helpers.ts';
 import { runNova, startService, waitFor, type ServiceChild } from '../process/helpers.ts';
@@ -31,6 +31,8 @@ export function sh(env: Record<string, string>, ...args: string[]): string {
 
 export interface RigOptions {
   readonly checkRun?: string;
+  /** The `nova.yaml` the fixture approves, when a test needs rules the default ones do not hold. */
+  readonly config?: string;
   /** The check waits for this rig's gate file before it judges, so a test can hold a run open. */
   readonly gated?: boolean;
   readonly pollMs?: number;
@@ -83,13 +85,18 @@ export async function m2Rig(options: RigOptions = {}): Promise<M2Rig> {
   const gate = join(gateDir, 'go');
   const judged = options.checkRun ?? 'test -f src/ok.txt';
   const fixture = await submitFixture({
+    ...(options.config === undefined ? {} : { config: options.config }),
     checkRun: options.gated === true ? `while [ ! -f ${gate} ]; do sleep 0.1; done; ${judged}` : judged,
   });
   // The fixture's own fake has no bridge to the git remotes; this one follows them.
   await fixture.fake.close();
   const remotes = join(fixture.box.root, 'remotes');
   let refresh = (): void => undefined;
-  const fake = await startFakeGitHub({ bridge: () => refresh() });
+  const fake = await startFakeGitHub({
+    bridge: () => refresh(),
+    // A merge writes the commit it made into the bare remote, as GitHub writes one into its own.
+    merge: (input) => mergeInRemote({ remotes, env: fixture.env }, input),
+  });
   const repo = fake.state.repo({ owner: 'acme', name: 'app', default_branch: 'main' });
   fake.state.account('octocat', { token });
   fake.state.grant(repo, 'octocat', { admin: true, push: true });

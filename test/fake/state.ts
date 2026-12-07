@@ -94,6 +94,13 @@ export interface CommitInput {
   tree: string;
 }
 
+/** A commit made outside the fake, as a git remote holds it. */
+export interface LandedCommit {
+  readonly sha: string;
+  readonly parents: readonly string[];
+  readonly tree: string;
+}
+
 export interface RulesetInput {
   id: number;
   name?: string;
@@ -165,9 +172,11 @@ export interface FakeRepo {
    * Merges a pull request, making the commit the method calls for.
    *
    * All three methods land the head's tree, as a strict target does: the merge commit and
-   * the squashed and rebased commits hold what the head held.
+   * the squashed and rebased commits hold what the head held. A caller that wrote the commit
+   * into a git remote passes it as `landed`, so the fake reports the commit that really exists
+   * there rather than one only it knows.
    */
-  merge(pull: PullRequest, method: MergeMethod): Commit;
+  merge(pull: PullRequest, method: MergeMethod, landed?: LandedCommit | undefined): Commit;
   /**
    * GitHub's "update branch": a merge commit of the old head and the target tip.
    *
@@ -349,13 +358,18 @@ function createRepo(state: FakeState, options: RepoOptions): FakeRepo {
       return landed;
     },
 
-    merge(pull, method) {
+    merge(pull, method, landed) {
       const tip = branchTip(repo, pull.base_ref);
       const head = headSha(repo, pull);
       const parents = method === 'merge' ? [tip, head] : [tip];
       // Only a head that contains the target lands its own tree.
-      const tree = isAncestor(repo, tip, head) ? treeOf(repo, head) : mergedTree(treeOf(repo, head), treeOf(repo, tip));
-      const commit = record(parents, tree, `${method} ${pull.head_ref} into ${pull.base_ref}`);
+      const tree =
+        landed?.tree ??
+        (isAncestor(repo, tip, head) ? treeOf(repo, head) : mergedTree(treeOf(repo, head), treeOf(repo, tip)));
+      const commit =
+        landed === undefined
+          ? record(parents, tree, `${method} ${pull.head_ref} into ${pull.base_ref}`)
+          : recordLanded(landed, tree);
 
       repo.branches.set(pull.base_ref, commit.sha);
       pull.head_sha = head;
@@ -390,6 +404,17 @@ function createRepo(state: FakeState, options: RepoOptions): FakeRepo {
       .digest('hex');
     const commit: Commit = { sha, parents: [...parents], tree };
     repo.commits.set(sha, commit);
+    return commit;
+  }
+
+  /**
+   * A commit a git remote already holds, recorded as that remote holds it: the fake never
+   * renames a commit somebody else made, so an ancestry question about it answers the same
+   * here as it does in git.
+   */
+  function recordLanded(landed: LandedCommit, tree: string): Commit {
+    const commit: Commit = { sha: landed.sha, parents: [...landed.parents], tree };
+    repo.commits.set(commit.sha, commit);
     return commit;
   }
 

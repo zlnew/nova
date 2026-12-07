@@ -260,6 +260,12 @@ function collectOutside(db: DatabaseSync, items: NeededDecision[]): void {
     const touched = entry.touched.length === 0 ? 'no requirement was touched' : `${entry.touched.join(', ')} touched`;
     const pending =
       notReverified.length === 0 ? '' : `; ${notReverified.join(', ')} still not re-verified`;
+    // A head pushed onto its target is not a branch that moved: it is the change itself landing
+    // without a merge, which is what the owner has to decide about (FR-608.2).
+    const what =
+      entry.kind === 'direct_push'
+        ? `${entry.branch} landed by direct push`
+        : `${entry.branch} moved outside Nova`;
     items.push({
       kind: `outside.${entry.kind}`,
       subject: entry.id,
@@ -268,7 +274,7 @@ function collectOutside(db: DatabaseSync, items: NeededDecision[]): void {
       account: '',
       access: 'ok',
       cause: bounded(
-        `${entry.branch} moved outside Nova: ${String(entry.commits.length)} commit${entry.commits.length === 1 ? '' : 's'} by ${authors === '' ? 'an unknown author' : authors}; ${touched}${pending}; acknowledge it with "nova outside ack ${entry.id}"`,
+        `${what}: ${String(entry.commits.length)} commit${entry.commits.length === 1 ? '' : 's'} by ${authors === '' ? 'an unknown author' : authors}; ${touched}${pending}; acknowledge it with "nova outside ack ${entry.id}"`,
       ),
     });
   }

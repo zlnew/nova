@@ -135,7 +135,9 @@ export interface SubmitFixture {
  * A state directory holding one approved repo with a real check, its approved spec and one
  * READY task, built the way the service would build them and then closed so the service owns it.
  */
-export async function submitFixture(options: { readonly checkRun?: string } = {}): Promise<SubmitFixture> {
+export async function submitFixture(
+  options: { readonly checkRun?: string; readonly config?: string } = {},
+): Promise<SubmitFixture> {
   const box = sandbox();
   const { fake, env } = await appFake(box.root, 'octocat');
   const seeded = seedRemote(box.root, env);
@@ -147,7 +149,7 @@ export async function submitFixture(options: { readonly checkRun?: string } = {}
   const decisionEnv: DecisionEnv = { blobs: createBlobStore(join(box.home, 'blobs')) };
   const kinds = createDecisionKinds([configApproveKind, specApproveKind]);
 
-  writeFileSync(join(seeded.clone, 'nova.yaml'), configWithChecks(options.checkRun));
+  writeFileSync(join(seeded.clone, 'nova.yaml'), options.config ?? configWithChecks(options.checkRun));
   mkdirSync(join(seeded.clone, 'docs', 'specs'), { recursive: true });
   writeFileSync(join(seeded.clone, SPEC_PATH), SPEC_TEXT);
 
