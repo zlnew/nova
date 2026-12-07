@@ -44,6 +44,7 @@ import {
 import type { DecisionEnv } from '../decisions/kinds.ts';
 import { createLimiter } from '../publish/limiter.ts';
 import { closeCancelledPullRequests, publishReviewOutcomes, resumePublishing, type PublishDeps } from '../publish/publish.ts';
+import { reverifyStalePullRequests } from '../publish/reverify.ts';
 
 export interface StartServiceOptions {
   /** Defaults to the layout resolved from `env`. */
@@ -357,6 +358,7 @@ async function cycleRepos(
   await closeCancelled(log, signal, publish);
   await retryPublishing(log, signal, publish);
   await publishReviews(log, signal, publish);
+  await reverifyStale(log, signal, publish, runs, now);
   await recheckRepos(db, log, env, signal);
 }
 
@@ -442,6 +444,47 @@ async function publishReviews(log: ServiceLogger, signal: AbortSignal, publish: 
   } catch (error) {
     if (signal.aborted) return;
     log.write({ level: 'error', event: 'pr.review_failed', cause: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+/**
+ * Verifies again every pull request whose evidence no longer describes it.
+ *
+ * A target that moved, a head that moved and a spec or config version approved since the run all
+ * make what a person sees out of date, and this is what brings it up to date: the status turns
+ * pending with the reason in it, and the change is judged against the inputs that bind now
+ * (FR-408.2, FR-604.1). A pull request that is anywhere else keeps its status, and one that
+ * already has a run waiting is left alone, so no cycle starts a second run for the same change.
+ */
+async function reverifyStale(
+  log: ServiceLogger,
+  signal: AbortSignal,
+  publish: PublishDeps,
+  runs: RunPool,
+  now: () => Date,
+): Promise<void> {
+  if (signal.aborted) return;
+  try {
+    const entries = await reverifyStalePullRequests({ ...publish, signal, log, now });
+    for (const entry of entries) {
+      log.write({
+        level: entry.status === 'posted' || entry.status === 'unchanged' ? 'info' : 'warn',
+        event: 'pr.reverify',
+        task: entry.key,
+        number: entry.number,
+        cause: entry.cause,
+        status: entry.status,
+        status_cause: entry.status_cause ?? '',
+      });
+    }
+    if (entries.some((entry) => entry.requeued)) runs.wake();
+  } catch (error) {
+    if (signal.aborted) return;
+    log.write({
+      level: 'error',
+      event: 'pr.reverify_failed',
+      cause: error instanceof Error ? error.message : String(error),
+    });
   }
 }
 
