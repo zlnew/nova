@@ -13,6 +13,7 @@
  * Nothing here decides anything about a task. A call that fails leaves the run's verdict alone
  * and is tried again on the next cycle.
  */
+import type { MergeMethod } from '../config/model.ts';
 import { firstLine } from '../process/command.ts';
 import { maskBytes } from '../runner/mask.ts';
 import type { GitHubAccounts } from '../github/accounts.ts';
@@ -49,6 +50,19 @@ export interface StatusPayload {
   readonly state: string;
   readonly context: string;
   readonly description: string;
+}
+
+/** What GitHub answers when it merges a pull request: the commit it made. */
+export interface MergeResultPayload {
+  readonly sha: string;
+  readonly merged: boolean;
+  readonly message: string;
+}
+
+/** One merge: the head it must still hold, and the method the rule names. */
+export interface MergePullInput {
+  readonly sha: string;
+  readonly merge_method: MergeMethod;
 }
 
 /** Why a call did not land, in the words the caller acts on. */
@@ -122,6 +136,14 @@ export interface GitHubApi {
   patchPull(number: number, input: PatchPullInput): Promise<GitHubAnswer<PullPayload>>;
   postStatus(sha: string, input: PostStatusInput): Promise<GitHubAnswer<StatusPayload>>;
   listStatuses(sha: string, etag?: string | undefined): Promise<GitHubAnswer<StatusPayload[]>>;
+  /**
+   * Merges a pull request, naming the head it must still hold.
+   *
+   * A `sha` GitHub no longer holds the head of is refused with 409, so a head that moved under
+   * the merge is never merged: the answer is a refusal the caller records, not a merge of
+   * something nobody verified.
+   */
+  mergePull(number: number, input: MergePullInput): Promise<GitHubAnswer<MergeResultPayload>>;
 }
 
 /**
@@ -199,6 +221,15 @@ function pullOf(value: unknown): PullPayload | null {
       ref: typeof base['ref'] === 'string' ? base['ref'] : '',
       sha: typeof base['sha'] === 'string' ? base['sha'] : '',
     },
+  };
+}
+
+function mergeResultOf(value: unknown): MergeResultPayload | null {
+  if (!isObject(value) || typeof value['sha'] !== 'string' || value['sha'] === '') return null;
+  return {
+    sha: value['sha'],
+    merged: value['merged'] === true,
+    message: typeof value['message'] === 'string' ? value['message'] : '',
   };
 }
 
@@ -420,6 +451,20 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
           what: `pull request ${String(number)}`,
         },
         pullOf,
+      ),
+    mergePull: (number, input) =>
+      request(
+        {
+          method: 'PUT',
+          path: `/pulls/${String(number)}/merge`,
+          body: { sha: input.sha, merge_method: input.merge_method },
+          creates: true,
+          // A merge whose answer was lost is decided by reading the pull request back, never by
+          // sending it again: a second merge of the same head is a second commit on the target.
+          resolvedByRead: true,
+          what: `the merge of pull request ${String(number)}`,
+        },
+        mergeResultOf,
       ),
     postStatus: (sha, input) =>
       request(

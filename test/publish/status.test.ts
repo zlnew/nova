@@ -266,6 +266,7 @@ test('FR-603.1 a row a crash left as an intent is posted again and reused, not d
       createPull: () => Promise.reject(new Error('the process died')),
       getPull: () => Promise.reject(new Error('the process died')),
       patchPull: () => Promise.reject(new Error('the process died')),
+      mergePull: () => Promise.reject(new Error('the process died')),
       listStatuses: () => Promise.reject(new Error('the process died')),
       postStatus: () => Promise.reject(new Error('the process died')),
     };
@@ -326,6 +327,7 @@ function lostAnswer(options: { readonly land: boolean }): {
     createPull: die,
     getPull: die,
     patchPull: die,
+    mergePull: die,
     postStatus: (sha: string, input: PostStatusInput) => {
       posts.push(input.description);
       if (options.land) held.push({ id: 41, state: input.state, context: input.context, description: input.description });
@@ -431,6 +433,7 @@ test('FR-603.1 a retry of a status whose answer was lost and whose read-back fai
       createPull: die,
       getPull: die,
       patchPull: die,
+      mergePull: die,
       postStatus: (_sha: string, input: PostStatusInput) => {
         posts.push(input.description);
         if (posts.length === 1) {
