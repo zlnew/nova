@@ -46,7 +46,6 @@ import { createLimiter } from '../publish/limiter.ts';
 import { closeCancelledPullRequests, publishReviewOutcomes, resumePublishing, type PublishDeps } from '../publish/publish.ts';
 import { reverifyStalePullRequests } from '../publish/reverify.ts';
 import { pollCycle } from '../poller/cycle.ts';
-import { pullAnswers } from '../poller/reads.ts';
 import { landingWiringOf } from '../landing/landing.ts';
 import { outsideOpHandlers } from '../poller/ops.ts';
 import { runMergeQueue } from '../merge/queue.ts';
@@ -174,9 +173,6 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       // than opening one of their own per call.
       blobs: createBlobStore(layout.blobs),
       log,
-      // The one record of what the reads could not answer for, shared by the cycle that reads
-      // and the runs that publish: a step for a pull request whose read failed waits.
-      reads: pullAnswers(),
       ...(options.now === undefined ? {} : { now: options.now }),
     };
     const pool = createRunPool({

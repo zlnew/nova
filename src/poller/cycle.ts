@@ -566,9 +566,6 @@ export async function pollCycle(given: PublishDeps, landings: LandingWiring = NO
   // in the same cycle (FR-608, FR-609.1). The branch half costs no API budget, so a repository
   // whose GitHub access is paused is still walked, whatever the reads answered.
   const reads = await readOpenPullRequests(given, landings.observe);
-  // What this pass's reads could not answer for is what is in doubt from here on, and the steps
-  // that would act on such a pull request wait for a read that answers (FR-608.1).
-  given.reads?.settle(reads.unread);
   const branches = await pollWatchedBranches(given, landings.seam);
   return {
     repos: branches.repos,

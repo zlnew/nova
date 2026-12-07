@@ -11,7 +11,9 @@
  * Only a pull request whose verdict a person or a merge could act on is verified again: one that
  * is verified, waiting for the owner, or waiting for an approval. Anything else — sent back,
  * blocked, still being worked on — keeps the status it has, and the next submission runs on
- * current inputs without a run nobody asked for (FR-408.2).
+ * current inputs without a run nobody asked for (FR-408.2). And only one GitHub answers as open
+ * is judged again: a merged or a closed pull request has nothing left to verify, and a read that
+ * did not answer is not an answer to act on (FR-608.1).
  *
  * Nothing here loops. A pull request gets a run only when it has none queued or running, so a
  * cycle that finds one already waiting does nothing, and the run it starts is judged once. A
@@ -32,6 +34,7 @@ import { bareClonePath } from '../runner/paths.ts';
 import { currencyOf, latestDoneRun } from '../runner/current.ts';
 import { enqueueRun } from '../runner/queue.ts';
 import { createGitHubApi, type GitHubApi } from './client.ts';
+import { pullStateOf } from './pr.ts';
 import { systemClock } from './limiter.ts';
 import { remoteBranchTip } from './push.ts';
 import { RETRY_DEADLINE_MS, type PublishDeps } from './publish.ts';
@@ -54,7 +57,7 @@ const REVERIFY_STATES = "('VERIFIED', 'REVIEW', 'NEEDS_APPROVAL')";
  * that watches branches for what landed outside Nova.
  */
 const CANDIDATES_WHERE = `SELECT p.id AS id, p.repo_id AS repo_id, p.number AS number, p.target AS target,
-              p.head_sha AS head_sha, t.key AS key, t.req_ids_json AS req_ids_json
+              p.head_sha AS head_sha, p.pr_etag AS pr_etag, t.key AS key, t.req_ids_json AS req_ids_json
          FROM managed_prs p JOIN tasks t ON t.id = p.task_id
         WHERE p.number IS NOT NULL
           AND p.state NOT IN ('closed', 'merged')
@@ -215,10 +218,6 @@ export async function reverifyStalePullRequests(given: PublishDeps): Promise<Rev
   const entries: ReverifyEntry[] = [];
   for (const row of rows) {
     const prId = String(row['id']);
-    // A pull request a read could not answer for is not judged again: a merge or a close is known
-    // only from an answer, and acting on the doubt would verify a pull request that is already
-    // merged and turn the status of its head pending again (FR-608.1).
-    if (deps.reads?.unread(prId) === true) continue;
     const repoId = String(row['repo_id']);
     const head = String(row['head_sha']);
     const target = String(row['target']);
@@ -240,6 +239,19 @@ export async function reverifyStalePullRequests(given: PublishDeps): Promise<Rev
     });
     if (currency.current) continue;
 
+    // A pull request GitHub answers as open is the only one judged again. A merge or a close is
+    // known from GitHub alone, and a read that did not answer says nothing: judging on a guess
+    // verifies a pull request that is already merged and turns the status of its head pending
+    // again (FR-608.1). A repository whose access is paused cannot answer either, and what it owes
+    // is judged by the cycle that reads it again.
+    const number = row['number'] === null || row['number'] === undefined ? null : Number(row['number']);
+    if (number === null) continue;
+    const ready = repo === undefined ? { paused: 'the repo is gone' } : apiFor(deps, repo);
+    if ('paused' in ready) continue;
+    const etag = row['pr_etag'];
+    const state = await pullStateOf(ready.api, { number, pr_etag: etag === null || etag === undefined ? null : String(etag) });
+    if (state.kind !== 'open') continue;
+
     // The run is queued in the same transaction that re-reads the row, so a submission or a
     // decision that landed in between is not queued over.
     const requeued = withTx(deps.db, (tx) => {
@@ -252,7 +264,6 @@ export async function reverifyStalePullRequests(given: PublishDeps): Promise<Rev
     if (!requeued) continue;
 
     const status = await postStale(deps, repo, { repo_id: repoId, target, head, cause: currency.cause }, now);
-    const number = row['number'] === null || row['number'] === undefined ? null : Number(row['number']);
     entries.push({
       key: String(row['key']),
       number,

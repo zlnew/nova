@@ -29,12 +29,11 @@ import { findTaskById, type TaskRow } from '../tasks/store.ts';
 import { approvedRequirements } from '../specs/approved.ts';
 import { WAIVABLE_GATES, waivedGates } from '../waivers/live.ts';
 import { composeBody, novaSection, type BodyFacts, type BodyGate, type BodyRule } from './body.ts';
-import type { PullAnswers } from '../poller/reads.ts';
 import { createGitHubApi, serialize, type GitHubApi, type GitHubFailure } from './client.ts';
 import { statusOf } from './description.ts';
 import { systemClock, type GitHubLimiter, type LimiterClock } from './limiter.ts';
 import { publishMergeResult } from './merged.ts';
-import { ensurePull, closePull, type EnsurePullResult } from './pr.ts';
+import { ensurePull, closePull, pullStateOf, type EnsurePullResult } from './pr.ts';
 import { pushCommit } from './push.ts';
 import { postVerifyStatus, type StatusResult } from './status.ts';
 import { pullTitle } from './title.ts';
@@ -74,15 +73,6 @@ export interface PublishDeps {
   readonly deadlineMs?: number | undefined;
   readonly timeoutMs?: number | undefined;
   readonly now?: (() => Date) | undefined;
-  /**
-   * What the reads could not answer for.
-   *
-   * A pull request that already has a number is pushed for, written to or opened only while
-   * nothing about it is in doubt: a merge or a close is known only from GitHub, and a step that
-   * guessed instead would open a second pull request for the same branch and push a branch a
-   * merge deleted back into place (FR-608.1).
-   */
-  readonly reads?: PullAnswers | undefined;
 }
 
 /** What one publish step came to. */
@@ -292,14 +282,26 @@ function gone(deps: PublishDeps, subject: RunSubject): string | null {
 /**
  * Why a pull request that already exists may not be acted on yet, or null when it may.
  *
- * A pull request is pushed for, written to or opened only while nothing about it is in doubt: a
- * read of it that did not answer means a merge or a close may have happened, and acting on that
- * is how a merged pull request gets a second one opened for its branch and a deleted branch
- * pushed back (FR-608.1). Nothing is lost by waiting: a later read answers.
+ * A step that would push for a pull request, write to it or open one for its branch asks GitHub
+ * about the pull request the task already has, in the turn it acts: a merge is known only from a
+ * read, and neither a row nor a memory of a pass can say whether one happened since. A merged pull
+ * request is left to the landing that decides it, and a read that did not answer leaves the step
+ * for the next cycle — a guess there opens a second pull request for the same branch and pushes a
+ * branch a merge deleted back into place (FR-608.1).
+ *
+ * A pull request GitHub closed without merging is not answered differently: nothing landed, and
+ * the cycle that reads it is what records the close.
  */
-function unread(deps: PublishDeps, pr: ManagedPrRow): string | null {
-  if (pr.number === null || deps.reads === undefined) return null;
-  return deps.reads.unread(pr.id) ? `pull request ${String(pr.number)} was not read in the last pass` : null;
+async function notOpen(api: GitHubApi, pr: ManagedPrRow): Promise<string | null> {
+  if (pr.number === null) return null;
+  const state = await pullStateOf(api, { number: pr.number, pr_etag: pr.pr_etag });
+  // An open pull request is the step's to write to, and one closed without merging landed
+  // nothing: the row is what the cycle's read records, and the step is not what answers it.
+  if (state.kind === 'open' || state.kind === 'closed') return null;
+  if (state.kind === 'merged') {
+    return `pull request ${String(pr.number)} is merged, and the landing is what decides its task`;
+  }
+  return `pull request ${String(pr.number)} could not be read: ${state.cause}`;
 }
 
 /**
@@ -323,10 +325,10 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
   const ready = apiFor(deps, repo);
   if ('paused' in ready) return { kind: 'paused', cause: ready.paused };
 
-  // Nothing is pushed for a pull request whose read did not answer: a merge that deleted the
-  // branch would otherwise have it pushed back, and a second pull request opened on top of it.
-  const inDoubt = unread(deps, live.pr);
-  if (inDoubt !== null) return { kind: 'skipped', cause: inDoubt };
+  // Nothing is pushed for a pull request GitHub does not answer as open or closed: a merge that
+  // deleted the branch would otherwise have it pushed back, and a second pull request opened.
+  const notNow = await notOpen(ready.api, live.pr);
+  if (notNow !== null) return { kind: 'skipped', cause: notNow };
 
   // The owner's cancel does not wait for this step either: a task cancelled between the read
   // above and the push has no branch pushed for it.
@@ -378,9 +380,6 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
     stillLive: () => gone(deps, subject),
   });
   if (!ensured.ok) return notEnsured(ensured);
-  // The lookup or the create answered with an open pull request, so this pass knows it is one:
-  // the steps after this one write to it in the same turn rather than waiting for a read.
-  deps.reads?.answer(pr.id);
   if (ensured.shared) noteShared(deps, repo.id, ensured.number, pr.source, task.key);
 
   // A cancel that landed while the pull request was being opened leaves it opened: it is closed
@@ -465,10 +464,10 @@ async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishO
 
   if (live.pr.number === null) return { kind: 'skipped', cause: 'the pull request has no number yet' };
 
-  // A pull request whose read did not answer is not written to at all: its merge result is not
-  // pushed to a branch a merge may have deleted, and no second pull request is opened for it.
-  const inDoubt = unread(deps, live.pr);
-  if (inDoubt !== null) return { kind: 'skipped', cause: inDoubt };
+  // A merged pull request is not written to at all: its merge result is not pushed to a branch a
+  // merge may have deleted, and no second pull request is opened for it.
+  const notNow = await notOpen(ready.api, live.pr);
+  if (notNow !== null) return { kind: 'skipped', cause: notNow };
 
   // What the run would land goes on the branch before anything is said about it: the owner reads,
   // and a merge names, the commit the run published rather than the head it was built from
@@ -505,7 +504,6 @@ async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishO
     title: pullTitle(task.key, task.objective),
   });
   if (!ensured.ok) return notEnsured(ensured);
-  deps.reads?.answer(pr.id);
   if (ensured.shared) noteShared(deps, repo.id, ensured.number, pr.source, task.key);
 
   const status = await postVerifyStatus({

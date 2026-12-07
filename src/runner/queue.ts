@@ -77,6 +77,8 @@ export interface ManagedPrRow {
   readonly review_head: string | null;
   readonly adopted: boolean;
   readonly decision_id: string | null;
+  /** The etag the last read of this pull request answered with, so a step may ask it for free. */
+  readonly pr_etag: string | null;
   readonly created_at: string;
 }
 
@@ -141,6 +143,7 @@ export function prOf(row: Record<string, unknown>): ManagedPrRow {
     review_head: optionalText(row['review_head']),
     adopted: Number(row['adopted']) === 1,
     decision_id: optionalText(row['decision_id']),
+    pr_etag: optionalText(row['pr_etag']),
     created_at: text(row['created_at']),
   };
 }

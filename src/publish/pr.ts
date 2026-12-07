@@ -161,3 +161,40 @@ export async function closePull(api: GitHubApi, number: number): Promise<CloseRe
   }
   return { ok: true, closed: true };
 }
+
+/**
+ * What GitHub says a managed pull request is, as a step about to act on it needs it.
+ *
+ * A step that would push for a pull request, write to it or open one for its branch asks GitHub
+ * about the pull request it already has, every time. The store's row is not the answer: a merge is
+ * known only from a read, and a step that trusted the row after a read failed — or after a restart
+ * that forgot the failure — would push a branch a merge deleted back and open a second pull
+ * request over the task's own (FR-608.1).
+ */
+export type PullState =
+  /** GitHub has it open: it is the step's to write to. */
+  | { readonly kind: 'open' }
+  /** GitHub has it merged: the landing, not a publishing step, is what decides the task. */
+  | { readonly kind: 'merged' }
+  /** GitHub closed it without merging: nothing landed, and the row is left to the cycle. */
+  | { readonly kind: 'closed' }
+  /** The read did not answer: nothing may be assumed about it, so the step does nothing. */
+  | { readonly kind: 'unknown'; readonly cause: string };
+
+/**
+ * Reads one managed pull request, conditionally, and says what it holds now.
+ *
+ * The etag the row carries makes an act that changes nothing cost nothing: a 304 repeats the last
+ * answer, which found the pull request open — a merged or a closed one is recorded as such and is
+ * never a publishing step's to act on again (NFR-09.1, FR-608.1).
+ */
+export async function pullStateOf(
+  api: GitHubApi,
+  pull: { readonly number: number; readonly pr_etag: string | null },
+): Promise<PullState> {
+  const read = await api.getPull(pull.number, pull.pr_etag ?? undefined);
+  if (!read.ok) return { kind: 'unknown', cause: read.cause };
+  if (read.notModified) return { kind: 'open' };
+  if (read.body.merged) return { kind: 'merged' };
+  return read.body.state === 'closed' ? { kind: 'closed' } : { kind: 'open' };
+}
