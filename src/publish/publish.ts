@@ -32,6 +32,7 @@ import { composeBody, novaSection, type BodyFacts, type BodyGate, type BodyRule 
 import { createGitHubApi, serialize, type GitHubApi, type GitHubFailure } from './client.ts';
 import { statusOf } from './description.ts';
 import { systemClock, type GitHubLimiter, type LimiterClock } from './limiter.ts';
+import { publishMergeResult } from './merged.ts';
 import { ensurePull, closePull, type EnsurePullResult } from './pr.ts';
 import { pushCommit } from './push.ts';
 import { postVerifyStatus, type StatusResult } from './status.ts';
@@ -431,11 +432,18 @@ async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishO
   const ready = apiFor(deps, repo);
   if ('paused' in ready) return { kind: 'paused', cause: ready.paused };
 
-  const run = findRun(deps.db, subject.run.id) ?? subject.run;
   const pr = live.pr;
   const task = live.task;
   if (pr.number === null) return { kind: 'skipped', cause: 'the pull request has no number yet' };
 
+  // What the run would land goes on the branch before anything is said about it: the owner reads,
+  // and a merge names, the commit the run published rather than the head it was built from
+  // (FR-601.2). A push that did not land is reported and tried again on the next cycle, and the
+  // verdict it belongs to is already written.
+  const merged = await publishMergeResult(deps, pr, task, findRun(deps.db, subject.run.id) ?? subject.run);
+  if (merged.kind === 'failed') return { kind: 'push-failed', cause: merged.cause };
+
+  const run = findRun(deps.db, subject.run.id) ?? subject.run;
   const scope = { task_id: task.id, pr_id: pr.id };
   const outcome = run.outcome ?? pr.state;
   const section = novaSection({
@@ -584,7 +592,10 @@ const PENDING_PUBLISH = `SELECT p.id AS id, p.repo_id AS repo_id, p.number AS nu
           AND t.state NOT IN ('PROPOSED', 'READY', 'IN_PROGRESS', 'CANCELLED')
           AND (p.number IS NULL
                OR NOT EXISTS (SELECT 1 FROM statuses s
-                               WHERE s.repo_id = p.repo_id AND s.sha = p.head_sha AND s.outcome = 'posted'))`;
+                               WHERE s.repo_id = p.repo_id AND s.sha = p.head_sha AND s.outcome = 'posted')
+               OR EXISTS (SELECT 1 FROM runs r
+                           WHERE r.pr_id = p.id AND r.state = 'done' AND r.published IS NULL
+                             AND r.outcome IN ('verified', 'review')))`;
 
 /**
  * Runs one step of publishing a pull request while no other step of it runs.

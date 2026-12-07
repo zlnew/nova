@@ -519,3 +519,112 @@ export async function pushCommit(request: PushRequest): Promise<PushOutcome> {
   settle(request.db, id, 'failed');
   return { kind: 'failed', cause: `the push of ${commit} to ${branch} was refused: ${forced.cause}` };
 }
+
+/** What a push that may only move a branch forward came to. */
+export type FastForwardOutcome =
+  /** The branch was moved to the commit. */
+  | { readonly kind: 'pushed'; readonly tip: string }
+  /** The branch already held the commit, so nothing was sent. */
+  | { readonly kind: 'already'; readonly tip: string }
+  | { readonly kind: 'failed'; readonly cause: string };
+
+export interface FastForwardRequest extends PushDeps {
+  readonly db: DatabaseSync;
+  readonly clone: string;
+  readonly localPath: string;
+  readonly repoId: string;
+  readonly branch: string;
+  /** The commit to put on the branch. */
+  readonly commit: string;
+  /** The commit the branch has to hold first: the head the run judged. */
+  readonly expected: string;
+  readonly now: Date;
+  readonly taskId?: string | null | undefined;
+  readonly decisions?: DecisionEnv | undefined;
+}
+
+/**
+ * Puts one commit on a branch it fast-forwards, and refuses anything else.
+ *
+ * This is the push of a merge result, and it is deliberately narrower than pushing a submission:
+ * the branch has to hold the exact commit the run verified, the commit has to descend from it, and
+ * nothing here ever asks git to force. A branch some other commit reached — somebody else's work,
+ * or a second task's — is reported and left alone, so no verdict of Nova's can stand in front of
+ * work nobody judged (FR-601.2). The branches no task may touch, the default one and the ones the
+ * approved config protects, are refused here as well.
+ *
+ * A branch that already holds the commit is not pushed again: the step is retried after a restart,
+ * and a merge result sent twice would be a second attempt recorded for a push that happened once.
+ */
+export async function pushFastForward(request: FastForwardRequest): Promise<FastForwardOutcome> {
+  const branch = branchOf(request.branch);
+  const commit = commitId(request.commit);
+  const expected = commitId(request.expected);
+
+  // The clone is this repo's own copy, and its `origin` is the repo the work belongs in.
+  const registered = request.db.prepare('SELECT gh_owner, gh_name, remote_url FROM repos WHERE id = ?').get(request.repoId) as
+    | Record<string, unknown>
+    | undefined;
+  if (registered === undefined) {
+    return { kind: 'failed', cause: `the repo ${request.repoId} is not registered, so nothing was pushed` };
+  }
+  const wanted = `${String(registered['gh_owner']).toLowerCase()}/${String(registered['gh_name']).toLowerCase()}`;
+  const origin = await originUrl(request);
+  if (!origin.ok) return { kind: 'failed', cause: origin.cause };
+  const sameRemote = origin.url.trim() === String(registered['remote_url']).trim();
+  const reached = githubRepoOf(origin.url);
+  if (!sameRemote && reached !== wanted) {
+    return {
+      kind: 'failed',
+      cause: `the clone of ${wanted} reaches ${reached ?? 'a remote that is not a GitHub repository'}, which is not that repo, so nothing was pushed`,
+    };
+  }
+
+  const remote = await remoteRefs({ ...request, branch });
+  if (!remote.ok) return { kind: 'failed', cause: remote.cause };
+
+  const binds = request.decisions === undefined ? undefined : approvedConfig(request.db, request.decisions, request.repoId);
+  const taken = branchTaken(request.db, {
+    repoId: request.repoId,
+    branch,
+    defaultBranch: remote.defaultBranch,
+    ...(binds === undefined ? {} : { config: binds.config }),
+  });
+  if (taken !== null) {
+    return { kind: 'failed', cause: `the push of ${commit} to ${branch} was refused: ${branch} ${taken.cause}, so nothing was pushed` };
+  }
+
+  const tip = remote.tip;
+  if (tip === commit) {
+    // An attempt a restart cut short is settled by what the branch holds: the push happened.
+    request.db
+      .prepare("UPDATE pushes SET state = 'done' WHERE repo_id = ? AND branch = ? AND sha = ? AND state = 'intent'")
+      .run(request.repoId, branch, commit);
+    return { kind: 'already', tip };
+  }
+  if (tip !== expected) {
+    return {
+      kind: 'failed',
+      cause: `the push of ${commit} to ${branch} was refused: the branch holds ${tip ?? 'no commit'}, not the head ${expected} the run judged, so nothing was pushed`,
+    };
+  }
+
+  const forward = await tipIsAncestor(request, branch, expected, commit);
+  if (!forward.ok) return { kind: 'failed', cause: forward.cause };
+  if (!forward.answer) {
+    return {
+      kind: 'failed',
+      cause: `the push of ${commit} to ${branch} was refused: ${expected} is not an ancestor of it, so it is not a fast-forward and nothing was pushed`,
+    };
+  }
+
+  const id = ulid(request.now.getTime());
+  record(request.db, { id, repoId: request.repoId, branch, commit, created: false, now: request.now });
+  const pushed = await push({ ...request, branch, commit, lease: null });
+  if (!pushed.ok) {
+    settle(request.db, id, 'failed');
+    return { kind: 'failed', cause: `the push of ${commit} to ${branch} was refused: ${pushed.cause}` };
+  }
+  settle(request.db, id, 'done');
+  return { kind: 'pushed', tip: commit };
+}
