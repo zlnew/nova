@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict';
+import type { DatabaseSync } from 'node:sqlite';
+import { commitDecision, prepareDecision, type PreparedChallenge } from '../../src/decisions/challenge.ts';
+import { createDecisionKinds, type DecisionKinds } from '../../src/decisions/kinds.ts';
+import type { MergeEntry } from '../../src/merge/queue.ts';
+import { targetPauseKind, targetResumeKind } from '../../src/registry/decision.ts';
+import type { FakeRequest } from '../fake/github.ts';
+import { publishBox, type PublishBox, type SubmittedWork } from '../publish/helpers.ts';
+import { disclosed, prRow, settledRun } from '../stale/helpers.ts';
+
+/** The commit check and profiles a merging box approves, with the rule below added. */
+const MERGING = {
+  checks: { unit: { run: 'test -f src/ok.txt', timeout_seconds: 60, proves: 'the work adds its file', report: 'none' } },
+  profiles: {
+    standard: { checks: ['unit'], owner_review: false, allowed_paths: ['**'] },
+    narrow: { checks: [], owner_review: false, allowed_paths: ['src/**'] },
+    open: { checks: [], owner_review: false, allowed_paths: ['**'] },
+  },
+};
+
+/**
+ * A repo whose approved rule hands merges into `main` to whoever the test names.
+ *
+ * The method matters: a rule that names Nova must also name how it merges, so the merge call the
+ * queue makes is the one the owner wrote down.
+ */
+export async function mergingBox(
+  options: { readonly merger?: 'nova' | 'owner'; readonly method?: 'merge' | 'squash' | 'rebase' | null } = {},
+): Promise<PublishBox> {
+  const box = await publishBox();
+  const merger = options.merger ?? 'nova';
+  const method = options.method === undefined ? 'squash' : options.method;
+  box.box.approveConfig({
+    ...MERGING,
+    rules: [
+      {
+        source: ['feature/*'],
+        target: ['main'],
+        merger,
+        profile: 'standard',
+        ...(merger === 'nova' && method !== null ? { method } : {}),
+      },
+    ],
+  });
+  box.trust('main', 'L1');
+  return box;
+}
+
+/** One change submitted, opened, run and disclosed: a pull request whose verdict is verified. */
+export async function verifiedWork(box: PublishBox, expected = 'verified'): Promise<SubmittedWork> {
+  const work = await settledRun(box, expected);
+  await disclosed(box, work);
+  return work;
+}
+
+/** The decision kinds a pause and a resume are made through. */
+export function targetKinds(): DecisionKinds {
+  return createDecisionKinds([targetPauseKind, targetResumeKind]);
+}
+
+/** The environment a target decision reads the approved config through. */
+export function decisionEnvOf(box: PublishBox): { readonly blobs: PublishBox['blobs'] } {
+  return { blobs: box.blobs };
+}
+
+/** Prepares a target decision against the repo the box registered. */
+export function preparePause(box: PublishBox, kind: string, branch: string): PreparedChallenge {
+  return prepareDecision(
+    targetKinds(),
+    box.db,
+    { kind, subject: branch, input: { repo: box.box.repoId }, now: new Date(box.clock.now()) },
+    decisionEnvOf(box),
+  );
+}
+
+/** Commits a prepared target decision in the terminal route, as the owner's terminal does. */
+export function commitPause(box: PublishBox, prepared: PreparedChallenge) {
+  return commitDecision(
+    targetKinds(),
+    box.db,
+    { challenge_id: prepared.challenge_id, route: 'terminal', typed: prepared.digest, now: new Date(box.clock.now()) },
+    decisionEnvOf(box),
+  );
+}
+
+/** How many queue rows a test has written itself, so two in one millisecond stay distinct. */
+let queued = 0;
+
+/** Puts one verified pull request in its target's queue, as the cycle's enqueue step would. */
+export function queueEntry(box: PublishBox, work: SubmittedWork, target = 'main'): string {
+  const pr = prRow(box.db, work.task.id);
+  queued += 1;
+  const id = `01JQUEUE${String(box.clock.now())}${String(queued).padStart(4, '0')}`;
+  box.db
+    .prepare(
+      `INSERT INTO merge_queue (id, repo_id, target, pr_id, state, attempt, result_sha, reason, created_at)
+       VALUES (?, ?, ?, ?, 'waiting', 'none', NULL, NULL, ?)`,
+    )
+    .run(id, box.box.repoId, target, String(pr['id']), new Date(box.clock.now()).toISOString());
+  return id;
+}
+
+/** The queue rows of one box, oldest first. */
+export function queueRows(db: DatabaseSync): Array<Record<string, unknown>> {
+  return db.prepare('SELECT * FROM merge_queue ORDER BY created_at, rowid').all() as Array<Record<string, unknown>>;
+}
+
+/** Every merge call that reached the fake, whatever it answered. */
+export function mergeRequests(box: PublishBox): FakeRequest[] {
+  return box.fake.requests.filter((request) => request.method === 'PUT' && request.path.endsWith('/merge'));
+}
+
+/** The one entry a cycle wrote for a target, or a failure naming what it wrote instead. */
+export function entryOf(entries: readonly MergeEntry[], kind: MergeEntry['kind']): MergeEntry {
+  const found = entries.filter((entry) => entry.kind === kind);
+  assert.equal(found.length, 1, `expected one ${kind} entry, got ${JSON.stringify(entries)}`);
+  return found[0] as MergeEntry;
+}

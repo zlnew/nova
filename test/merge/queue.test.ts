@@ -1,0 +1,275 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { needsDecisions } from '../../src/decisions/needs.ts';
+import type { GitHubLimiter } from '../../src/publish/limiter.ts';
+import { runMergeQueue } from '../../src/merge/queue.ts';
+import { reverifyStalePullRequests } from '../../src/publish/reverify.ts';
+import { claimRun } from '../../src/runner/queue.ts';
+import { loadTask } from '../../src/tasks/store.ts';
+import type { PublishBox, SubmittedWork } from '../publish/helpers.ts';
+import { disclosed, foreignCommit, prRow, runRow, targetCommit } from '../stale/helpers.ts';
+import { decisionEnvOf, entryOf, mergeRequests, mergingBox, queueEntry, queueRows, verifiedWork } from './helpers.ts';
+
+/** The evidence row a gate keeps when a live waiver made the run pass: the failure is still there. */
+function recordFailingGate(box: PublishBox, runId: string, gate: string): void {
+  const at = new Date(box.clock.now()).toISOString();
+  box.db
+    .prepare(
+      `INSERT INTO evidence (id, run_id, gate, check_name, command, exit_code, result, findings_json, tests_blob, artifacts_json,
+                             started_at, ended_at, created_at)
+       VALUES (?, ?, ?, NULL, NULL, 1, 'FAIL', '[]', NULL, '[]', ?, ?, ?)`,
+    )
+    .run(`${runId}:${gate}:fail`, runId, gate, at, at, at);
+}
+
+/** The queue row of one pull request, as the store holds it. */
+function queueRowOf(box: PublishBox, work: SubmittedWork): Record<string, unknown> {
+  const pr = prRow(box.db, work.task.id);
+  const row = box.db.prepare('SELECT * FROM merge_queue WHERE pr_id = ?').get(String(pr['id'])) as
+    | Record<string, unknown>
+    | undefined;
+  assert.ok(row !== undefined, `no queue row for ${work.task.key}`);
+  return row;
+}
+
+/** The merged pull request the fake GitHub holds, when exactly one of them was merged. */
+function mergedPull(box: PublishBox) {
+  const merged = box.repo.pulls.filter((pull) => pull.merged);
+  assert.equal(merged.length, 1, `expected one merged pull request, got ${JSON.stringify(merged.map((pull) => pull.number))}`);
+  return merged[0] as (typeof merged)[number];
+}
+
+test('FR-606.1 a verified pull request whose rule names Nova is queued, and one is merged at a time per target', async () => {
+  const box = await mergingBox();
+  try {
+    const first = await verifiedWork(box);
+    const second = await verifiedWork(box);
+    assert.equal(queueRows(box.db).length, 0, 'nothing is queued before a cycle runs');
+
+    const entries = await runMergeQueue(box.deps());
+    assert.equal(entries.filter((entry) => entry.kind === 'queued').length, 2, JSON.stringify(entries));
+    assert.equal(entries.filter((entry) => entry.kind === 'merged').length, 1, JSON.stringify(entries));
+    assert.equal(mergeRequests(box).length, 1, 'one merge, though two pull requests were ready');
+
+    const rows = queueRows(box.db);
+    assert.equal(rows.length, 2);
+    const done = rows.filter((row) => row['state'] === 'done');
+    const waiting = rows.filter((row) => row['state'] === 'waiting');
+    assert.equal(done.length, 1);
+    assert.equal(waiting.length, 1, 'the second pull request keeps its place in line');
+
+    const pull = mergedPull(box);
+    assert.equal(pull.merge_method, 'squash', 'the method the rule names');
+    assert.equal(done[0]?.['attempt'], 'done');
+    assert.equal(done[0]?.['result_sha'], pull.merge_commit_sha, 'the commit GitHub made is recorded');
+    assert.equal(box.repo.branches.get('main'), pull.merge_commit_sha, 'and it is the target tip');
+    // The landing is recognised by its own step, so the task is still where the run left it.
+    assert.equal(loadTask(box.db, first.task.key).state, 'VERIFIED');
+
+    // The next cycle takes the entry that was behind it.
+    const again = await runMergeQueue(box.deps());
+    assert.equal(again.filter((entry) => entry.kind === 'merged').length, 1, JSON.stringify(again));
+    assert.equal(mergeRequests(box).length, 2);
+    assert.equal(queueRows(box.db).filter((row) => row['state'] === 'done').length, 2);
+    assert.equal(loadTask(box.db, second.task.key).state, 'VERIFIED');
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-606.2 a target that moved under a queued merge is verified again before it is merged', async () => {
+  const box = await mergingBox();
+  try {
+    const work = await verifiedWork(box);
+    queueEntry(box, work);
+
+    // The target moves after the verdict named it: the evidence describes an older tip.
+    targetCommit(box);
+    const held = await runMergeQueue(box.deps());
+    assert.equal(mergeRequests(box).length, 0, 'nothing is merged on evidence that moved');
+    assert.match(entryOf(held, 'waiting').cause, /the evidence is stale: the target moved/);
+    assert.equal(queueRows(box.db)[0]?.['state'], 'waiting', 'the entry keeps its place');
+
+    const requeued = await reverifyStalePullRequests(box.deps());
+    assert.equal(requeued.length, 1);
+    assert.equal(requeued[0]?.requeued, true, 'the change is judged again before any merge');
+
+    const next = claimRun(box.db, { env: box.box.env, now: new Date(box.clock.now()) });
+    assert.ok(next !== null, 'a run is waiting for the moved target');
+    const again = await box.verify(next);
+    assert.equal(again.finished.kind === 'done' ? again.finished.outcome : again.finished.kind, 'verified');
+    await disclosed(box, { ...work, claimed: next });
+
+    const before = runRow(box.db, work.claimed.run.id).published;
+    const after = runRow(box.db, next.run.id).published;
+    assert.notEqual(after, before, 'the new run published the merge of the moved target');
+
+    const merged = await runMergeQueue(box.deps());
+    assert.equal(entryOf(merged, 'merged').sha, mergedPull(box).merge_commit_sha);
+    assert.equal(queueRowOf(box, work)['result_sha'], mergedPull(box).merge_commit_sha);
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-606.3 a head that moved under a queued merge is refused by the head the merge names, not merged', async () => {
+  const box = await mergingBox();
+  try {
+    const work = await verifiedWork(box);
+    queueEntry(box, work);
+
+    // Somebody pushes onto the branch itself: the verified head is no longer what the branch holds,
+    // and the merge call names the head it verified, so GitHub refuses it.
+    foreignCommit(box, work.task.source);
+    const entries = await runMergeQueue(box.deps());
+    assert.equal(box.repo.pulls.every((pull) => !pull.merged), true, 'the head nobody verified is not merged');
+    const refused = entryOf(entries, 'refused');
+    assert.match(refused.cause, /409/);
+    assert.match(refused.cause, /Head branch was modified/);
+    const row = queueRowOf(box, work);
+    assert.equal(row['state'], 'failed');
+    assert.match(String(row['reason']), /409/);
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-606.3 a merge GitHub refuses is recorded with its reason and listed under needs your decision', async () => {
+  const box = await mergingBox();
+  try {
+    const work = await verifiedWork(box);
+    // A check nobody posts: GitHub refuses the merge with 405 and its own message.
+    box.repo.protect('main', { required_contexts: ['ci/build'], strict: false, enforce_admins: true });
+
+    const entries = await runMergeQueue(box.deps());
+    const refused = entryOf(entries, 'refused');
+    assert.match(refused.cause, /405/);
+    assert.match(refused.cause, /ci\/build/);
+
+    const row = queueRowOf(box, work);
+    assert.equal(row['state'], 'failed');
+    assert.equal(row['attempt'], 'done');
+    assert.match(String(row['reason']), /GitHub answered 405/);
+    assert.equal(box.repo.pulls.every((pull) => !pull.merged), true, 'no merge was made');
+
+    const needed = needsDecisions(box.db, decisionEnvOf(box)).filter((item) => item.kind === 'merge.refused');
+    assert.equal(needed.length, 1, JSON.stringify(needsDecisions(box.db, decisionEnvOf(box))));
+    assert.equal(needed[0]?.pr, `https://github.com/acme/app/pull/${String(box.repo.pulls[0]?.number)}`);
+    assert.match(needed[0]?.cause ?? '', /GitHub refused Nova's merge into main/);
+    assert.match(needed[0]?.cause ?? '', /ci\/build/);
+
+    // A refusal is not retried: the owner decides what happens to the pull request now.
+    await runMergeQueue(box.deps());
+    assert.equal(mergeRequests(box).length, 1);
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-606.1 only a verified pull request is merged: one waiting on the owner, or cancelled, is not', async () => {
+  const box = await mergingBox();
+  try {
+    const work = await verifiedWork(box);
+    queueEntry(box, work);
+
+    // A change the owner has been asked to look at is not one a merge may act on.
+    box.db.prepare("UPDATE tasks SET state = 'REVIEW'").run();
+    const waiting = await runMergeQueue(box.deps());
+    assert.equal(mergeRequests(box).length, 0);
+    assert.match(entryOf(waiting, 'waiting').cause, /REVIEW/);
+
+    // A cancelled task's pull request is never merged, and leaves the queue for good.
+    box.db.prepare("UPDATE tasks SET state = 'CANCELLED'").run();
+    const dropped = await runMergeQueue(box.deps());
+    assert.equal(mergeRequests(box).length, 0);
+    assert.match(entryOf(dropped, 'dropped').cause, /CANCELLED/);
+    assert.equal(queueRows(box.db).length, 0);
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-606.1 a gate a waiver held up blocks the merge once nothing covers it any more', async () => {
+  const box = await mergingBox();
+  try {
+    const work = await verifiedWork(box);
+    // The row a waived gate keeps: the run verified while the waiver was live, and the failure is
+    // still in the evidence once it expires and nothing covers the gate any more.
+    recordFailingGate(box, work.claimed.run.id, 'test-integrity');
+    queueEntry(box, work);
+
+    const held = await runMergeQueue(box.deps());
+    assert.equal(mergeRequests(box).length, 0, 'a gate a waiver no longer covers is a failing gate again');
+    assert.match(entryOf(held, 'waiting').cause, /a waiver no longer covers test-integrity/);
+    assert.equal(queueRows(box.db)[0]?.['state'], 'waiting');
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-606.3 the merge is a content-creating call, so it takes its turn from the process limiter', async () => {
+  const box = await mergingBox();
+  try {
+    await verifiedWork(box);
+    const turns: string[] = [];
+    const given = box.limiter;
+    const counting: GitHubLimiter = {
+      beforeCreate: (signal, deadlineAt) => {
+        turns.push('write');
+        return given.beforeCreate(signal, deadlineAt);
+      },
+      noteCreated: () => given.noteCreated(),
+      noteResponse: (status, retryAfter) => given.noteResponse(status, retryAfter),
+    };
+
+    const merged = await runMergeQueue(box.deps({ limiter: counting }));
+    assert.equal(entryOf(merged, 'merged') !== undefined, true);
+    assert.deepEqual(turns, ['write'], 'the merge waited for the budget every write pays');
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-701.3 a merge call a restart found in flight is settled by reading the pull request, never sent twice', async () => {
+  const box = await mergingBox();
+  try {
+    const work = await verifiedWork(box);
+    const id = queueEntry(box, work);
+    const pull = box.repo.pulls[0];
+    assert.ok(pull !== undefined);
+    // The service died between the call and its answer, and GitHub had merged.
+    box.repo.merge(pull, 'squash');
+    box.db.prepare("UPDATE merge_queue SET state = 'merging', attempt = 'calling' WHERE id = ?").run(id);
+
+    const entries = await runMergeQueue(box.deps());
+    assert.equal(mergeRequests(box).length, 0, 'the call is not sent again');
+    const reconciled = entryOf(entries, 'reconciled');
+    assert.equal(reconciled.sha, pull.merge_commit_sha);
+    const row = queueRows(box.db)[0];
+    assert.equal(row?.['state'], 'done');
+    assert.equal(row?.['result_sha'], pull.merge_commit_sha);
+
+    // And a cycle after that has nothing left to merge.
+    await runMergeQueue(box.deps());
+    assert.equal(mergeRequests(box).length, 0);
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-701.3 a merge call that did not land goes back in line and is merged once', async () => {
+  const box = await mergingBox();
+  try {
+    const work = await verifiedWork(box);
+    const id = queueEntry(box, work);
+    box.db.prepare("UPDATE merge_queue SET state = 'merging', attempt = 'calling' WHERE id = ?").run(id);
+
+    const entries = await runMergeQueue(box.deps());
+    assert.equal(entryOf(entries, 'reconciled').cause, 'the merge call did not land; the entry waits again');
+    assert.equal(mergeRequests(box).length, 1, 'nothing was merged before the call, so it is merged now');
+    assert.equal(queueRows(box.db)[0]?.['state'], 'done');
+    assert.equal(box.repo.pulls.filter((pull) => pull.merged).length, 1);
+  } finally {
+    await box.close();
+  }
+});
