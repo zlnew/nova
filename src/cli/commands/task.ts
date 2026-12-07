@@ -4,8 +4,10 @@
  * `create` names what the task is for, the branch it comes from and the branch it merges into,
  * and the service refuses it if anything it names is not there: an unknown project, repo or
  * requirement id, a target branch the remote does not have, or an allowed path the profile its
- * rule names does not allow. `list` and `show` answer what the tasks are and how each one got
- * there. `claim`, `context`, `note` and `release` are the agent's side of a lease: the claim
+ * rule names does not allow. `--create-target` is how a task asks for a target the remote does
+ * not have yet, and then Nova makes it from the default branch before the task is written.
+ * `list` and `show` answer what the tasks are and how each one got there. `claim`, `context`,
+ * `note` and `release` are the agent's side of a lease: the claim
  * prints the lease and the package, and every later call has to name that lease. `approve`,
  * `review`, `cancel` and `unblock` are owner decisions, so they print what they decide in the
  * terminal and read the digest back; a JSON envelope has no way to carry that.
@@ -102,7 +104,7 @@ export const taskModule: CommandModule = {
       command: 'task.create',
       summary: 'Create a task: requirements or a maintenance reason, a source and a target branch',
       usage:
-        'nova task create --objective <text> (--req <id>… | --maintenance <reason>) --source <branch> --target <branch> [--depends-on <key>…] [--allow <glob>…]',
+        'nova task create --objective <text> (--req <id>… | --maintenance <reason>) --source <branch> --target <branch> [--create-target] [--depends-on <key>…] [--allow <glob>…]',
       positionals: [],
       flags: [
         { name: 'objective', kind: 'string', placeholder: '<text>', description: 'What the task is for, in one line' },
@@ -110,6 +112,11 @@ export const taskModule: CommandModule = {
         { name: 'maintenance', kind: 'string', placeholder: '<reason>', description: 'Why a task with no requirement exists' },
         { name: 'source', kind: 'string', placeholder: '<branch>', description: 'The branch the work is on' },
         { name: 'target', kind: 'string', placeholder: '<branch>', description: 'The branch it merges into' },
+        {
+          name: 'create-target',
+          kind: 'boolean',
+          description: 'Make the target branch on the remote from its default branch when it does not exist',
+        },
         { name: 'depends-on', kind: 'string', placeholder: '<key>', repeatable: true, description: 'A task that must complete first' },
         { name: 'allow', kind: 'string', placeholder: '<glob>', repeatable: true, description: 'A repo-relative path the task may touch' },
       ],
@@ -128,6 +135,7 @@ export const taskModule: CommandModule = {
             maintenance_reason: context.args.get('maintenance'),
             source: requireFlag(context.args, 'source', context.command),
             target: requireFlag(context.args, 'target', context.command),
+            create_target: context.args.has('create-target'),
             depends_on: splitList(context.args.getAll('depends-on')),
             allowed_paths: splitList(context.args.getAll('allow')),
           },

@@ -4,9 +4,10 @@
  * A task names a repo (and so its project), an objective, requirement ids or a maintenance
  * reason, a source branch, a target branch, and optionally the tasks it depends on and the
  * paths it may touch. Everything is checked before the row exists: an unknown project, repo or
- * requirement id, a source branch no task may work on, a target branch the remote does not have,
- * and an allowed path outside the profile the repo's own rule names are all refused with the field
- * named, so a task that is written is one that can later run.
+ * requirement id, a source branch no task may work on, a target branch the remote does not have
+ * and the task did not ask to be made, and an allowed path outside the profile the repo's own
+ * rule names are all refused with the field named, so a task that is written is one that can
+ * later run.
  *
  * A task starts PROPOSED and moves to READY by itself when it cites only approved requirement
  * ids and every dependency has completed; a maintenance reason waits for the owner's approval.
@@ -18,6 +19,12 @@
  * clone's own credentials, so a task records what the remote held when it was created. That
  * read also names the branch the remote's own HEAD reads from, which is one of the branches a
  * task may not work on.
+ *
+ * A task may ask for a target the remote does not have yet, and then Nova makes that branch,
+ * from the default branch's tip, as the last thing before the row is written: every other
+ * answer has been given by then, so a refused task leaves no branch behind. The branch is made
+ * by the push a task's own commits travel through, which records it as Nova's, and nothing is
+ * forced: a branch that appeared between the read and the push is left as it is and used.
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
@@ -27,6 +34,8 @@ import { NOT_FOUND, isNovaError, refusedError, usageError } from '../core/errors
 import type { DecisionEnv } from '../decisions/kinds.ts';
 import { firstLine, runCommand } from '../process/command.ts';
 import { GIT_NO_PROMPT_ARGS, remoteGitEnv } from '../github/access.ts';
+import { pushCommit, remoteBranchTip } from '../publish/push.ts';
+import { GIT_HARDENED_ARGS, GIT_NO_SUBSTITUTES, gitCause } from '../runner/git.ts';
 import { resolveRepo } from '../registry/store.ts';
 import type { ProjectRow, RepoRow } from '../registry/types.ts';
 import { approvedRequirementIds } from '../specs/approved.ts';
@@ -55,6 +64,8 @@ export interface CreateTaskInput {
   readonly maintenance_reason?: string | undefined;
   readonly source: string;
   readonly target: string;
+  /** True when the task asks for its target branch to be made on the remote if it is absent. */
+  readonly create_target?: boolean | undefined;
   readonly depends_on?: readonly string[] | undefined;
   readonly allowed_paths?: readonly string[] | undefined;
   /** `owner` or `agent:<label>`, as every event records it. */
@@ -136,8 +147,9 @@ export function branchProblem(name: string): string | null {
 /**
  * A branch name as the client wrote it, or a refusal naming the field.
  *
- * The source branch may not exist on the remote yet; the target must (checked against the
- * remote below), but neither has to be a name git could not make a branch of.
+ * The source branch may not exist on the remote yet; the target must, unless the task asks for
+ * it to be made (checked against the remote below), but neither has to be a name git could not
+ * make a branch of.
  */
 function branchName(value: string, field: 'source' | 'target'): string {
   const name = text(value, field);
@@ -263,6 +275,93 @@ function refuseTakenSource(
     defaultBranch: check.defaultBranch ?? null,
   });
   if (source !== null) throw refusedError(`--source ${check.source} ${source.cause}.`, source.hint);
+}
+
+/** A branch the remote did not have, which the task asked to be made, and the commit it starts at. */
+interface TargetCreation {
+  readonly db: DatabaseSync;
+  readonly repo: RepoRow;
+  readonly target: string;
+  /** The default branch, whose tip the new branch is made at. */
+  readonly defaultBranch: string;
+  readonly base: string;
+  readonly now: Date;
+  readonly env: DecisionEnv;
+  readonly git: GitCall;
+}
+
+/**
+ * Reads the default branch into the clone, so the commit its tip names is here to be pushed.
+ *
+ * The clone the create runs from is the owner's working copy, and it may be behind the remote
+ * by the time the branch is made; a fetch of that one branch is what puts the commit the
+ * remote holds in it, through the clone's own credentials, without touching anything else.
+ */
+async function fetchDefaultBranch(creation: TargetCreation): Promise<void> {
+  const { repo, target, defaultBranch: branch, git } = creation;
+  const name = `${repo.gh_owner}/${repo.gh_name}`;
+  const env = await remoteGitEnv(repo.local_path, git);
+  const result = await runCommand(
+    'git',
+    [...GIT_HARDENED_ARGS, '-C', repo.local_path, 'fetch', '--quiet', '--no-tags', 'origin', `refs/heads/${branch}`],
+    {
+      env: { ...env, ...GIT_NO_SUBSTITUTES },
+      timeoutMs: git.timeoutMs ?? 20_000,
+      ...(git.signal === undefined ? {} : { signal: git.signal }),
+    },
+  );
+  if (result.failure !== null || result.code !== 0) {
+    const cause = result.failure ?? gitCause(result);
+    throw refusedError(
+      `--target ${target} is not a branch on the remote of ${name}, and it could not be created: the default branch ${branch} could not be read: ${cause}.`,
+      'Nothing was written. Check that the clone can reach its origin with the credentials it already has, then try again.',
+    );
+  }
+}
+
+/**
+ * Makes the task's target branch on the remote, from the default branch's tip.
+ *
+ * The branch is made by the push a task's own commits travel through, so the row it leaves
+ * says Nova created this branch: a later push to it is not somebody else's work, and the same
+ * credentials that push a task's commits are the ones asked here. Nothing is forced and
+ * nothing is overwritten — a branch that appeared between the read a create makes and this
+ * push is used as it is. A push that fails refuses the create, naming what git said, because a
+ * task whose target does not exist is one that could never merge.
+ */
+async function createTargetBranch(creation: TargetCreation): Promise<void> {
+  const name = `${creation.repo.gh_owner}/${creation.repo.gh_name}`;
+  await fetchDefaultBranch(creation);
+  const pushed = await pushCommit({
+    db: creation.db,
+    clone: creation.repo.local_path,
+    localPath: creation.repo.local_path,
+    repoId: creation.repo.id,
+    branch: creation.target,
+    commit: creation.base,
+    now: creation.now,
+    decisions: creation.env,
+    env: creation.git.env,
+    ...(creation.git.timeoutMs === undefined ? {} : { timeoutMs: creation.git.timeoutMs }),
+    ...(creation.git.signal === undefined ? {} : { signal: creation.git.signal }),
+  });
+  if (pushed.kind === 'pushed') return;
+
+  // The push may have been refused because the branch is there after all: somebody made it
+  // between the read and the push, and their branch is theirs, so the task uses it.
+  const now = await remoteBranchTip({
+    clone: creation.repo.local_path,
+    localPath: creation.repo.local_path,
+    branch: creation.target,
+    env: creation.git.env,
+    ...(creation.git.timeoutMs === undefined ? {} : { timeoutMs: creation.git.timeoutMs }),
+    ...(creation.git.signal === undefined ? {} : { signal: creation.git.signal }),
+  });
+  if (now.ok && now.tip !== null) return;
+  throw refusedError(
+    `--target ${creation.target} is not a branch on the remote of ${name}, and it could not be created: ${pushed.cause}.`,
+    'Nothing was written. Check that the clone may create branches on the remote, then try again.',
+  );
 }
 
 /** The repo and project the task hangs from, with the field named when either is unknown. */
@@ -440,15 +539,32 @@ export async function createTask(db: DatabaseSync, input: CreateTaskInput): Prom
   // The read that reaches the remote is the only wait before the write; a caller that has
   // given up by now must not see a task appear afterwards.
   assertBeforeDeadline(input.deadline);
-  if (!heads.heads.has(target)) {
+  const missingTarget = !heads.heads.has(target);
+  if (missingTarget && input.create_target !== true) {
     throw refusedError(
       `--target ${target} is not a branch on the remote of ${repo.gh_owner}/${repo.gh_name}.`,
       'Push the branch the task merges into, or name one the remote already has.',
     );
   }
-  const sourceBase = heads.heads.get(source) ?? null;
 
   const dependencies = dependenciesOf(db, dependencyKeys);
+
+  // The branch is made only once every other answer is given, so a task that is refused for
+  // any reason leaves no branch behind.
+  if (missingTarget) {
+    const defaultBranch = heads.defaultBranch;
+    const base = defaultBranch === null ? undefined : heads.heads.get(defaultBranch);
+    if (defaultBranch === null || base === undefined) {
+      throw refusedError(
+        `--target ${target} is not a branch on the remote of ${repo.gh_owner}/${repo.gh_name}, and it cannot be created: the remote names no default branch to create it from.`,
+        'Push the branch the task merges into, or name one the remote already has.',
+      );
+    }
+    assertBeforeDeadline(input.deadline);
+    await createTargetBranch({ db, repo, target, defaultBranch, base, now, env: input.env, git: input.git });
+  }
+
+  const sourceBase = heads.heads.get(source) ?? null;
 
   return withTx(db, (tx) => {
     assertBeforeDeadline(input.deadline);

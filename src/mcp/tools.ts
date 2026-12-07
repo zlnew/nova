@@ -23,7 +23,7 @@ import {
 
 /** One property of a tool input schema. */
 export interface ToolProperty {
-  readonly type: 'string' | 'array';
+  readonly type: 'string' | 'array' | 'boolean';
   readonly description: string;
   readonly items?: { readonly type: 'string' };
   readonly maxLength?: number;
@@ -65,6 +65,8 @@ const STRINGS = (description: string, maxItems: number, maxLength?: number): Too
   maxLength === undefined
     ? { type: 'array', description, items: { type: 'string' }, maxItems }
     : { type: 'array', description, items: { type: 'string' }, maxItems, maxLength };
+
+const BOOLEAN = (description: string): ToolProperty => ({ type: 'boolean', description });
 
 /** One task as the ready list offers it: enough to choose, no more. */
 function offerOf(data: unknown): unknown {
@@ -238,7 +240,7 @@ export const TOOLS: readonly McpTool[] = [
   {
     name: 'nova_propose',
     description:
-      'Propose a task for a repo: an objective, the requirement ids it serves or a maintenance reason, and the source and target branches. It starts PROPOSED or READY, never in progress.',
+      'Propose a task for a repo: an objective, the requirement ids it serves or a maintenance reason, and the source and target branches. It starts PROPOSED or READY, never in progress. Set create_target when the target branch does not exist yet, and Nova creates it from the default branch.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -248,6 +250,9 @@ export const TOOLS: readonly McpTool[] = [
         maintenance_reason: STRING('Why a task with no requirement exists', MAX_OBJECTIVE_CHARS),
         source: STRING('The branch the work is on', MAX_BRANCH_CHARS),
         target: STRING('The branch it merges into', MAX_BRANCH_CHARS),
+        create_target: BOOLEAN(
+          'True to create the target branch on the remote from its default branch when it does not exist',
+        ),
         depends_on: STRINGS('Task keys that must complete first', MAX_LIST_ITEMS, MAX_TASK_KEY),
         allowed_paths: STRINGS('Repo-relative path globs the task may touch', MAX_ALLOWED_PATHS, MAX_GLOB_CHARS),
       },
@@ -264,6 +269,7 @@ export const TOOLS: readonly McpTool[] = [
         maintenance_reason: args.optionalString('maintenance_reason', MAX_OBJECTIVE_CHARS),
         source: args.requiredString('source', MAX_BRANCH_CHARS),
         target: args.requiredString('target', MAX_BRANCH_CHARS),
+        create_target: args.optionalBoolean('create_target'),
         depends_on: args.optionalList('depends_on', MAX_LIST_ITEMS, MAX_TASK_KEY),
         allowed_paths: args.optionalList('allowed_paths', MAX_ALLOWED_PATHS, MAX_GLOB_CHARS),
       },

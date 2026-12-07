@@ -123,6 +123,14 @@ export class ToolArgs {
     return value;
   }
 
+  /** An optional flag; absent, `null` and `false` all mean the field is not asked for. */
+  optionalBoolean(name: string): boolean | undefined {
+    const value = this.raw[name];
+    if (value === undefined || value === null) return undefined;
+    if (typeof value !== 'boolean') throw invalid(this.tool, name, 'true or false');
+    return value;
+  }
+
   /**
    * An optional list of strings: an array, checked entry by entry and then by length.
    *
