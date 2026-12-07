@@ -1,13 +1,18 @@
 /**
  * The poll cycle: what moved on a watched branch, and what every open pull request holds.
  *
- * One cycle per repository does two things. It compares the watched branches with the tips the
- * remote reports and records what moved without Nova behind it (FR-609.1, FR-609.2, FR-609.4),
- * which costs one `git ls-remote` and one fetch and no API budget at all. Then it reads every
- * open managed pull request and the statuses of its head with `If-None-Match`, so a cycle in
- * which nothing changed costs nothing against GitHub's primary limit (NFR-09.1, NFR-09.3) — the
- * answers a 304 carries are the ones the store already holds. The reads decide nothing themselves
- * and are not here: they are one step of their own, and this cycle runs both.
+ * One cycle per repository does two things. It reads every open managed pull request and the
+ * statuses of its head with `If-None-Match`, so a cycle in which nothing changed costs nothing
+ * against GitHub's primary limit (NFR-09.1, NFR-09.3) — the answers a 304 carries are the ones the
+ * store already holds. Then it compares the watched branches with the tips the remote reports and
+ * records what moved without Nova behind it (FR-609.1, FR-609.2, FR-609.4), which costs one
+ * `git ls-remote` and one fetch and no API budget at all.
+ *
+ * The reads come first because what a read says about a merge is the answer to the branch
+ * comparison: a landing is accounted work on its target, and a cycle that walked the branches
+ * before reading the pull requests would report the target's own merge as somebody else's push.
+ * What the reads decide is the landing work's, handed over as an observer; what the walk decides
+ * is here.
  *
  * A tip Nova pushed is Nova's own work; a clean update of a pull request's source from its target
  * changes what the pull request holds without changing what the owner is judging, so it is not
@@ -33,21 +38,37 @@ import { testPatternTable } from '../runner/integrity.ts';
 import { withTx } from '../store/db.ts';
 import { branchReader, fetchHeads, remoteHeadsOf, type CommitLine, type PollRepoGit } from './git.ts';
 import { recordOutsideWork, requirementsTouchedBy, type OutsideInput } from './outside.ts';
-import { readOpenPullRequests, type PullRead } from './reads.ts';
+import { readOpenPullRequests, type PullObserver, type PullRead } from './reads.ts';
 import { reposOf, type PollRepo } from './repos.ts';
 import { watchList, type Watch } from './watched.ts';
 
-/** The landing recognition the merge and landing work owns; the watch only asks it. */
+/** The landing recognition the landing work owns; the watch only asks it. */
 export interface LandingSeam {
   /**
-   * True when the move from `from` to `to` on this branch is a managed pull request landing,
-   * in one of the three merge methods (FR-608). A landing is accounted work, never outside work.
+   * True when this commit on this branch is what a managed pull request's landing put there, in
+   * one of the three merge methods (FR-608). A landing is accounted work, never outside work.
    */
-  isLanding(branch: string, from: string, to: string): boolean;
+  isLanding(repoId: string, branch: string, sha: string): boolean;
 }
 
 /** No landing is recognised by this build: the watch sees every move as Nova's or as outside. */
 export const NO_LANDINGS: LandingSeam = { isLanding: () => false };
+
+/**
+ * What the cycle needs from the landing work: the watch's predicate, and what a read of a pull
+ * request is handed to.
+ *
+ * The observer is what keeps a 200 answer from being thrown away: a read that reports a merge or a
+ * close is consumed where it arrives, before the etag of that answer is stored, so a later 304 —
+ * in this cycle or after a restart — cannot be the reason nobody noticed (FR-608.1).
+ */
+export interface LandingWiring {
+  readonly seam: LandingSeam;
+  readonly observe: PullObserver | undefined;
+}
+
+/** No landing is recognised and no read is consumed: the watch on its own. */
+export const NO_LANDING_WIRING: LandingWiring = { seam: NO_LANDINGS, observe: undefined };
 
 /** One outside change the cycle found, as the log and the report read it. */
 export interface OutsideFound {
@@ -88,7 +109,7 @@ function configOf(deps: PublishDeps, repoId: string): Config | undefined {
 }
 
 /** The globs a profile's test patterns name, with the defaults for anything it does not. */
-function testPatternGlobs(config: Config | undefined): string[] {
+export function testPatternGlobs(config: Config | undefined): string[] {
   const globs = new Set<string>();
   const overrides: ReadonlyArray<Readonly<Record<string, unknown>>> =
     config === undefined ? [] : Object.values(config.profiles).map((profile) => profile.test_patterns);
@@ -117,7 +138,7 @@ function pushedByNova(db: DatabaseSync, repoId: string, branch: string, sha: str
 }
 
 /** The files each COMPLETED task on the repo landed, as the read of one cycle sees them. */
-async function landedFilesOf(
+export async function landedFilesOf(
   db: DatabaseSync,
   repoId: string,
   reader: ReturnType<typeof branchReader>,
@@ -229,6 +250,7 @@ async function walkRange(
   watch: Watch,
   tip: string,
   baseline: string,
+  landings: LandingSeam,
 ): Promise<RangeWalk> {
   const outside: string[] = [];
   const clean: Array<{ readonly previous: string; readonly head: string }> = [];
@@ -238,6 +260,12 @@ async function walkRange(
   for (let step = 0; step < MAX_WALK && sha !== null && sha !== baseline; step += 1) {
     const current = sha;
     if (pushedByNova(db, repoId, watch.branch, current)) {
+      boundary = current;
+      break;
+    }
+    if (landings.isLanding(repoId, watch.branch, current)) {
+      // A landing of a managed pull request: what it carries was judged by the run its verdict
+      // came from, and everything below it was compared before it, so the walk starts below it.
       boundary = current;
       break;
     }
@@ -436,10 +464,10 @@ async function watchRepo(
           kind: 'rewrite',
           ...found,
         };
-      } else if (landings.isLanding(watch.branch, watch.baseline, tip)) {
-        // A landing the merge and landing work recognises as its own.
+      } else if (landings.isLanding(repo.id, watch.branch, tip)) {
+        // A landing the landing work recognises as its own.
       } else {
-        const walk = await walkRange(deps.db, repo.id, reader, watch, tip, watch.baseline);
+        const walk = await walkRange(deps.db, repo.id, reader, watch, tip, watch.baseline, landings);
         for (const update of [...walk.clean].reverse()) {
           recordCleanUpdate(deps.db, repo.id, watch, update.head, update.previous, now);
         }
@@ -517,9 +545,13 @@ export async function pollWatchedBranches(
  * The branch half costs no API budget, so a repository whose GitHub access is paused still gets
  * its outside work recorded; the reads are skipped for it and reported as paused.
  */
-export async function pollCycle(given: PublishDeps, landings: LandingSeam = NO_LANDINGS): Promise<PollReport> {
-  const branches = await pollWatchedBranches(given, landings);
-  const reads = await readOpenPullRequests(given);
+export async function pollCycle(given: PublishDeps, landings: LandingWiring = NO_LANDING_WIRING): Promise<PollReport> {
+  // The reads come first, so a merge or a close is consumed before the branches are compared: a
+  // landing recognised here is then accounted work on the target rather than somebody else's push
+  // in the same cycle (FR-608, FR-609.1). The branch half costs no API budget, so a repository
+  // whose GitHub access is paused is still walked, whatever the reads answered.
+  const reads = await readOpenPullRequests(given, landings.observe);
+  const branches = await pollWatchedBranches(given, landings.seam);
   return {
     repos: branches.repos,
     outside: branches.outside,

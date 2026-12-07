@@ -46,6 +46,7 @@ import { createLimiter } from '../publish/limiter.ts';
 import { closeCancelledPullRequests, publishReviewOutcomes, resumePublishing, type PublishDeps } from '../publish/publish.ts';
 import { reverifyStalePullRequests } from '../publish/reverify.ts';
 import { pollCycle } from '../poller/cycle.ts';
+import { landingWiringOf } from '../landing/landing.ts';
 import { outsideOpHandlers } from '../poller/ops.ts';
 import { runMergeQueue } from '../merge/queue.ts';
 
@@ -521,7 +522,7 @@ async function pollWatched(
   if (signal.aborted || gate.busy) return;
   gate.busy = true;
   try {
-    const report = await pollCycle({ ...publish, signal, log, now });
+    const report = await pollCycle({ ...publish, signal, log, now }, landingWiringOf(publish));
     for (const entry of report.outside) {
       log.write({
         level: 'warn',

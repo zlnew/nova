@@ -14,13 +14,25 @@
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { githubPaused } from '../github/access.ts';
-import { createGitHubApi } from '../publish/client.ts';
+import { createGitHubApi, type PullPayload } from '../publish/client.ts';
 import { systemClock } from '../publish/limiter.ts';
 import { RETRY_DEADLINE_MS, type PublishDeps } from '../publish/publish.ts';
 import { reposOf, type PollRepo } from './repos.ts';
 
 /** What one conditional read of a pull request came to. */
 export type ReadOutcome = 'read' | 'not-modified' | 'paused' | 'failed';
+
+/**
+ * What a read of one pull request hands its answer to.
+ *
+ * The answer of a 200 is the only place a merge or a close is ever reported: a cycle that stored
+ * the etag of that answer without acting on it would read 304 from then on and never see the
+ * merge again, in this cycle or after a restart. So the body is offered here first, and `retry`
+ * says it could not be acted on: nothing is stored then, and the next read asks again (FR-608.1).
+ */
+export interface PullObserver {
+  observe(pullId: string, body: PullPayload): Promise<'consumed' | 'retry'>;
+}
 
 /** One open pull request the cycle read, and what its two reads came to. */
 export interface PullRead {
@@ -105,7 +117,7 @@ function noteEtag(db: DatabaseSync, prId: string, column: 'pr_etag' | 'status_et
  * interpreted by the work that owns it — the statuses by the foreign-status check, the pull by
  * the stale and landing checks — so this only records the etags and reports what happened.
  */
-export async function readOpenPullRequests(given: PublishDeps): Promise<ReadsReport> {
+export async function readOpenPullRequests(given: PublishDeps, observer?: PullObserver | undefined): Promise<ReadsReport> {
   const repos = new Map(reposOf(given.db).map((repo) => [repo.id, repo]));
   const pulls = openPulls(given.db);
   const report: ReadsReport = { repos: repos.size, reads: [], problems: [] };
@@ -131,7 +143,25 @@ export async function readOpenPullRequests(given: PublishDeps): Promise<ReadsRep
       : pull.notModified
         ? 'not-modified'
         : 'read';
-    if (pull.ok) noteEtag(given.db, row.id, 'pr_etag', pull.etag);
+    // The answer is consumed before its etag is stored, and an answer nothing could be done with
+    // leaves no etag: what it said is read again next cycle instead of being lost to a 304.
+    let consumed = true;
+    let consumeCause: string | null = null;
+    if (pull.ok && !pull.notModified && observer !== undefined) {
+      try {
+        consumed = (await observer.observe(row.id, pull.body)) === 'consumed';
+      } catch (error) {
+        consumed = false;
+        consumeCause = error instanceof Error ? error.message : String(error);
+      }
+      if (!consumed) {
+        report.problems.push({
+          repo: repo.local_path,
+          cause: consumeCause ?? `what the read of pull request ${String(row.number)} said could not be recognised yet`,
+        });
+      }
+    }
+    if (pull.ok && consumed) noteEtag(given.db, row.id, 'pr_etag', pull.etag);
 
     if (row.head_sha === null) {
       report.reads.push({ number: row.number, pull: pullOutcome, statuses: 'failed', cause: 'the pull request has no head' });
