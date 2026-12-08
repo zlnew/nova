@@ -74,14 +74,15 @@ test('FR-502.1 the coverage command answers a state per requirement, for the rep
   try {
     await landedVerified(box, { tests: [{ name: 'FR-101.1 reads a heading', outcome: 'passed' }] });
 
-    const repo = await call<{ repos: Array<{ repo: string; domains: Array<{ domain: string }> }> }>(
-      'coverage.list',
-      { repo: box.repoId },
-      context,
-    );
+    const repo = await call<{
+      repos: Array<{ repo: string; targets: Array<{ target: string | null; domains: Array<{ domain: string }> }> }>;
+    }>('coverage.list', { repo: box.repoId }, context);
     assert.deepEqual(
-      repo.repos.map((entry) => [entry.repo, entry.domains.map((domain) => domain.domain)]),
-      [['acme/app', ['business-rule', 'technical']]],
+      repo.repos.map((entry) => [
+        entry.repo,
+        entry.targets.map((section) => [section.target, section.domains.map((domain) => domain.domain)]),
+      ]),
+      [['acme/app', [['main', ['business-rule']], [null, ['technical']]]]],
     );
 
     const project = await call<{ project: string | null; repos: unknown[] }>('coverage.list', { project: 'app' }, context);
@@ -131,7 +132,7 @@ test('FR-501.1 the report and coverage commands ask the service for the record a
   const layout = resolveStateLayout({ env: { NOVA_HOME: box.root }, cwd: box.root });
   ensureStateDirectory(layout.home);
   const answer = { subject: 'APP-1', markdown: '# APP-1 stored\n', html: '<!doctype html><p>APP-1</p>\n', created_at: '' };
-  const view = { project: 'app', repos: [{ repo: 'acme/app', target: 'main', trust: null, domains: [] }] };
+  const view = { project: 'app', repos: [{ repo: 'acme/app', targets: [{ target: 'main', trust: null, domains: [] }] }] };
   const service = await fakeService(layout.socket, answer, view);
   const env = { ...process.env, NOVA_HOME: box.root };
   try {
@@ -154,6 +155,26 @@ test('FR-501.1 the report and coverage commands ask the service for the record a
     assert.deepEqual(service.bodies[2]?.body['project'], 'app');
   } finally {
     await service.stop();
+    box.close();
+  }
+});
+
+test('FR-501.1 the report command says a failed report is listed in the status rather than pretending it is late', async () => {
+  const box = reportBox();
+  const context = contextOf(box);
+  try {
+    const key = box.insertTask('COMPLETED', { reqIds: ['FR-101'] });
+    box.db
+      .prepare('INSERT INTO notices (key, sent_at, created_at) VALUES (?, ?, ?)')
+      .run(`report.failed:${loadTask(box.db, key).id}`, box.now.toISOString(), box.now.toISOString());
+
+    await assert.rejects(call('report.show', { subject: key }, context), (error: unknown) => {
+      const nova = error as { exitCode?: number; hint?: string };
+      assert.equal(nova.exitCode, 3);
+      assert.match(String(nova.hint), /nova status/);
+      return true;
+    });
+  } finally {
     box.close();
   }
 });

@@ -12,6 +12,7 @@ import { notFoundError, usageError } from '../core/errors.ts';
 import { envOf } from '../decisions/ops.ts';
 import { resolveRepo, showProject } from '../registry/store.ts';
 import { coverageFor, type CoverageView } from '../reports/coverage.ts';
+import { REPORT_FAILED } from '../reports/task.ts';
 import type { ServiceContext } from '../service/context.ts';
 import type { ServiceHandler, ServiceRequest } from '../service/ops.ts';
 
@@ -68,9 +69,12 @@ function showReport(request: ServiceRequest, context: ServiceContext): ReportAns
     }
     report = context.db.prepare('SELECT * FROM reports WHERE task_id = ?').get(taskId) as Record<string, unknown> | undefined;
     if (report === undefined) {
+      const failed = context.db.prepare('SELECT 1 AS found FROM notices WHERE key = ?').get(`${REPORT_FAILED}${taskId}`);
       throw notFoundError(
         `The task ${subject} has no report yet.`,
-        'A report is written when a task is COMPLETED or BLOCKED; "nova task show" says where it stands.',
+        failed === undefined
+          ? 'A report is written when a task is COMPLETED or BLOCKED; "nova task show" says where it stands.'
+          : 'Writing its report failed, and "nova status" lists that: it is tried again only if the task moves.',
       );
     }
   } else {

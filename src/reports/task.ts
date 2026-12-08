@@ -50,6 +50,21 @@ const SECTION_CAP = 100;
 /** The most bytes of one file at the base commit that is read to tell a new test from an old one. */
 const MAX_BASE_FILE_BYTES = 256 * 1024;
 
+/**
+ * The key a notice of a failed report is filed under, before the task's own id.
+ *
+ * A report is written from what the store already holds, so a store that refuses the bytes will
+ * refuse them on every cycle. The notice is the record of that: it tells the owner once, it is
+ * durable across a restart, and its presence is what keeps the cycle from trying again and again
+ * for a task nothing has moved.
+ */
+export const REPORT_FAILED = 'report.failed:';
+
+/** The notice key of one task's failed report. */
+export function reportFailureKeyOf(taskId: string): string {
+  return `${REPORT_FAILED}${taskId}`;
+}
+
 /** What writing a report needs: the store, the state directory, and the clock. */
 export interface ReportDeps {
   readonly db: DatabaseSync;
@@ -710,6 +725,7 @@ export async function writeTaskReport(deps: ReportDeps, key: string): Promise<st
 
 /** One task a report is owed for. */
 interface OwedTask {
+  readonly id: string;
   readonly key: string;
 }
 
@@ -722,7 +738,7 @@ interface OwedTask {
 function owedTasks(db: DatabaseSync): OwedTask[] {
   const rows = db
     .prepare(
-      `SELECT t.key AS key,
+      `SELECT t.id AS id, t.key AS key,
               (SELECT MAX(r.created_at) FROM reports r WHERE r.task_id = t.id) AS reported_at,
               (SELECT MAX(e.at) FROM events e WHERE e.subject = t.key AND e.type = 'task.transition') AS moved_at
          FROM tasks t
@@ -730,11 +746,22 @@ function owedTasks(db: DatabaseSync): OwedTask[] {
         ORDER BY t.created_at, t.rowid`,
     )
     .all() as Array<Record<string, unknown>>;
+  const failed = new Map<string, string>();
+  for (const row of db.prepare('SELECT key, sent_at FROM notices').all() as Array<Record<string, unknown>>) {
+    const key = text(row['key']);
+    if (key.startsWith(REPORT_FAILED)) failed.set(key.slice(REPORT_FAILED.length), text(row['sent_at']));
+  }
   return rows.flatMap((row) => {
+    const id = text(row['id']);
     const reported = optionalText(row['reported_at']);
     const moved = optionalText(row['moved_at']);
     if (reported !== null && (moved === null || reported >= moved)) return [];
-    return [{ key: text(row['key']) }];
+    // A report that already failed this state is not tried again: the owner has been told, and a
+    // cycle that keeps asking a broken store only fills the log. A later transition moves the
+    // task, and then what it owes is a report of where it stands now, so it is tried once more.
+    const told = failed.get(id);
+    if (told !== undefined && (moved === null || told >= moved)) return [];
+    return [{ id, key: text(row['key']) }];
   });
 }
 
@@ -750,10 +777,15 @@ export async function writeTaskReports(deps: ReportDeps): Promise<string[]> {
   for (const owed of owedTasks(deps.db)) {
     try {
       const key = await writeTaskReport(deps, owed.key);
-      if (key !== null) written.push(key);
+      if (key === null) continue;
+      written.push(key);
+      // A report that is written clears the notice: nothing is wrong with this task any more.
+      deps.db.prepare('DELETE FROM notices WHERE key = ?').run(reportFailureKeyOf(owed.id));
     } catch (error) {
+      const now = deps.now?.() ?? new Date();
+      tellFailure(deps.db, owed.id, now);
       deps.log?.write({
-        level: 'warn',
+        level: 'error',
         event: 'task.report_failed',
         task: owed.key,
         cause: error instanceof Error ? error.message : String(error),
@@ -761,4 +793,18 @@ export async function writeTaskReports(deps: ReportDeps): Promise<string[]> {
     }
   }
   return written;
+}
+
+/**
+ * Records that one task's report could not be written, once.
+ *
+ * The row is the owner's notice and the cycle's memory at the same time: `nova status` lists it,
+ * and a restart reads it back instead of trying the same broken write again.
+ */
+function tellFailure(db: DatabaseSync, taskId: string, now: Date): void {
+  db.prepare('INSERT OR IGNORE INTO notices (key, sent_at, created_at) VALUES (?, ?, ?)').run(
+    reportFailureKeyOf(taskId),
+    now.toISOString(),
+    now.toISOString(),
+  );
 }
