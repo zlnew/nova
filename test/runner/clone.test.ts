@@ -282,11 +282,14 @@ test('a clone is never readable under its name before its origin is the remote',
     // the remote as its origin, so that call is made slow enough to be seen.
     const bin = slowOriginGit(f.root);
 
-    const seen: Array<string | null> = [];
+    // Distinct values only: the loop reads thousands of times, and a failure that collected
+    // every reading would spend minutes and gigabytes printing it.
+    const wrong = new Set<string>();
     let watching = true;
     const watcher = (async (): Promise<void> => {
       while (watching) {
-        if (existsSync(clone)) seen.push(originOf(config));
+        const origin = existsSync(clone) ? originOf(config) : null;
+        if (origin !== null && origin !== f.repo.remote_url) wrong.add(origin);
         await new Promise((resolve) => setImmediate(resolve));
       }
     })();
@@ -307,7 +310,7 @@ test('a clone is never readable under its name before its origin is the remote',
     }
 
     assert.deepEqual(
-      seen.filter((origin) => origin !== null && origin !== f.repo.remote_url),
+      [...wrong],
       [],
       'the folder under the clone name was never one whose origin is anything but the remote',
     );
