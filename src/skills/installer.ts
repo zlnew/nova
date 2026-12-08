@@ -6,6 +6,11 @@
  * `.nova-managed.json`, and that marker is the whole safety rule: a path without it belongs to
  * the owner, so install refuses rather than overwrite, and the owner keeps the last word on
  * their own files.
+ *
+ * Checking every path first and writing second leaves a window in which an owner can create a
+ * file under the same name. The writes below therefore never remove a path they did not just
+ * read as Nova's, and a create that is missing makes nothing but its own entry: if anything is
+ * there by the time the create runs, the create fails and the owner's entry stays.
  */
 import {
   cpSync,
@@ -14,6 +19,7 @@ import {
   mkdirSync,
   readFileSync,
   readlinkSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -162,51 +168,148 @@ function canonicalState(canonical: string): { installed: boolean; managed: boole
   };
 }
 
-function removeEntry(path: string): void {
+/** True when the entry at `path` is a directory Nova marked, whatever version it holds. */
+function isManagedDirectory(path: string): boolean {
+  const stats = lstatOrNull(path);
+  if (stats === null || !stats.isDirectory() || stats.isSymbolicLink()) return false;
+  return readMarker(path)?.package === MANAGED_PACKAGE;
+}
+
+/** The refusal every write gives when a path stopped being the one it read. */
+function notOurs(path: string): Error {
+  return refusedError(
+    `Refusing to replace ${path}: it is not a directory or link Nova manages.`,
+    'Move it aside, then run "nova skill install" again; "nova skill status" shows what Nova manages.',
+  );
+}
+
+/** A refusal for a failure to create a directory chain, naming the path in the way. */
+function cannotCreate(subject: string, fallback: string, error: unknown): Error {
+  const failure = error as NodeJS.ErrnoException;
+  const at = typeof failure.path === 'string' && failure.path !== '' ? failure.path : fallback;
+  return refusedError(
+    `Cannot create ${subject}: ${at} is in the way and is not a directory.`,
+    'Move it aside, then run "nova skill install" again.',
+  );
+}
+
+/** Creates a directory chain, refusing rather than throwing a raw filesystem error. */
+function makeDirectory(dir: string, subject: string): void {
+  if (lstatOrNull(dir) !== null) {
+    const stats = lstatOrNull(dir) as Stats;
+    if (!stats.isDirectory()) throw cannotCreate(subject, dir, { path: dir });
+    return;
+  }
+  const parent = dirname(dir);
+  if (parent !== dir) makeDirectory(parent, subject);
+  try {
+    mkdirSync(dir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST' || code === 'ENOTDIR') throw cannotCreate(subject, dir, error);
+    throw error;
+  }
+}
+
+/** Removes one entry Nova owns; the caller has just read it and knows it is Nova's. */
+function removeManagedEntry(path: string): void {
   const stats = lstatOrNull(path);
   if (stats === null) return;
   if (stats.isDirectory() && !stats.isSymbolicLink()) rmSync(path, { recursive: true, force: true });
   else unlinkSync(path);
 }
 
-/** Writes the canonical copy through a sibling staging directory and one rename. */
-function writeCanonical(canonical: string, source: string, version: string, installedAt: string): void {
+/**
+ * Writes the canonical copy, through a staging directory beside it.
+ *
+ * The staged bytes carry the marker, so the directory that appears at `canonical` is Nova's from
+ * its first entry. A directory that is not Nova's is refused before anything is removed, and a
+ * create that finds something already there fails instead of deleting it.
+ */
+export function writeCanonical(canonical: string, source: string, version: string, installedAt: string): void {
   const parent = dirname(canonical);
-  mkdirSync(parent, { recursive: true });
-  const stage = join(parent, `.nova.tmp-${process.pid}-${Date.now()}`);
+  makeDirectory(parent, `the skill directory ${canonical}`);
+  const stage = join(parent, `.nova.tmp-${String(process.pid)}-${String(Date.now())}`);
   try {
-    mkdirSync(stage, { recursive: true });
+    mkdirSync(stage);
     cpSync(source, stage, { recursive: true, dereference: true });
     writeMarker(stage, version, installedAt);
-    removeEntry(canonical);
-    renameSync(stage, canonical);
-  } catch (error) {
+
+    if (lstatOrNull(canonical) !== null) {
+      // Read again, immediately before removing: what the install planned is not what it removes.
+      if (!isManagedDirectory(canonical)) throw notOurs(canonical);
+      removeManagedEntry(canonical);
+    }
+    try {
+      mkdirSync(canonical);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST' || code === 'ENOTEMPTY' || code === 'ENOTDIR') throw notOurs(canonical);
+      throw error;
+    }
+    for (const entry of readdirSync(stage)) renameSync(join(stage, entry), join(canonical, entry));
+  } finally {
     rmSync(stage, { recursive: true, force: true });
-    throw error;
   }
 }
 
 const SYMLINK_FALLBACK_CODES = new Set(['EPERM', 'EACCES', 'ENOTSUP', 'EROFS']);
 
-/** Materialises one harness path: a link first, a marked copy where links are refused. */
-function writeTarget(
+/** Creates one harness path that does not exist yet, without removing anything. */
+function createTarget(
   path: string,
   canonical: string,
   version: string,
   installedAt: string,
 ): { state: EntryState; mode: EntryMode } {
-  removeEntry(path);
-  mkdirSync(dirname(path), { recursive: true });
   try {
     symlinkSync(canonical, path, 'dir');
     return { state: 'linked', mode: 'symlink' };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (code === undefined || !SYMLINK_FALLBACK_CODES.has(code)) throw error;
+    if (code === 'EEXIST') throw notOurs(path);
+    if (code === undefined || !SYMLINK_FALLBACK_CODES.has(code)) {
+      throw refusedError(
+        `Cannot write the skill link at ${path}: ${code ?? 'the filesystem refused it'}.`,
+        'Check the path and its permissions, then run "nova skill install" again.',
+      );
+    }
   }
-  cpSync(canonical, path, { recursive: true, dereference: true });
-  writeMarker(path, version, installedAt);
+
+  try {
+    mkdirSync(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST' || code === 'ENOTEMPTY' || code === 'ENOTDIR') throw notOurs(path);
+    throw error;
+  }
+  try {
+    cpSync(canonical, path, { recursive: true, dereference: true });
+    writeMarker(path, version, installedAt);
+  } catch (error) {
+    rmSync(path, { recursive: true, force: true });
+    throw error;
+  }
   return { state: 'copied', mode: 'copy' };
+}
+
+/**
+ * Materialises one harness path: a link to the canonical copy, or a marked copy where links are
+ * refused. An entry Nova does not manage is refused, never removed.
+ */
+export function writeTarget(
+  path: string,
+  canonical: string,
+  version: string,
+  installedAt: string,
+): { state: EntryState; mode: EntryMode } {
+  makeDirectory(dirname(path), `the skill directory ${path}`);
+  if (lstatOrNull(path) !== null) {
+    // Read again, immediately before removing: a path that stopped being Nova's is refused here.
+    if (classifyEntry(path, canonical, null).state !== 'stale') throw notOurs(path);
+    removeManagedEntry(path);
+  }
+  return createTarget(path, canonical, version, installedAt);
 }
 
 export interface InstallOptions {
@@ -220,7 +323,8 @@ export interface InstallOptions {
  * Installs or refreshes the canonical copy and every selected harness.
  *
  * Every conflict is found before the first write, so a refused run leaves the filesystem
- * untouched and the owner's files as they were.
+ * untouched and the owner's files as they were. Targets are classified again after the canonical
+ * copy is written, because a link that already points at it is current at the new version.
  */
 export function installSkill(options: InstallOptions): InstallReport {
   const { root, version } = options;
@@ -232,17 +336,14 @@ export function installSkill(options: InstallOptions): InstallReport {
   const conflicts: string[] = [];
   if (lstatOrNull(root.canonical) !== null && !before.managed) conflicts.push(root.canonical);
 
-  const targets = selection.ids.map((harness) => {
-    const layout = layoutFor(harness, root);
-    const current = classifyEntry(layout.skillDir, root.canonical, before.version);
-    if (current.state === 'unmanaged') conflicts.push(layout.skillDir);
-    return { harness, path: layout.skillDir, current };
-  });
-
+  const targets = selection.ids.map((harness) => layoutFor(harness, root).skillDir);
+  for (const path of targets) {
+    if (classifyEntry(path, root.canonical, before.version).state === 'unmanaged') conflicts.push(path);
+  }
   if (conflicts.length > 0) {
     const list = conflicts.map((path) => `\n  ${path}`).join('');
     throw refusedError(
-      `Refusing to replace ${conflicts.length} path${conflicts.length === 1 ? '' : 's'} Nova does not manage:${list}`,
+      `Refusing to replace ${String(conflicts.length)} path${conflicts.length === 1 ? '' : 's'} Nova does not manage:${list}`,
       'Move it aside, then run "nova skill install" again; "nova skill status" shows only what Nova manages.',
     );
   }
@@ -250,8 +351,10 @@ export function installSkill(options: InstallOptions): InstallReport {
   const canonicalChanged = !(before.installed && before.managed && before.version === version);
   if (canonicalChanged) writeCanonical(root.canonical, source, version, installedAt);
 
-  const reports = targets.map(({ harness, path, current }): TargetReport => {
-    const currentEnough = current.state === 'linked' && current.version === version;
+  const reports = selection.ids.map((harness): TargetReport => {
+    const path = layoutFor(harness, root).skillDir;
+    const current = classifyEntry(path, root.canonical, version);
+    const currentEnough = (current.state === 'linked' || current.state === 'copied') && current.version === version;
     if (currentEnough) {
       return { harness, path, state: current.state, version: current.version, mode: current.mode, changed: false };
     }
