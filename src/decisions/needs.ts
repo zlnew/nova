@@ -77,6 +77,7 @@ export function needsDecisions(db: DatabaseSync, env: DecisionEnv = {}): NeededD
   collectTasks(db, items);
   collectOutside(db, items);
   collectMerges(db, env, items);
+  collectPullRequests(db, items);
   collectRepos(db, items);
   return items.slice(0, LIMIT);
 }
@@ -90,6 +91,8 @@ interface MergeRow {
   readonly source: string;
   readonly merger: string;
   readonly task: string | null;
+  readonly task_id: string | null;
+  readonly decision_id: string | null;
   readonly repo: string;
   readonly path: string;
   readonly account: string;
@@ -98,7 +101,8 @@ interface MergeRow {
 }
 
 const MERGE_COLUMNS = `p.id AS id, p.repo_id AS repo_id, p.number AS number, p.target AS target, p.source AS source,
-       p.merger AS merger, t.key AS task, r.gh_owner AS gh_owner, r.gh_name AS gh_name,
+       p.merger AS merger, p.task_id AS task_id, p.decision_id AS decision_id, t.key AS task,
+       r.gh_owner AS gh_owner, r.gh_name AS gh_name,
        r.local_path AS local_path, r.account AS account, r.access AS access`;
 
 function mergeRowOf(row: Record<string, unknown>): MergeRow {
@@ -110,6 +114,8 @@ function mergeRowOf(row: Record<string, unknown>): MergeRow {
     source: textOf(row['source']),
     merger: textOf(row['merger']),
     task: row['task'] === null || row['task'] === undefined ? null : String(row['task']),
+    task_id: row['task_id'] === null || row['task_id'] === undefined ? null : String(row['task_id']),
+    decision_id: row['decision_id'] === null || row['decision_id'] === undefined ? null : String(row['decision_id']),
     repo: `${textOf(row['gh_owner'])}/${textOf(row['gh_name'])}`,
     path: textOf(row['local_path']),
     account: textOf(row['account']),
@@ -168,9 +174,10 @@ function collectMerges(db: DatabaseSync, env: DecisionEnv, items: NeededDecision
     .prepare(
       `SELECT ${MERGE_COLUMNS}
          FROM managed_prs p
-         JOIN tasks t ON t.id = p.task_id
+         LEFT JOIN tasks t ON t.id = p.task_id
          JOIN repos r ON r.id = p.repo_id
-        WHERE p.state = 'verified' AND t.state = 'VERIFIED' AND p.number IS NOT NULL
+        WHERE p.state = 'verified' AND p.number IS NOT NULL
+          AND (p.task_id IS NULL OR t.state = 'VERIFIED')
           AND NOT EXISTS (SELECT 1 FROM merge_queue q WHERE q.pr_id = p.id)
         ORDER BY p.created_at, p.rowid`,
     )
@@ -181,7 +188,18 @@ function collectMerges(db: DatabaseSync, env: DecisionEnv, items: NeededDecision
     const row = mergeRowOf(raw);
     const rule = mergeRuleOf(db, env, { repo_id: row.repo_id, source: row.source, target: row.target });
     const merger = rule === undefined ? row.merger : rule.merger;
-    if (merger !== 'owner') continue;
+    if (row.task_id === null) {
+      // A pull request that belongs to no task is the owner's to merge unless a decision lets Nova
+      // merge it: one the rule names the owner for, and one whose rule names Nova but which no
+      // decision covers, both wait for them.
+      if (merger === 'nova' && row.decision_id !== null) continue;
+    } else if (merger !== 'owner') {
+      continue;
+    }
+    const cause =
+      row.task_id !== null || merger === 'owner'
+        ? `your rule names you as the merger of ${row.source} into ${row.target}; merge ${pullUrl(row)} on GitHub`
+        : `the rule lets Nova merge ${row.source} into ${row.target}, but no owner decision allows that; merge ${pullUrl(row)} on GitHub`;
     items.push({
       kind: 'merge.owner',
       subject: `${row.repo}#${String(row.number)}`,
@@ -189,12 +207,75 @@ function collectMerges(db: DatabaseSync, env: DecisionEnv, items: NeededDecision
       path: row.path,
       account: row.account,
       access: row.access,
-      cause: bounded(`your rule names you as the merger of ${row.source} into ${row.target}; merge ${pullUrl(row)} on GitHub`),
+      cause: bounded(cause),
       ...(row.task === null ? {} : { task: row.task }),
       state: 'awaiting your merge',
       pr: pullUrl(row),
     });
   }
+}
+
+/**
+ * The pull requests that belong to no task and wait on the owner: one whose last run left a gate
+ * only they can pass, and one whose profile asks them to read it before it lands.
+ *
+ * They are not tasks, so no task state carries them; without this they would wait with nothing
+ * saying so. The item names the pull request, what it waits for and the command or page that
+ * answers it.
+ */
+function collectPullRequests(db: DatabaseSync, items: NeededDecision[]): void {
+  const rows = db
+    .prepare(
+      `SELECT p.id AS id, p.repo_id AS repo_id, p.number AS number, p.source AS source, p.target AS target,
+              p.state AS state, r.gh_owner AS gh_owner, r.gh_name AS gh_name,
+              r.local_path AS local_path, r.account AS account, r.access AS access
+         FROM managed_prs p
+         JOIN repos r ON r.id = p.repo_id
+        WHERE p.task_id IS NULL AND p.number IS NOT NULL AND p.state IN ('needs_approval', 'review')
+        ORDER BY p.created_at, p.rowid`,
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  for (const raw of rows) {
+    if (items.length >= LIMIT) return;
+    const id = textOf(raw['id']);
+    const number = Number(raw['number']);
+    const repo = `${textOf(raw['gh_owner'])}/${textOf(raw['gh_name'])}`;
+    const source = textOf(raw['source']);
+    const target = textOf(raw['target']);
+    const state = textOf(raw['state']);
+    const url = `https://github.com/${repo}/pull/${String(number)}`;
+    const failing = failingGates(db, id);
+    const cause =
+      state === 'review'
+        ? `the profile asks you to read ${source} into ${target} before it lands; read ${url} and merge it there when it is right`
+        : `the last run left ${failing.length === 0 ? 'a gate only you can pass' : failing.join(', ')} to you; ` +
+          `grant a waiver with "nova waiver grant --pr ${String(number)} --gate <gate> --rationale <why> --risk <what>", ` +
+          `or approve the config version; ${url}`;
+    items.push({
+      kind: state === 'review' ? 'pr.review' : 'pr.needs_approval',
+      subject: `${repo}#${String(number)}`,
+      repo,
+      path: textOf(raw['local_path']),
+      account: textOf(raw['account']),
+      access: textOf(raw['access']),
+      cause: bounded(cause),
+      state: state === 'review' ? 'review' : 'needs approval',
+      pr: url,
+    });
+  }
+}
+
+/** The gates the newest finished run of one pull request failed, as the item names them. */
+function failingGates(db: DatabaseSync, prId: string): string[] {
+  const run = db
+    .prepare("SELECT id FROM runs WHERE pr_id = ? AND state = 'done' ORDER BY rowid DESC LIMIT 1")
+    .get(prId) as Record<string, unknown> | undefined;
+  if (run === undefined) return [];
+  const rows = db
+    .prepare("SELECT DISTINCT gate FROM evidence WHERE run_id = ? AND result != 'PASS' ORDER BY gate")
+    .all(String(run['id'])) as Array<Record<string, unknown>>;
+  return rows.map((row) => textOf(row['gate']));
 }
 
 /** The tasks only an owner can move: a blocked one, and one waiting for a decision. */
