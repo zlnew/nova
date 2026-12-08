@@ -54,6 +54,8 @@ import { runMergeQueue } from '../merge/queue.ts';
 import { nonTaskOpHandlers } from '../nontask/ops.ts';
 import { materializeUnfinished, withNonTaskHeads } from '../nontask/manage.ts';
 import { writeNonTaskReports } from '../reports/pr.ts';
+import { reportOpHandlers } from '../reports/ops.ts';
+import { writeTaskReports } from '../reports/task.ts';
 
 export interface StartServiceOptions {
   /** Defaults to the layout resolved from `env`. */
@@ -213,6 +215,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       ...auditOpHandlers,
       ...restoreOpHandlers,
       ...nonTaskOpHandlers(),
+      ...reportOpHandlers,
     });
     for (const [op, handler] of Object.entries(options.handlers ?? {})) ops.register(op, handler);
 
@@ -393,6 +396,7 @@ async function cycleRepos(
   await pollWatched(pollGate, log, signal, publish, now);
   await materialiseNonTasks(log, signal, publish);
   await reportsOfNonTasks(log, signal, publish);
+  await reportsOfTasks(log, signal, publish);
   await retryPublishing(log, signal, publish);
   await publishReviews(log, signal, publish);
   await reverifyStale(log, signal, publish, runs, now);
@@ -460,6 +464,25 @@ async function reportsOfNonTasks(log: ServiceLogger, signal: AbortSignal, publis
   } catch (error) {
     if (signal.aborted) return;
     log.write({ level: 'error', event: 'pr.report_failed', cause: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+/**
+ * Writes the report of every task that completed or was blocked and owes one (FR-501.1).
+ *
+ * The report is local work built from the task's own records, so it costs a query per cycle and
+ * the reads of the tasks that owe one. A task that already has its report is not read again, and
+ * a report that could not be written is tried by the next cycle.
+ */
+async function reportsOfTasks(log: ServiceLogger, signal: AbortSignal, publish: PublishDeps): Promise<void> {
+  if (signal.aborted) return;
+  try {
+    for (const key of await writeTaskReports({ ...publish, signal, log })) {
+      log.write({ level: 'info', event: 'task.report', task: key });
+    }
+  } catch (error) {
+    if (signal.aborted) return;
+    log.write({ level: 'error', event: 'task.report_failed', cause: error instanceof Error ? error.message : String(error) });
   }
 }
 

@@ -64,6 +64,14 @@ export function renderStatus(status: StatusPayload): string {
     );
   }
 
+  if (status.notices.length > 0) {
+    out += '\n';
+    out += table(
+      ['notice', 'recorded'],
+      status.notices.map((notice) => [notice.key, notice.sent_at]),
+    );
+  }
+
   if (status.targets.length > 0) {
     out += '\n';
     out += table(

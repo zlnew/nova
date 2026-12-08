@@ -43,6 +43,12 @@ export interface TargetStatus {
   readonly checked_at: string | null;
 }
 
+/** Something Nova told the owner once, and recorded so it is not told again. */
+export interface StatusNotice {
+  readonly key: string;
+  readonly sent_at: string;
+}
+
 export interface StatusPayload {
   readonly service: ServiceInfo & {
     readonly uptime_seconds: number;
@@ -52,6 +58,8 @@ export interface StatusPayload {
   readonly counts: StatusCounts;
   readonly repos: RepoStatus[];
   readonly targets: TargetStatus[];
+  /** Notices written once: a report that could not be written, and whatever else is filed. */
+  readonly notices: StatusNotice[];
 }
 
 export function buildStatus(db: DatabaseSync, info: ServiceInfo, now = new Date()): StatusPayload {
@@ -93,6 +101,13 @@ export function buildStatus(db: DatabaseSync, info: ServiceInfo, now = new Date(
           access: String(record.access),
           access_cause: record.access_cause ?? null,
         };
+      }),
+    notices: db
+      .prepare('SELECT key, sent_at FROM notices ORDER BY created_at, key')
+      .all()
+      .map((row) => {
+        const record = row as Record<string, unknown>;
+        return { key: String(record['key']), sent_at: String(record['sent_at']) };
       }),
     targets: db
       .prepare('SELECT repo_id, branch, paused, trust, reason, checked_at FROM targets ORDER BY repo_id, branch')
