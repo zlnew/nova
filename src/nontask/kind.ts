@@ -13,9 +13,11 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
 import { matchRule } from '../config/rules.ts';
-import { notFoundError, refusedError, usageError } from '../core/errors.ts';
+import { appendEvent } from '../core/events.ts';
+import { internalError, notFoundError, refusedError, usageError } from '../core/errors.ts';
 import type { CommittedDecision, DecisionEnv, DecisionKind, DecisionValues } from '../decisions/kinds.ts';
 import { insertManagedRow, liveRowForBranches, liveRowForNumber, nonTaskRepoOf, repoNameOf } from './manage.ts';
+import { findManagedPr } from '../runner/queue.ts';
 import { PR_OPEN_KIND } from './names.ts';
 
 function requiredText(input: DecisionValues | undefined, field: string): string {
@@ -64,6 +66,7 @@ function facts(db: DatabaseSync, _subject: string, input: DecisionValues | undef
   }
   const rule = matchRule(approved.config, source, target);
   const number = adoptedNumber(input);
+  let attach: string | undefined;
 
   if (number === null) {
     const live = liveRowForBranches(db, repoId, source, target);
@@ -76,10 +79,18 @@ function facts(db: DatabaseSync, _subject: string, input: DecisionValues | undef
   } else {
     const live = liveRowForNumber(db, repoId, number);
     if (live !== undefined) {
-      throw refusedError(
-        `Pull request #${String(number)} is already managed${live.task_id === null ? '' : ' by a task'}.`,
-        'Nova keeps one row for one pull request; nothing was changed.',
-      );
+      // A pull request whose row nobody decided — because it was retargeted, or because the rule
+      // came to name Nova — may be decided again, as long as GitHub's branches are the ones the
+      // row now holds. Any other row is already managed and keeps the decision it has.
+      const attachable =
+        live.task_id === null && live.decision_id === null && live.source === source && live.target === target;
+      if (!attachable) {
+        throw refusedError(
+          `Pull request #${String(number)} is already managed${live.task_id === null ? '' : ' by a task'}.`,
+          'Nova keeps one row for one pull request; nothing was changed.',
+        );
+      }
+      attach = live.id;
     }
   }
 
@@ -103,6 +114,7 @@ function facts(db: DatabaseSync, _subject: string, input: DecisionValues | undef
         : `Nova manages pull request #${String(number)} from "${source}" to "${target}" and verifies it with profile ${rule.profile}; ${rule.merger === 'nova' ? 'the rule lets it merge' : 'the owner merges'}`,
   };
   if (number !== null) facts['number'] = number;
+  if (attach !== undefined) facts['attach'] = attach;
   return facts;
 }
 
@@ -122,6 +134,46 @@ function effect(db: DatabaseSync, decision: CommittedDecision): void {
   );
   const number = decision.facts['number'];
   const adopted = number !== undefined && number !== null;
+  const attach = decision.facts['attach'];
+
+  if (typeof attach === 'string' && attach !== '') {
+    const pr = findManagedPr(db, attach);
+    if (pr === undefined) {
+      throw internalError(
+        'The pull request this decision is about is gone.',
+        'Prepare the decision again from what is there.',
+      );
+    }
+    if (pr.decision_id !== null) {
+      throw refusedError(
+        `Pull request #${String(number ?? '')} already has an owner decision.`,
+        'Nothing was changed.',
+      );
+    }
+    db.prepare(
+      `UPDATE managed_prs SET decision_id = ?, rule_index = ?, merger = ?, profile = ?, method = ? WHERE id = ?`,
+    ).run(decision.id, rule.index, rule.merger, rule.profile, rule.method ?? '', pr.id);
+    appendEvent(db, {
+      actor: 'owner',
+      route: decision.route,
+      type: 'pr.decided',
+      subject: decision.subject,
+      data: {
+        pr: pr.id,
+        repo: repoId,
+        source,
+        target,
+        number: pr.number,
+        merger: rule.merger,
+        profile: rule.profile,
+        method: rule.method,
+        decision_id: decision.id,
+      },
+      at: decision.at.toISOString(),
+      now: decision.at,
+    });
+    return;
+  }
 
   insertManagedRow(db, {
     repo_id: repoId,

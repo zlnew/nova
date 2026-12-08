@@ -34,6 +34,7 @@ import { refusedError, usageError } from '../core/errors.ts';
 import type { GitHubApi } from '../publish/client.ts';
 import { createLimiter } from '../publish/limiter.ts';
 import type { PublishDeps } from '../publish/publish.ts';
+import { findManagedPr } from '../runner/queue.ts';
 import { resolveRepo } from '../registry/store.ts';
 import type { ServiceContext } from '../service/context.ts';
 import { layoutOf } from '../service/home.ts';
@@ -258,10 +259,24 @@ async function adopt(request: ServiceRequest, context: ServiceContext): Promise<
   if (decisionId === undefined) {
     const live = liveRowForNumber(context.db, repoId, number);
     if (live !== undefined) {
-      throw refusedError(
-        `Pull request #${String(number)} is already managed${live.task_id === null ? '' : ' by a task'}.`,
-        'Nova keeps one row for one pull request; nothing was changed.',
-      );
+      // A row nobody decided, on the branches GitHub now reports, may be decided again: that is
+      // how a pull request retargeted onto another target the rule lets Nova merge gets the new
+      // decision it needs. Every other row is already managed.
+      const attachable =
+        live.task_id === null && live.decision_id === null && live.source === source && live.target === target;
+      if (!attachable || !needsDecision(rule)) {
+        throw refusedError(
+          `Pull request #${String(number)} is already managed${live.task_id === null ? '' : ' by a task'}.`,
+          'Nova keeps one row for one pull request; nothing was changed.',
+        );
+      }
+      return {
+        decision_required: {
+          kind: PR_OPEN_KIND,
+          subject: adoptSubject(number),
+          input: { repo: repoId, number, source, target },
+        },
+      };
     }
     if (needsDecision(rule)) {
       return {
@@ -293,6 +308,22 @@ async function adopt(request: ServiceRequest, context: ServiceContext): Promise<
   }
 
   const prId = decidedRowId(context, decisionId, adoptSubject(number));
+  const decided = findManagedPr(context.db, prId);
+  if (decided === undefined) {
+    throw refusedError(
+      'That decision is recorded, but the pull request it decides is not written.',
+      'Call again; nothing is recorded twice.',
+    );
+  }
+  // The owner decided one pair of branches. GitHub may have been retargeted since, and the row
+  // the decision wrote is about what they saw: materialising a different pair would manage a pull
+  // request nobody decided.
+  if (decided.source !== source || decided.target !== target) {
+    throw refusedError(
+      `The pull request changed on GitHub since the decision: it now joins "${source}" -> "${target}", not "${decided.source}" -> "${decided.target}".`,
+      'Nothing was opened or recorded for it. Decide the pull request as it stands now.',
+    );
+  }
   const summary = await materializeNonTask(deps, prId, { head: pull.head.sha, now });
   context.runs?.wake();
   return summary;

@@ -269,6 +269,7 @@ function enqueueVerifiedMerges(deps: PublishDeps, now: Date): MergeEntry[] {
         WHERE p.state = 'verified'
           AND (p.task_id IS NULL OR t.state = 'VERIFIED')
           AND p.number IS NOT NULL
+          AND (p.task_id IS NOT NULL OR p.decision_id IS NOT NULL)
           AND NOT EXISTS (SELECT 1 FROM merge_queue q WHERE q.pr_id = p.id)
         ORDER BY p.created_at, p.rowid`,
     )
@@ -638,10 +639,33 @@ async function turnOf(deps: PublishDeps, row: EntryRow, now: Date): Promise<Turn
   // it, and the decision is recorded on the row (FR-602.2, O11). A row written when the rule named
   // the owner has none, and a rule that came to name Nova later does not stand in for it.
   if (pr.task_id === null && pr.decision_id === null) {
+    // The entry leaves the queue rather than waiting in it: a decision made later queues the pull
+    // request again, and an entry that can never go would hide the row from the owner's list.
     return {
-      kind: 'give-way',
+      kind: 'drop',
       cause: 'the owner has not decided that Nova may merge this pull request, so it is theirs to merge',
     };
+  }
+
+  // A pull request somebody retargeted on GitHub is not the one the row describes, and a poll read
+  // may not have run since: the turn that would merge it reads it again. A 304 is the last answer,
+  // which is the one the row was brought up to date from, so only a changed answer is compared.
+  if (pr.task_id === null && pr.number !== null) {
+    const ready = apiFor(deps, repo);
+    if ('paused' in ready) return { kind: 'give-way', cause: ready.paused };
+    const read = await ready.api.getPull(pr.number, pr.pr_etag ?? undefined);
+    if (!read.ok) return { kind: 'give-way', cause: `the pull request could not be read: ${read.cause}` };
+    if (!read.notModified) {
+      if (read.body.merged || read.body.state !== 'open') {
+        return { kind: 'give-way', cause: `the pull request is ${read.body.merged ? 'merged' : 'closed'}` };
+      }
+      if (read.body.head.ref !== pr.source || read.body.base.ref !== pr.target) {
+        return {
+          kind: 'give-way',
+          cause: `the pull request now joins "${read.body.head.ref}" -> "${read.body.base.ref}", which the row does not describe`,
+        };
+      }
+    }
   }
 
   const run = latestDoneRun(deps.db, pr.id);

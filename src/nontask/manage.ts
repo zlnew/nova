@@ -510,6 +510,35 @@ function recordHead(db: DatabaseSync, prId: string, head: string, now: Date): vo
   });
 }
 
+/**
+ * Records the branches GitHub now says the pull request joins, and drops the decision that named
+ * the old ones.
+ *
+ * A pull request retargeted or rebased onto another source is not the one the owner decided, and
+ * it is not what the run judged: the decision is cleared, so nothing merges it until the owner
+ * decides again, and the stale check re-runs it against the branches it now joins. The row's head
+ * moves with the read, because the source it came from is another one.
+ */
+function recordRefs(db: DatabaseSync, pr: ManagedPrRow, next: { readonly source: string; readonly target: string; readonly head: string }, now: Date): void {
+  withTx(db, (tx) => {
+    const updated = tx
+      .prepare(
+        `UPDATE managed_prs SET source = ?, target = ?, head_sha = ?, content_head = ?, decision_id = NULL
+          WHERE id = ? AND (source != ? OR target != ?)`,
+      )
+      .run(next.source, next.target, next.head, next.head, pr.id, next.source, next.target);
+    if (Number(updated.changes) !== 1) return;
+    appendEvent(tx, {
+      actor: 'service',
+      route: 'service',
+      type: 'pull.retargeted',
+      subject: pr.number === null ? `${next.source} -> ${next.target}` : `#${String(pr.number)}`,
+      data: { pr: pr.id, from: { source: pr.source, target: pr.target }, to: { source: next.source, target: next.target }, head: next.head },
+      now,
+    });
+  });
+}
+
 /** True while the pull request has a run waiting or going. */
 function hasActiveRun(db: DatabaseSync, prId: string): boolean {
   return db.prepare("SELECT 1 AS found FROM runs WHERE pr_id = ? AND state IN ('queued', 'running')").get(prId) !== undefined;
@@ -691,9 +720,16 @@ export function nonTaskHeads(deps: PublishDeps): PullObserver {
       const pr = findManagedPr(deps.db, pullId);
       if (pr === undefined || pr.task_id !== null) return 'consumed';
       if (body.merged || body.state !== 'open') return 'consumed';
+      const now = deps.now?.() ?? new Date();
+      const source = body.head.ref;
+      const target = body.base.ref;
+      if (source !== '' && target !== '' && (source !== pr.source || target !== pr.target)) {
+        recordRefs(deps.db, pr, { source, target, head: body.head.sha }, now);
+        return 'consumed';
+      }
       const head = body.head.sha;
       if (head === '' || head === pr.head_sha) return 'consumed';
-      recordHead(deps.db, pullId, head, deps.now?.() ?? new Date());
+      recordHead(deps.db, pullId, head, now);
       return 'consumed';
     },
   };
