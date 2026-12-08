@@ -14,7 +14,7 @@
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { githubPaused } from '../github/access.ts';
-import { createGitHubApi, type PullPayload } from '../publish/client.ts';
+import { createGitHubApi, type GitHubApi, type PullPayload, type StatusPayload } from '../publish/client.ts';
 import { systemClock } from '../publish/limiter.ts';
 import { RETRY_DEADLINE_MS, type PublishDeps } from '../publish/publish.ts';
 import { reposOf, type PollRepo } from './repos.ts';
@@ -32,6 +32,34 @@ export type ReadOutcome = 'read' | 'not-modified' | 'paused' | 'failed';
  */
 export interface PullObserver {
   observe(pullId: string, body: PullPayload): Promise<'consumed' | 'retry'>;
+}
+
+/** The answer of one statuses read, with the client that read it. */
+export interface StatusesRead {
+  readonly pullId: string;
+  readonly repoId: string;
+  /** The head the statuses are on. */
+  readonly sha: string;
+  /** Every status GitHub holds on that head, newest first. */
+  readonly statuses: readonly StatusPayload[];
+  readonly api: GitHubApi;
+}
+
+/** What the work that owns the statuses made of one answer. */
+export type StatusesOutcome =
+  | { readonly outcome: 'consumed' }
+  /** The answer could not be acted on yet, so it is read again next cycle rather than kept. */
+  | { readonly outcome: 'retry'; readonly cause: string };
+
+/**
+ * What a read of one head's statuses hands its answer to: the foreign-status check.
+ *
+ * The 200 is offered here before its etag is stored, for the same reason the pull request's is: an
+ * etag kept for an answer nothing acted on would make the next read a 304, and the status nobody
+ * in Nova posted would never be seen again (FR-609.3).
+ */
+export interface StatusObserver {
+  observe(read: StatusesRead): Promise<StatusesOutcome>;
 }
 
 /** One open pull request the cycle read, and what its two reads came to. */
@@ -117,7 +145,11 @@ function noteEtag(db: DatabaseSync, prId: string, column: 'pr_etag' | 'status_et
  * interpreted by the work that owns it — the statuses by the foreign-status check, the pull by
  * the stale and landing checks — so this only records the etags and reports what happened.
  */
-export async function readOpenPullRequests(given: PublishDeps, observer?: PullObserver | undefined): Promise<ReadsReport> {
+export async function readOpenPullRequests(
+  given: PublishDeps,
+  observer?: PullObserver | undefined,
+  statusObserver?: StatusObserver | undefined,
+): Promise<ReadsReport> {
   const repos = new Map(reposOf(given.db).map((repo) => [repo.id, repo]));
   const pulls = openPulls(given.db);
   const report: ReadsReport = { repos: repos.size, reads: [], problems: [] };
@@ -175,7 +207,32 @@ export async function readOpenPullRequests(given: PublishDeps, observer?: PullOb
       : statuses.notModified
         ? 'not-modified'
         : 'read';
-    if (statuses.ok) noteEtag(given.db, row.id, 'status_etag', statuses.etag);
+    // The statuses are consumed before their etag is stored, exactly as the pull request's answer
+    // is: what could not be acted on leaves no etag, so the next cycle reads it again instead of
+    // being answered 304 about a head whose newest status was never looked at (FR-609.3).
+    let statusesConsumed = true;
+    if (statuses.ok && !statuses.notModified && statusObserver !== undefined) {
+      try {
+        const reading = await statusObserver.observe({
+          pullId: row.id,
+          repoId: repo.id,
+          sha: row.head_sha,
+          statuses: statuses.body,
+          api: client,
+        });
+        statusesConsumed = reading.outcome !== 'retry';
+        if (reading.outcome === 'retry') {
+          report.problems.push({ repo: repo.local_path, cause: reading.cause });
+        }
+      } catch (error) {
+        statusesConsumed = false;
+        report.problems.push({
+          repo: repo.local_path,
+          cause: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    if (statuses.ok && statusesConsumed) noteEtag(given.db, row.id, 'status_etag', statuses.etag);
 
     report.reads.push({
       number: row.number,

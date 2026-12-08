@@ -19,6 +19,12 @@
  * An attempt whose answer never came is the one case a row cannot settle alone: GitHub may hold
  * the status while the answer was lost on the way back. What GitHub holds is read before such an
  * attempt is called lost, and a status it already carries counts as posted.
+ *
+ * A caller that already knows GitHub carries something else on the head asks for the line by
+ * force: it is posted as a new attempt, whatever the store says was there, and nothing is read
+ * back first. That is the one case where the line Nova wants to send is known to exist on the pull
+ * request under an id that is not Nova's, so neither a taken-over attempt nor a read-back may
+ * claim it (FR-609.3).
  */
 import type { DatabaseSync } from 'node:sqlite';
 import type { TrustLevel } from '../github/protection.ts';
@@ -47,6 +53,13 @@ export interface StatusRequest {
   readonly waived?: number | undefined;
   readonly reason?: string | undefined;
   readonly context?: string | undefined;
+  /**
+   * Post the line even when the store holds the same one as posted, and read nothing back.
+   *
+   * A head somebody else claimed needs its own status again whatever the store says, and the line
+   * it needs is the one that already exists there under another id (FR-609.3).
+   */
+  readonly force?: boolean | undefined;
 }
 
 /**
@@ -190,11 +203,16 @@ async function decideAndPost(request: StatusRequest): Promise<StatusResult> {
 
   const text = textBeforeAnchor(description);
   const previous = lastPosted(request.db, request.repoId, request.sha);
-  if (previous !== undefined && previous.state === word.state && textBeforeAnchor(previous.description) === text) {
+  if (
+    request.force !== true &&
+    previous !== undefined &&
+    previous.state === word.state &&
+    textBeforeAnchor(previous.description) === text
+  ) {
     return { kind: 'unchanged', description };
   }
 
-  const held = retakeable(request.db, request.repoId, request.sha, word.state, text);
+  const held = request.force === true ? undefined : retakeable(request.db, request.repoId, request.sha, word.state, text);
   const record = { state: word.state, description, seq: head.seq, hash: head.hash, now: request.now };
   let id: string;
   if (held === undefined) {

@@ -37,9 +37,10 @@ import { bareClonePath } from '../runner/paths.ts';
 import { testPatternTable } from '../runner/integrity.ts';
 import { withTx } from '../store/db.ts';
 import { branchReader, fetchHeads, remoteHeadsOf, type CommitLine, type PollRepoGit } from './git.ts';
-import { recordOutsideWork, reportedOutsideCommits, requirementsTouchedBy, type OutsideInput } from './outside.ts';
+import { recordOutsideWork, reportedOutsideCommits, requirementsTouchedBy, type OutsideEntry, type OutsideInput } from './outside.ts';
 import { readOpenPullRequests, type PullObserver, type PullRead } from './reads.ts';
 import { reposOf, type PollRepo } from './repos.ts';
+import { statusObserver } from './statuses.ts';
 import { watchList, type Watch } from './watched.ts';
 
 /** The landing recognition the landing work owns; the watch only asks it. */
@@ -594,11 +595,27 @@ export async function pollCycle(given: PublishDeps, landings: LandingWiring = NO
   // landing recognised here is then accounted work on the target rather than somebody else's push
   // in the same cycle (FR-608, FR-609.1). The branch half costs no API budget, so a repository
   // whose GitHub access is paused is still walked, whatever the reads answered.
-  const reads = await readOpenPullRequests(given, landings.observe);
+  //
+  // A foreign status is recorded where its answer arrives, and it is reported with the outside
+  // work of the same cycle: it is work nobody in Nova did, and a `nova/verify` line is the one a
+  // person reads as a verdict (FR-609.2, FR-609.3).
+  const foreign: OutsideEntry[] = [];
+  const reads = await readOpenPullRequests(given, landings.observe, statusObserver(given, foreign));
   const branches = await pollWatchedBranches(given, landings.seam);
   return {
     repos: branches.repos,
-    outside: branches.outside,
+    outside: [
+      ...branches.outside,
+      ...foreign.map((entry) => ({
+        id: entry.id,
+        branch: entry.branch,
+        kind: entry.kind,
+        commits: entry.commits.length,
+        files: entry.files,
+        touched: entry.touched,
+        authors: [...new Set(entry.commits.map((commit) => commit.author))],
+      })),
+    ],
     reads: reads.reads,
     problems: [...branches.problems, ...reads.problems],
   };
