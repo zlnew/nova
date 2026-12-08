@@ -528,8 +528,29 @@ test(
         1,
         'the landing was recorded once',
       );
-      // A report per completed task is written by the reports module, which is not built yet, so
-      // only its absence of duplicates would be provable here.
+      // The report step runs in the cycle that recognises the landing, and it writes one report
+      // for the completed task: a restart or a later cycle finds the task's report already there.
+      await box.waitFor(
+        () => Number(box.row('SELECT COUNT(*) AS count FROM reports')?.['count'] ?? 0) > 0,
+        180_000,
+        'the report of the completed task',
+      );
+      assert.equal(
+        box.row(
+          `SELECT COUNT(*) AS count FROM events
+            WHERE type = 'task.transition' AND subject = ? AND data_json LIKE '%"to":"COMPLETED"%'`,
+          prepared.key,
+        )?.['count'],
+        1,
+        'the task completed once',
+      );
+      assert.equal(
+        box.row('SELECT COUNT(*) AS count FROM reports WHERE task_id = (SELECT id FROM tasks WHERE key = ?)', prepared.key)?.[
+          'count'
+        ],
+        1,
+        'one report for the completed task',
+      );
       assertIntact(box);
     } finally {
       await box.close();
