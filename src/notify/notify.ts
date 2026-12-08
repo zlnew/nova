@@ -20,9 +20,9 @@ import { needsDecisions, type NeededDecision } from '../decisions/needs.ts';
 import type { NotificationText, Notifier } from './send.ts';
 
 /** The row that records an item the owner was told about. */
-const SENT = 'notify.sent:';
+export const SENT_PREFIX = 'notify.sent:';
 /** The row that records why an item could not be told, with the cause in the key. */
-const FAILED = 'notify.failed:';
+export const FAILED_PREFIX = 'notify.failed:';
 /** What both of this feature's rows start with; no other row is ever touched. */
 const OWN = 'notify.';
 /** The separator the cause follows an item's identity with; no identity holds it. */
@@ -54,7 +54,7 @@ export interface NotifyDeps {
   readonly now?: (() => Date) | undefined;
   /** What an approved config is read through, for the merge items the list carries. */
   readonly env?: DecisionEnv | undefined;
-  /** The items to consider; defaults to the owner's decision list. */
+  /** The items to consider; defaults to the owner's decision list, read whole. */
   readonly items?: (() => readonly NeededDecision[]) | undefined;
 }
 
@@ -67,7 +67,8 @@ export interface NotifyDeps {
  */
 export async function notifyNewDecisions(deps: NotifyDeps): Promise<Notified[]> {
   const now = deps.now?.() ?? new Date();
-  const wanted = wantedItems((deps.items ?? (() => needsDecisions(deps.db, deps.env ?? {})))());
+  const list = deps.items ?? (() => needsDecisions(deps.db, deps.env ?? {}, { limit: null }));
+  const wanted = wantedItems(list());
   const told = readArchive(deps.db, wanted);
   const done: Notified[] = [];
   let failures = 0;
@@ -79,7 +80,7 @@ export async function notifyNewDecisions(deps: NotifyDeps): Promise<Notified[]> 
 
     const result = await attempt(deps.notifier, textOf(item));
     if (result.ok) {
-      record(deps.db, SENT + identity, now);
+      record(deps.db, SENT_PREFIX + identity, now);
       forget(deps.db, failed?.key);
       done.push({ kind: item.kind, subject: item.subject, result: 'sent', cause: '' });
       failures = 0;
@@ -88,7 +89,7 @@ export async function notifyNewDecisions(deps: NotifyDeps): Promise<Notified[]> 
 
     const cause = bounded(oneLine(result.cause));
     forget(deps.db, failed?.key);
-    record(deps.db, `${FAILED}${identity}${CAUSE}${cause}`, now);
+    record(deps.db, `${FAILED_PREFIX}${identity}${CAUSE}${cause}`, now);
     done.push({ kind: item.kind, subject: item.subject, result: 'failed', cause });
     failures += 1;
     // A desktop that cannot be reached at all, or a run of failures, is not worth one more
@@ -138,7 +139,7 @@ function readArchive(db: DatabaseSync, wanted: Map<string, NeededDecision>): Arc
       forget(db, key);
       continue;
     }
-    if (key.startsWith(SENT)) archive.sent.add(identity);
+    if (key.startsWith(SENT_PREFIX)) archive.sent.add(identity);
     else archive.failed.set(identity, { key, sent_at: sentAt });
   }
   return archive;
@@ -146,9 +147,9 @@ function readArchive(db: DatabaseSync, wanted: Map<string, NeededDecision>): Arc
 
 /** The item a row of this feature names, or null when the row is not one this build writes. */
 function identityOf(key: string): string | null {
-  if (key.startsWith(SENT)) return key.slice(SENT.length);
-  if (!key.startsWith(FAILED)) return null;
-  const rest = key.slice(FAILED.length);
+  if (key.startsWith(SENT_PREFIX)) return key.slice(SENT_PREFIX.length);
+  if (!key.startsWith(FAILED_PREFIX)) return null;
+  const rest = key.slice(FAILED_PREFIX.length);
   const cut = rest.indexOf(CAUSE);
   return cut === -1 ? rest : rest.slice(0, cut);
 }
