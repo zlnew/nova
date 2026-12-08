@@ -8,42 +8,16 @@
 import { usageError } from '../../core/errors.ts';
 import { notifySendNotifier } from '../../notify/send.ts';
 import { DEFAULT_SETTINGS } from '../../service/settings.ts';
+import { MAX_PORT, SERVE_COMMAND, SERVE_VERB } from './serve-verb.ts';
 import { runService } from '../../service/server.ts';
 import type { CommandModule } from '../types.ts';
 import { VERSION } from '../version.ts';
 
-const MAX_PORT = 65_535;
-
 export const serveModule: CommandModule = {
-  name: 'serve',
-  summary: 'Run the service in the foreground: one per machine, the only writer of the state directory',
+  ...SERVE_COMMAND,
   verbs: [
     {
-      verb: null,
-      command: 'serve',
-      summary: 'Run the service: it holds the database, the API socket and, later, the UI',
-      usage: 'nova serve [--ui-port 7477] [--parallel 2] [--no-notify]',
-      positionals: [],
-      flags: [
-        {
-          name: 'ui-port',
-          kind: 'int',
-          placeholder: '<port>',
-          min: 0,
-          max: MAX_PORT,
-          description: 'Port the local UI listener asks for; 0 asks for a free one (default 7477)',
-        },
-        {
-          name: 'parallel',
-          kind: 'int',
-          placeholder: '<n>',
-          min: 1,
-          max: 64,
-          description: 'Verification runs side by side (default 2)',
-        },
-        { name: 'no-notify', kind: 'boolean', description: 'Do not send desktop notifications' },
-      ],
-      examples: ['nova serve', 'nova serve --parallel 4 --no-notify'],
+      ...SERVE_VERB,
       run: async (context) => {
         const uiPort = context.args.int('ui-port') ?? DEFAULT_SETTINGS.ui_port;
         if (uiPort > MAX_PORT) {

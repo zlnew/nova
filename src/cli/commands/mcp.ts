@@ -7,19 +7,13 @@
  */
 import { runStdioMcp } from '../../mcp/index.ts';
 import type { CommandModule } from '../types.ts';
+import { MCP_COMMAND, MCP_VERB } from './mcp-verb.ts';
 
 export const mcpModule: CommandModule = {
-  name: 'mcp',
-  summary: 'Serve the eight agent tools over stdio, for an MCP harness',
+  ...MCP_COMMAND,
   verbs: [
     {
-      verb: null,
-      command: 'mcp',
-      summary: 'Speak MCP over stdin and stdout; every tool is one call to the service',
-      usage: 'nova mcp',
-      positionals: [],
-      flags: [],
-      examples: ['nova mcp'],
+      ...MCP_VERB,
       run: async (context) => {
         await runStdioMcp({ env: context.env, cwd: context.cwd });
         return { data: null, silent: true };
