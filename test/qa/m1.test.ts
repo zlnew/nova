@@ -331,7 +331,7 @@ test('two repos are verified side by side, each from its own commit and checks',
     await fixture.dispose();
     throw error;
   });
-  const service = await startService(fixture.home, { env: fixture.env, args: ['--ui-port', '0', '--parallel', '2'] });
+  const service = await startService(fixture.home, { env: fixture.env, args: ['--ui-port', '0', '--parallel', '2', '--no-notify'] });
   const mcp = await connectMcp(fixture.home, fixture.env);
   try {
     const claim = async (task: string): Promise<string> =>
