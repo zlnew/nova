@@ -27,13 +27,14 @@
  *
  * What the read could not decide is left to the next read, not answered on a guess: a merge commit
  * this clone cannot read leaves the observation unconsumed, so the next cycle reads it again
- * rather than storing an etag that would hide it behind a 304 for good.
+ * rather than storing an etag that would hide it behind a 304 for good. The commit is read in the
+ * service's bare clone, made from the repository's own remote when no run has made it yet: the
+ * owner's working copy is not where a read fetches, and the `origin` it holds is not necessarily
+ * that remote.
  */
-import { existsSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { appendEvent } from '../core/events.ts';
 import { faultPoint } from '../core/fault.ts';
-import { bareClonePath } from '../runner/paths.ts';
 import { currencyOf, latestDoneRun, runIsPassing } from '../runner/current.ts';
 import type { RunRow } from '../runner/queue.ts';
 import { findManagedPr, type ManagedPrRow } from '../runner/queue.ts';
@@ -51,7 +52,8 @@ import {
 import { filesOfCommits, landedFilesOf, testPatternGlobs } from '../poller/cycle.ts';
 import { approvedConfig } from '../config/approved.ts';
 import type { Config } from '../config/model.ts';
-import { branchReader, fetchHeads, type BranchReader, type PollGitDeps, type PollRepoGit } from '../poller/git.ts';
+import { branchReader, fetchHeads, type BranchReader, type PollGitDeps } from '../poller/git.ts';
+import { serviceCloneOf } from '../poller/clone.ts';
 import type { LandingSeam, LandingWiring } from '../poller/cycle.ts';
 import type { PullObserver } from '../poller/reads.ts';
 import type { PullPayload } from '../publish/client.ts';
@@ -90,10 +92,11 @@ export type LandingOutcome =
   /** The read could not be acted on here, so it must not be consumed. */
   | { readonly kind: 'unreadable'; readonly cause: string };
 
-/** The repo columns a landing reads: where its clone is, and how the owner calls it. */
+/** The repo columns a landing reads: where its clone is made from, and how the owner calls it. */
 interface LandingRepo {
   readonly id: string;
   readonly local_path: string;
+  readonly remote_url: string;
   readonly gh_owner: string;
   readonly gh_name: string;
 }
@@ -103,22 +106,17 @@ function text(value: unknown): string {
 }
 
 function repoOf(db: DatabaseSync, repoId: string): LandingRepo | undefined {
-  const row = db.prepare('SELECT id, local_path, gh_owner, gh_name FROM repos WHERE id = ?').get(repoId) as
+  const row = db.prepare('SELECT id, local_path, remote_url, gh_owner, gh_name FROM repos WHERE id = ?').get(repoId) as
     | Record<string, unknown>
     | undefined;
   if (row === undefined) return undefined;
   return {
     id: text(row['id']),
     local_path: text(row['local_path']),
+    remote_url: text(row['remote_url']),
     gh_owner: text(row['gh_owner']),
     gh_name: text(row['gh_name']),
   };
-}
-
-/** The clone the object reads run in: the service's bare one, else the owner's own copy. */
-function gitOf(deps: PublishDeps, repo: LandingRepo): PollRepoGit {
-  const bare = bareClonePath(deps.layout.clones, repo.id);
-  return { clone: existsSync(bare) ? bare : repo.local_path, localPath: repo.local_path };
 }
 
 /** How git is called for one landing: the service's environment, and when it must stop. */
@@ -467,7 +465,11 @@ export async function recogniseLanding(
   const repo = repoOf(deps.db, pr.repo_id);
   if (repo === undefined) return { kind: 'unreadable', cause: 'the repo the pull request belongs to is gone' };
 
-  const git = gitOf(deps, repo);
+  const made = await serviceCloneOf(deps, repo);
+  // Nothing is read in the owner's working copy instead: a merge nobody could read is not a
+  // landing, so the observation is left unconsumed and the next cycle reads it again.
+  if (!made.ok) return { kind: 'unreadable', cause: made.cause };
+  const git = made.repo;
   const reader = branchReader(git, gitDeps(deps));
   let landedTree = await reader.treeOf(mergeCommit);
   if (landedTree === null) {

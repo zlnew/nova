@@ -25,7 +25,6 @@
  * cannot be read, a GitHub call that fails: each is a problem in the report, and the next cycle
  * tries again.
  */
-import { existsSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
 import type { Config } from '../config/model.ts';
@@ -33,12 +32,10 @@ import type { DecisionEnv } from '../decisions/kinds.ts';
 import { appendEvent } from '../core/events.ts';
 import type { PublishDeps } from '../publish/publish.ts';
 import { CLEAN_UPDATE_EVENT, contentHeadOf } from '../runner/content.ts';
-import { ensureBareClone } from '../runner/clone.ts';
-import { cloneLocks } from '../runner/lock.ts';
-import { bareClonePath } from '../runner/paths.ts';
 import { testPatternTable } from '../runner/integrity.ts';
 import { withTx } from '../store/db.ts';
-import { branchReader, fetchHeads, remoteHeadsOf, type CommitLine, type PollRepoGit } from './git.ts';
+import { serviceCloneOf } from './clone.ts';
+import { branchReader, fetchHeads, remoteHeadsOf, type CommitLine } from './git.ts';
 import { recordOutsideWork, reportedOutsideCommits, requirementsTouchedBy, type OutsideEntry, type OutsideInput } from './outside.ts';
 import { readOpenPullRequests, type PullObserver, type PullRead } from './reads.ts';
 import { reposOf, type PollRepo } from './repos.ts';
@@ -93,52 +90,6 @@ export interface PollReport {
   readonly outside: OutsideFound[];
   readonly reads: PullRead[];
   readonly problems: Array<{ readonly repo: string; readonly cause: string }>;
-}
-
-/** The clone the object reads run in: the service's bare one, made when a cycle finds none. */
-interface PollGit {
-  readonly ok: true;
-  readonly repo: PollRepoGit;
-}
-
-/** The clone could not be made, so nothing of this repository could be read. */
-interface PollGitFailed {
-  readonly ok: false;
-  readonly cause: string;
-}
-
-/**
- * The bare clone the watch reads in, made first when no run has made it yet.
- *
- * The owner's working copy is never the watch's clone: a fetch there would write the watch's refs
- * into the copy the owner works in, and the `origin` it has configured is not the repository's
- * remote (FR-609.1, FR-609.4). A clone that cannot be made — an unreachable remote — leaves the
- * branches of that repository unread for this cycle rather than read somewhere else.
- *
- * The clone is made under the lane the submissions and runs take it in, so a cycle and a run can
- * never be making or repairing the same clone at once.
- */
-async function pollGitOf(deps: PublishDeps, repo: PollRepo): Promise<PollGit | PollGitFailed> {
-  const bare = bareClonePath(deps.layout.clones, repo.id);
-  if (existsSync(bare)) return { ok: true, repo: { clone: bare, localPath: repo.local_path } };
-  try {
-    const clone = await cloneLocks.withClone(bare, () =>
-      ensureBareClone({
-        clonesDir: deps.layout.clones,
-        repoId: repo.id,
-        remoteUrl: repo.remote_url,
-        localPath: repo.local_path,
-        env: deps.env,
-        ...(deps.signal === undefined ? {} : { signal: deps.signal }),
-        ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
-      }),
-    );
-    return { ok: true, repo: { clone, localPath: repo.local_path } };
-  } catch (error) {
-    // Nothing is read from the owner's copy instead: a tip nobody could read is not a baseline,
-    // and the branch is left as it was for the next cycle to read again.
-    return { ok: false, cause: error instanceof Error ? error.message : String(error) };
-  }
 }
 
 /** The approved config, when one binds and its bytes can be read. */
@@ -457,7 +408,7 @@ async function watchRepo(
   if (repo.access === 'git_failed') {
     return { outside, problems: [repo.access_cause ?? 'the repo cannot reach its remote'] };
   }
-  const made = await pollGitOf(deps, repo);
+  const made = await serviceCloneOf(deps, repo);
   // A repository whose clone cannot be made is not read anywhere else and says so, the way a
   // remote that cannot be reached does: nothing of its branches is judged this cycle.
   if (!made.ok) return { outside, problems: [made.cause] };
