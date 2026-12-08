@@ -48,13 +48,16 @@ import {
   spreadOf,
   startBenchService,
   stateHome,
-  waitForQuiet,
+  waitForIdleMachine,
   type BenchGate,
   type BenchService,
 } from './support.ts';
 
 /** The entry point an install runs. */
 const CLI_ENTRY = new URL('../../bin/nova.js', import.meta.url).pathname;
+
+/** What the machine was doing when the measurement began, as the bench found it. */
+let machineState = '';
 
 /** Milliseconds a submission of the reference repo may take at p95 (NFR-06.3). */
 const SUBMIT_BUDGET_MS = 10_000;
@@ -274,7 +277,7 @@ if (benchEnabled()) {
       assertSourcesEntry();
       gate = await acquireBenchLock('machine');
       // Nothing else of this run may be measuring beside the bench: the numbers are the machine's.
-      await waitForQuiet('bench');
+      machineState = await waitForIdleMachine('bench');
       fixture = await build();
     });
 
@@ -284,7 +287,7 @@ if (benchEnabled()) {
     });
 
     test('NFR-06.3 NFR-07.1 a submit answers in 10 s and the first check starts within 20 s of the run being taken', async (t) => {
-      t.diagnostic(machineLine(machine()));
+      t.diagnostic(`${machineLine(machine())}\n${machineState}`);
       t.diagnostic(
         `reference repo: ${String(fixture.reference.historyMb)} MB of history, ${String(REFERENCE_ACS)} criteria in the report, a check that takes ${String(REFERENCE_CHECK_SECONDS)} s`,
       );

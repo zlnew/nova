@@ -185,60 +185,125 @@ export async function acquireBenchLock(label: string): Promise<BenchGate> {
 }
 
 /**
- * Waits until the other files of this test run are done, so the machine belongs to the bench.
+ * Waits until the machine has nothing else to do, so the bench measures the command.
  *
- * `node --test` starts as many files at once as the machine has cores, and a bench that measured
- * beside twelve of them would report the contention, not the command. Each test file is a child
- * of the runner, so the files still running are the runner's other children; the ones that are
- * only waiting for the bench lock are left out, because they are doing nothing.
+ * A test run starts as many files at once as the machine has cores, and a bench that measured
+ * beside them would report the contention instead of the command. Two readings decide it: the
+ * share of the one-second window in which the whole machine was idle, and how much processor the
+ * other files of this run took in it. A file waiting on a service takes nothing, so it does not
+ * hold the bench up — which is why this asks about load and not about who is still running.
  *
- * Off Linux there is no `/proc` to ask, and the wait is skipped: the numbers then carry whatever
- * else the machine was doing.
+ * The wait is bounded: a run that is busy for longer than the deadline is measured anyway, and
+ * what the machine was doing then is reported beside the numbers. Off Linux there is no `/proc`
+ * to ask, and the wait is skipped.
  */
-export async function waitForQuiet(label: string, timeoutMs = 45 * 60 * 1000): Promise<void> {
-  if (process.platform !== 'linux') return;
-  const runner = process.ppid;
-  const deadline = Date.now() + timeoutMs;
+export async function waitForIdleMachine(
+  label: string,
+  options: { readonly maxWaitMs?: number | undefined } = {},
+): Promise<string> {
+  if (process.platform !== 'linux') return `${label}: the machine was not read (no /proc on this platform)`;
+  const deadline = Date.now() + (options.maxWaitMs ?? 5 * 60 * 1000);
+  const from = Date.now();
   for (;;) {
-    const busy = siblingsOf(runner).filter((pid) => !isWaitingPid(pid));
-    if (busy.length === 0) return;
-    if (Date.now() > deadline) {
-      throw new Error(`${label}: ${String(busy.length)} other test files were still running after ${String(timeoutMs)} ms`);
+    const others = otherFilesOf(process.ppid);
+    const before = new Map<number, number>();
+    for (const pid of others) {
+      const used = cpuSecondsOf(pid);
+      if (used !== undefined) before.set(pid, used);
     }
-    await sleep(200);
+    const machineBefore = machineCpu();
+    await sleep(1_000);
+    const machineAfter = machineCpu();
+    let othersCpu = 0;
+    for (const [pid, used] of before) {
+      const now = cpuSecondsOf(pid);
+      if (now !== undefined) othersCpu += Math.max(0, now - used);
+    }
+    const total = machineAfter.total - machineBefore.total;
+    const idle = total <= 0 ? 1 : (machineAfter.idle - machineBefore.idle) / total;
+    const waited = Date.now() - from;
+    if (idle >= 0.6 && othersCpu <= 0.05) {
+      return `${label}: measured with the machine ${String(Math.round(idle * 100))}% idle (waited ${String(waited)} ms)`;
+    }
+    if (Date.now() > deadline) {
+      return `${label}: measured while the machine was ${String(Math.round(idle * 100))}% idle and other files used ${othersCpu.toFixed(2)} s of it in the second before`;
+    }
   }
 }
 
-/** The other files of this run: the children of the runner that are not this process. */
-function siblingsOf(runner: number): number[] {
+/** The test files of this run that are not benches: those are the ones that measure beside one. */
+function otherFilesOf(runner: number): number[] {
   const found: number[] = [];
   for (const entry of readdirSync('/proc')) {
     if (!/^[0-9]+$/.test(entry)) continue;
     const pid = Number(entry);
     if (pid === process.pid) continue;
-    if (parentOf(pid) === runner) found.push(pid);
+    if (parentOf(pid) !== runner) continue;
+    if (isBenchFile(pid)) continue;
+    found.push(pid);
   }
   return found;
 }
 
 function parentOf(pid: number): number | undefined {
+  const stat = readStat(pid);
+  if (stat === undefined) return undefined;
+  return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+}
+
+/** True for a process of one of the bench files, which wait for the lock rather than work. */
+function isBenchFile(pid: number): boolean {
   try {
-    const stat = readFileSync(`/proc/${String(pid)}/stat`, 'utf8');
-    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-    return Number(fields[1]);
+    return readFileSync(`/proc/${String(pid)}/cmdline`, 'utf8').includes('test/bench/');
+  } catch {
+    return false;
+  }
+}
+
+function readStat(pid: number): string | undefined {
+  try {
+    return readFileSync(`/proc/${String(pid)}/stat`, 'utf8');
   } catch {
     return undefined;
   }
 }
 
-/** True for a process that is only waiting for the bench lock, and so is not using the machine. */
-function isWaitingPid(pid: number): boolean {
+/** Processor seconds a process and every child it has waited for have used, ever. */
+function cpuSecondsOf(pid: number): number | undefined {
+  const stat = readStat(pid);
+  if (stat === undefined) return undefined;
+  const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+  const ticks =
+    Number(fields[11] ?? 0) + Number(fields[12] ?? 0) + Number(fields[13] ?? 0) + Number(fields[14] ?? 0);
+  return ticks / clockTicksPerSecond();
+}
+
+/** The machine's processor totals, as `/proc/stat` sums them: busy and idle since boot. */
+function machineCpu(): { readonly total: number; readonly idle: number } {
   try {
-    const cmdline = readFileSync(`/proc/${String(pid)}/cmdline`, 'utf8');
-    return cmdline.includes('/test/bench/') || cmdline.includes('test/bench/');
+    const line = readFileSync('/proc/stat', 'utf8').split('\n')[0] ?? '';
+    const values = line.trim().split(/\s+/).slice(1).map(Number);
+    return {
+      total: values.reduce((sum, value) => sum + value, 0),
+      idle: (values[3] ?? 0) + (values[4] ?? 0),
+    };
   } catch {
-    return false;
+    return { total: 0, idle: 0 };
   }
+}
+
+let ticksPerSecond: number | undefined;
+
+function clockTicksPerSecond(): number {
+  if (ticksPerSecond !== undefined) return ticksPerSecond;
+  try {
+    const out = execFileSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }).trim();
+    const value = Number.parseInt(out, 10);
+    ticksPerSecond = Number.isFinite(value) && value > 0 ? value : 100;
+  } catch {
+    ticksPerSecond = 100;
+  }
+  return ticksPerSecond;
 }
 
 function isStale(path: string, staleMs: number): boolean {

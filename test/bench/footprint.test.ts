@@ -37,12 +37,15 @@ import {
   spreadOf,
   startBenchService,
   stateHome,
-  waitForQuiet,
+  waitForIdleMachine,
   type BenchGate,
   type BenchService,
 } from './support.ts';
 
 const CLI_ENTRY = new URL('../../bin/nova.js', import.meta.url).pathname;
+
+/** What the machine was doing when the measurement began, as the bench found it. */
+let machineState = '';
 
 /** Megabytes of resident memory the idle service may average (NFR-11.1). */
 const RSS_BUDGET_MB = 150;
@@ -165,7 +168,7 @@ if (benchEnabled()) {
       assertSourcesEntry();
       gate = await acquireBenchLock('machine');
       // Nothing else of this run may be measuring beside the bench: the numbers are the machine's.
-      await waitForQuiet('bench');
+      machineState = await waitForIdleMachine('bench');
       fixture = await build();
     });
 
@@ -175,7 +178,7 @@ if (benchEnabled()) {
     });
 
     test('NFR-11.1 an idle service with 10 repos averages 150 MB RSS and 1% of one CPU over 10 minutes', async (t) => {
-      t.diagnostic(machineLine(machine()));
+      t.diagnostic(`${machineLine(machine())}\n${machineState}`);
       t.diagnostic(
         `store: ${String(fixture.store.repos.length)} registered repos, no tasks, no runs; free memory at start ${String(freeGiB())} GiB`,
       );

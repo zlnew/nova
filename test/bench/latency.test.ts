@@ -31,13 +31,16 @@ import {
   spreadOf,
   startBenchService,
   stateHome,
-  waitForQuiet,
+  waitForIdleMachine,
   type BenchGate,
   type BenchService,
 } from './support.ts';
 
 /** The entry point an install runs; a checkout without a build runs the sources from it. */
 const CLI_ENTRY = new URL('../../bin/nova.js', import.meta.url).pathname;
+
+/** What the machine was doing when the measurement began, as the bench found it. */
+let machineState = '';
 
 /** Milliseconds a CLI read may take at p95 (NFR-06.1). */
 const READ_BUDGET_MS = 300;
@@ -156,7 +159,7 @@ if (benchEnabled()) {
       assertSourcesEntry();
       gate = await acquireBenchLock('machine');
       // Nothing else of this run may be measuring beside the bench: the numbers are the machine's.
-      await waitForQuiet('bench');
+      machineState = await waitForIdleMachine('bench');
       fixture = await build();
     });
 
@@ -166,7 +169,7 @@ if (benchEnabled()) {
     });
 
     test('NFR-06.1 read commands answer in p95 300 ms with 1,000 tasks', async (t) => {
-      t.diagnostic(machineLine(machine()));
+      t.diagnostic(`${machineLine(machine())}\n${machineState}`);
       const commands: ReadCommand[] = [
         { name: 'nova status --json', args: ['status'] },
         { name: 'nova task list --json (1,000 tasks)', args: ['task', 'list'] },
@@ -208,7 +211,7 @@ if (benchEnabled()) {
     });
 
     test('NFR-06.1 claim, context, note and release answer in p95 1 s with 1,000 tasks', async (t) => {
-      t.diagnostic(machineLine(machine()));
+      t.diagnostic(`${machineLine(machine())}\n${machineState}`);
       const key = fixture.store.readyTaskKey;
       const commands = ['claim', 'context', 'note', 'release'] as const;
       const samples = new Map<string, number[]>(commands.map((command) => [command, []]));
@@ -241,7 +244,7 @@ if (benchEnabled()) {
     });
 
     test('NFR-06.4 every UI page renders server-side in p95 500 ms with 1,000 tasks', async (t) => {
-      t.diagnostic(machineLine(machine()));
+      t.diagnostic(`${machineLine(machine())}\n${machineState}`);
       const pages = [
         '/decisions',
         '/workspaces',
