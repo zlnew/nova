@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { layoutOf } from '../../src/service/home.ts';
 import { startService } from '../../src/service/server.ts';
-import { countRows, nonLoopbackAddress, PASSPHRASE, send, uiSandbox } from './helpers.ts';
+import { countRows, nonLoopbackAddress, PASSPHRASE, sameOrigin, send, uiSandbox } from './helpers.ts';
 
 test('FR-804.1 NFR-01.1 the UI listens on loopback only and refuses every other local address', async () => {
   const ui = await uiSandbox();
@@ -37,7 +37,8 @@ test('FR-804.1 the service starts the UI listener after its socket and stops it 
     assert.ok(service.ui !== undefined, 'the service started the UI it was asked for');
     assert.equal(service.ui.origin, `http://127.0.0.1:${service.ui.port}`);
     const answer = await send(service.ui.port, '/', { headers: { host: `127.0.0.1:${service.ui.port}` } });
-    assert.equal(answer.status, 404, 'only the decision form exists so far');
+    assert.equal(answer.status, 302, 'the root path sends a reader to the decision list');
+    assert.equal(answer.headers['location'], '/decisions');
     assert.match(String(answer.headers['content-type']), /text\/html/);
 
     await service.close();
@@ -49,6 +50,37 @@ test('FR-804.1 the service starts the UI listener after its socket and stops it 
   } finally {
     await service.close();
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('the root path redirects to the decision list and answers every other way as a view does', async () => {
+  const ui = await uiSandbox();
+  try {
+    const home = await ui.get('/');
+    assert.equal(home.status, 302, 'the root path sends a reader to the list');
+    assert.equal(home.headers['location'], '/decisions', 'and names the list it sends them to');
+    assert.match(String(home.headers['content-type']), /text\/html/, 'the answer is still a page');
+    assert.equal(home.headers['cache-control'], 'no-store', 'a redirect is as uncacheable as a page');
+
+    const withQuery = await ui.get('/?state=READY');
+    assert.equal(withQuery.status, 302, 'a query leaves the redirect where it is');
+    assert.equal(withQuery.headers['location'], '/decisions');
+
+    const head = await send(ui.port, '/', { method: 'HEAD', headers: sameOrigin(ui.port) });
+    assert.equal(head.status, 302, 'a HEAD reads the redirect the same way');
+    assert.equal(head.headers['location'], '/decisions');
+
+    const posted = await ui.post('/', {});
+    assert.equal(posted.status, 405, 'the root path takes no post, as no view does');
+    assert.match(String(posted.headers['content-type']), /text\/html/);
+
+    const foreign = await ui.get('/', { host: 'evil.example:80' });
+    assert.equal(foreign.status, 403, 'the redirect passes the same host check as every other route');
+
+    const unknown = await ui.get('/nowhere');
+    assert.equal(unknown.status, 404, 'a path no view serves is still not found');
+  } finally {
+    await ui.dispose();
   }
 });
 
