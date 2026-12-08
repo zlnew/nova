@@ -6,6 +6,7 @@
  * service process.
  */
 import type { DatabaseSync } from 'node:sqlite';
+import type { PublishDeps } from '../publish/publish.ts';
 import type { ServiceLogger } from './log.ts';
 import type { ServiceSettings } from './settings.ts';
 
@@ -37,4 +38,9 @@ export interface ServiceContext {
    * worker with it so the verification starts at once rather than at the next idle check.
    */
   readonly runs?: RunWaker | undefined;
+  /**
+   * What a step that reaches GitHub and the state directory reads, when the service has one:
+   * the one limiter and token store of the process, never a second copy made per call.
+   */
+  readonly publish?: PublishDeps | undefined;
 }

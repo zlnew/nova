@@ -46,3 +46,14 @@ function withinLimit(text: string): string {
 export function pullTitle(key: string, objective: string): string {
   return withinLimit(`${key}: ${oneLine(objective)}`);
 }
+
+/**
+ * A title from a text that was not written for a title.
+ *
+ * A pull request that belongs to no task has no key and no objective to name it: it is the
+ * branches, or a title the caller passed, and either can hold a line break or be longer than
+ * GitHub takes. The same bound applies, so the pull request is opened rather than refused.
+ */
+export function titled(text: string): string {
+  return withinLimit(oneLine(text));
+}

@@ -197,7 +197,10 @@ function pointersOf(text: string): readonly string[] {
  * Only the requirements the task cites are read, and only a criterion whose pointers let a check
  * prove it can be linked from that check's results.
  */
-export function criteriaOf(db: DatabaseSync, repoId: string, run: RunRow, task: TaskRow): ScopedCriterion[] {
+export function criteriaOf(db: DatabaseSync, repoId: string, run: RunRow, task: TaskRow | null): ScopedCriterion[] {
+  // A pull request that belongs to no task cites nothing, so no criterion is read for it: what
+  // its checks prove is about the change, and there is no requirement it was opened for.
+  if (task === null) return [];
   const digests = [...new Set(Object.values(run.spec_digests))];
   const wanted = new Set(task.req_ids);
   if (digests.length === 0 || wanted.size === 0) return [];
@@ -398,7 +401,7 @@ export function gateResults(
 }
 
 /** The outcome word the run and its pull request record. */
-export type RunOutcome = 'changes_requested' | 'blocked' | 'needs_approval' | 'review' | 'verified';
+export type RunOutcome = 'changes_requested' | 'blocked' | 'failed' | 'needs_approval' | 'review' | 'verified';
 
 export interface Outcome {
   readonly state: 'CHANGES_REQUESTED' | 'BLOCKED' | 'NEEDS_APPROVAL' | 'REVIEW' | 'VERIFIED';
@@ -423,7 +426,7 @@ export const MAX_FAILURES = 3;
  * the owner instead of sending it back (FR-205.2). NEEDS_APPROVAL is the owner's decision to
  * take, not a failed attempt, so it uses no retry (FR-205.1) and leaves the count as it was.
  */
-export function outcomeOf(verdicts: readonly GateVerdict[], ownerReview: boolean, failures = 0): Outcome {
+export function outcomeOf(verdicts: readonly GateVerdict[], ownerReview: boolean, failures = 0, noTask = false): Outcome {
   const failed = verdicts.filter((verdict) => verdict.result !== 'PASS' && verdict.result !== 'WAIVED');
   if (failed.length === 0) {
     return ownerReview
@@ -431,6 +434,9 @@ export function outcomeOf(verdicts: readonly GateVerdict[], ownerReview: boolean
       : { state: 'VERIFIED', word: 'verified', gates: verdicts, counted: false };
   }
   if (failed.some((verdict) => verdict.kind === 'code')) {
+    // A pull request that belongs to no task has no retries and no BLOCKED: a failing change is
+    // `failed`, and the next head or the next target tip judges it again (C§10, FR-408.2).
+    if (noTask) return { state: 'CHANGES_REQUESTED', word: 'failed', gates: verdicts, counted: false };
     return failures + 1 >= MAX_FAILURES
       ? { state: 'BLOCKED', word: 'blocked', gates: verdicts, counted: true }
       : { state: 'CHANGES_REQUESTED', word: 'changes_requested', gates: verdicts, counted: true };
@@ -506,7 +512,7 @@ function settle(db: DatabaseSync, input: FinishInput): FinishResult {
     db.prepare("UPDATE runs SET state = 'interrupted' WHERE id = ? AND state = 'running'").run(run.id);
     return { kind: 'dropped', reason: 'its pull request is gone' };
   }
-  const task = pr.task_id === null ? undefined : findTaskById(db, pr.task_id);
+  const task = pr.task_id === null ? null : (findTaskById(db, pr.task_id) ?? null);
   const key = task?.key ?? '';
 
   if (input.aborted) {
@@ -531,20 +537,20 @@ function settle(db: DatabaseSync, input: FinishInput): FinishResult {
     interrupt(db, run, task, pr, moved, input.now);
     return { kind: 'dropped', reason: moved };
   }
-  // `movedSince` answered null only with a task that still waits for this run.
-  const waiting = task as TaskRow;
+  // `movedSince` answered null only where the pull request still waits for this run.
+  const waiting = task;
 
   // What the gates came to, as the reader sees it: a gate a live waiver names reads as WAIVED,
   // and its evidence row keeps the failure it recorded.
   const judged = gateResults(input.result, input.blobs, criteriaOf(db, pr.repo_id, run, waiting));
-  const waived = waivedGates(db, { task_id: waiting.id, pr_id: pr.id }, input.now);
+  const waived = waivedGates(db, { task_id: waiting?.id ?? null, pr_id: pr.id }, input.now);
   const verdicts = waivedVerdicts(judged.verdicts, waived);
   const rows = judged.rows;
   // A review is bound to the content of the pull request, so a run of content the owner already
   // accepted passes the owner gate without asking them again.
   const content = contentHeadOf(db, pr.id, run.head);
   const covered = pr.review_head !== null && contentHeadOf(db, pr.id, pr.review_head) === content;
-  const outcome = outcomeWithReview(outcomeOf(verdicts, input.owner_review, waiting.failures), covered);
+  const outcome = outcomeWithReview(outcomeOf(verdicts, input.owner_review, waiting?.failures ?? 0, waiting === null), covered);
 
   // The judged columns are written before the evidence that freezes them, and the state and
   // outcome after it, so the row never holds a verdict its own evidence cannot explain.
@@ -585,6 +591,8 @@ function settle(db: DatabaseSync, input: FinishInput): FinishResult {
 
   db.prepare("UPDATE runs SET state = 'done', outcome = ? WHERE id = ?").run(outcome.word, run.id);
   db.prepare('UPDATE managed_prs SET state = ?, content_head = ? WHERE id = ?').run(outcome.word, content, pr.id);
+
+  if (waiting === null) return { kind: 'done', task: '', outcome: outcome.word };
 
   transition(db, {
     key: waiting.key,
@@ -633,11 +641,17 @@ function movedSince(
   db: DatabaseSync,
   run: RunRow,
   pr: ManagedPrRow,
-  task: TaskRow | undefined,
+  task: TaskRow | null,
   input: FinishInput,
 ): string | null {
-  if (task === undefined) return 'its task is gone';
-  if (task.state !== 'VERIFYING') return `its task is ${task.state}`;
+  // A pull request that belongs to no task waits for its run while it is verifying; one that was
+  // moved on — merged or closed while the run went — says so and the outcome is dropped.
+  if (task === null) {
+    if (pr.task_id !== null) return 'its task is gone';
+    if (pr.state !== 'verifying') return `the pull request is ${pr.state}`;
+  } else {
+    if (task.state !== 'VERIFYING') return `its task is ${task.state}`;
+  }
   if (pr.head_sha !== run.head) return 'the pull request holds another head';
   const approved = approvedVersion(db, pr.repo_id);
   if (approved === undefined) return 'no config version is approved any more';
@@ -646,11 +660,10 @@ function movedSince(
 }
 
 /** Puts a run and its task back where a stop found them, with nothing judged. */
-function requeue(db: DatabaseSync, run: RunRow, task: TaskRow | undefined, pr: ManagedPrRow): void {
+function requeue(db: DatabaseSync, run: RunRow, task: TaskRow | null, pr: ManagedPrRow): void {
   db.prepare("UPDATE runs SET state = 'queued' WHERE id = ? AND state = 'running'").run(run.id);
-  if (pr.task_id === null) return;
-  db.prepare("UPDATE managed_prs SET state = 'queued' WHERE id = ?").run(pr.id);
-  if (task === undefined || task.state !== 'VERIFYING') return;
+  db.prepare("UPDATE managed_prs SET state = 'queued' WHERE id = ? AND state = 'verifying'").run(pr.id);
+  if (task === null || task.state !== 'VERIFYING') return;
   transition(db, {
     key: task.key,
     to: 'SUBMITTED',
@@ -665,14 +678,14 @@ function requeue(db: DatabaseSync, run: RunRow, task: TaskRow | undefined, pr: M
 function interrupt(
   db: DatabaseSync,
   run: RunRow,
-  task: TaskRow | undefined,
+  task: TaskRow | null,
   pr: ManagedPrRow,
   cause: string,
   now: Date,
 ): void {
   db.prepare("UPDATE runs SET state = 'interrupted' WHERE id = ? AND state = 'running'").run(run.id);
-  if (task === undefined || task.state !== 'VERIFYING') return;
-  db.prepare("UPDATE managed_prs SET state = 'queued' WHERE id = ?").run(pr.id);
+  db.prepare("UPDATE managed_prs SET state = 'queued' WHERE id = ? AND state = 'verifying'").run(pr.id);
+  if (task === null || task.state !== 'VERIFYING') return;
   transition(db, {
     key: task.key,
     to: 'SUBMITTED',
@@ -720,14 +733,17 @@ export function unreachedAttempts(db: DatabaseSync, run: RunRow): number {
 function block(
   db: DatabaseSync,
   run: RunRow,
-  task: TaskRow | undefined,
+  task: TaskRow | null,
   pr: ManagedPrRow,
   cause: string,
   attempts: number,
   now: Date,
 ): void {
   db.prepare("UPDATE runs SET state = 'interrupted' WHERE id = ? AND state = 'running'").run(run.id);
-  if (task === undefined || task.state !== 'VERIFYING') return;
+  // A pull request that belongs to no task has no BLOCKED to wait for: the repeated failure is
+  // reported on the row, and the next cycle that finds the head moved judges it again.
+  if (task === null) return;
+  if (task.state !== 'VERIFYING') return;
   db.prepare("UPDATE managed_prs SET state = 'failed' WHERE id = ?").run(pr.id);
   transition(db, {
     key: task.key,
@@ -764,7 +780,7 @@ export function abandonRun(db: DatabaseSync, input: AbandonInput): boolean {
       tx.prepare("UPDATE runs SET state = 'interrupted' WHERE id = ? AND state = 'running'").run(run.id);
       return true;
     }
-    const task = pr.task_id === null ? undefined : findTaskById(tx, pr.task_id);
+    const task = pr.task_id === null ? null : (findTaskById(tx, pr.task_id) ?? null);
     interrupt(tx, run, task, pr, input.cause, input.now);
     return true;
   });

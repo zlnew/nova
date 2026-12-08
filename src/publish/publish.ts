@@ -28,15 +28,16 @@ import { findManagedPr, findRun, type ManagedPrRow, type RunRow } from '../runne
 import { findTaskById, type TaskRow } from '../tasks/store.ts';
 import { approvedRequirements } from '../specs/approved.ts';
 import { WAIVABLE_GATES, waivedGates } from '../waivers/live.ts';
-import { composeBody, novaSection, type BodyFacts, type BodyGate, type BodyRule } from './body.ts';
+import { composeBody, composePrBody, novaSection, type BodyFacts, type BodyGate, type BodyRule } from './body.ts';
 import { createGitHubApi, serialize, type GitHubApi, type GitHubFailure } from './client.ts';
 import { statusOf } from './description.ts';
 import { systemClock, type GitHubLimiter, type LimiterClock } from './limiter.ts';
 import { publishMergeResult } from './merged.ts';
 import { ensurePull, closePull, pullStateOf, type EnsurePullResult } from './pr.ts';
+import { verdictStillHolds } from '../poller/statuses.ts';
 import { pushCommit } from './push.ts';
-import { postVerifyStatus, type StatusResult } from './status.ts';
-import { pullTitle } from './title.ts';
+import { postedStatusOn, postVerifyStatus, type StatusResult } from './status.ts';
+import { pullTitle, titled } from './title.ts';
 
 /**
  * The longest a publishing step — the one before a run in particular — may spend waiting on
@@ -87,11 +88,11 @@ export type PublishOutcome =
   | { readonly kind: 'failed'; readonly cause: string }
   | { readonly kind: 'skipped'; readonly cause: string };
 
-/** One run as the publish steps need it. */
+/** One run as the publish steps need it. A pull request that belongs to no task has no task. */
 export interface RunSubject {
   readonly run: RunRow;
   readonly pr: ManagedPrRow;
-  readonly task: TaskRow;
+  readonly task: TaskRow | null;
 }
 
 interface RepoRowForPublish {
@@ -164,8 +165,43 @@ function factsOf(db: DatabaseSync, deps: PublishDeps, pr: ManagedPrRow, task: Ta
   };
 }
 
+/**
+ * The body and title a pull request step writes, for a task's pull request or one that has none.
+ *
+ * A task's pull request is generated from the task record; one that belongs to no task says what
+ * it is — the branches, the rule, the profile and the trust level — because there is no task to
+ * describe it. Both keep the gate results in the marked section, and an adopted body is only ever
+ * given that section.
+ */
+function bodyFor(
+  db: DatabaseSync,
+  deps: PublishDeps,
+  pr: ManagedPrRow,
+  task: TaskRow | null,
+  section: string,
+  wantedTitle?: string | undefined,
+): { readonly body: string; readonly title: string } {
+  if (task !== null) {
+    return { body: composeBody(factsOf(db, deps, pr, task), section), title: pullTitle(task.key, task.objective) };
+  }
+  const rule = ruleOf(db, deps, pr);
+  return {
+    body: composePrBody(
+      {
+        source: pr.source,
+        target: pr.target,
+        rule,
+        profile: pr.profile,
+        trust: trustOf(db, pr.repo_id, pr.target),
+      },
+      section,
+    ),
+    title: wantedTitle === undefined || wantedTitle.trim() === '' ? titled(`${pr.source} -> ${pr.target}`) : titled(wantedTitle),
+  };
+}
+
 /** How many gates a live waiver showed as WAIVED when a run was settled, for `(N waived)`. */
-function waivedCount(db: DatabaseSync, scope: { readonly task_id: string; readonly pr_id: string }, runId: string, now: Date): number {
+function waivedCount(db: DatabaseSync, scope: { readonly task_id: string | null; readonly pr_id: string }, runId: string, now: Date): number {
   const row = db
     .prepare("SELECT data_json FROM events WHERE type = 'task.transition' AND json_extract(data_json, '$.run') = ? ORDER BY seq DESC LIMIT 1")
     .get(runId) as Record<string, unknown> | undefined;
@@ -193,7 +229,7 @@ function waivedCount(db: DatabaseSync, scope: { readonly task_id: string; readon
 }
 
 /** The gate rows a run wrote, with the live waivers shown as WAIVED (FR-409.2). */
-function gatesOf(db: DatabaseSync, scope: { readonly task_id: string; readonly pr_id: string }, runId: string, now: Date): BodyGate[] {
+function gatesOf(db: DatabaseSync, scope: { readonly task_id: string | null; readonly pr_id: string }, runId: string, now: Date): BodyGate[] {
   const waived = waivedGates(db, scope, now);
   const rows = db.prepare('SELECT gate, check_name, result FROM evidence WHERE run_id = ? ORDER BY rowid').all(runId) as Array<
     Record<string, unknown>
@@ -263,12 +299,12 @@ function noteShared(deps: PublishDeps, repoId: string, number: number, branch: s
 function liveRow(
   deps: PublishDeps,
   subject: RunSubject,
-): { readonly pr: ManagedPrRow; readonly task: TaskRow } | { readonly skipped: string } {
+): { readonly pr: ManagedPrRow; readonly task: TaskRow | null } | { readonly skipped: string } {
   const pr = findManagedPr(deps.db, subject.pr.id);
   if (pr === undefined) return { skipped: 'the pull request is not there any more' };
-  const task = pr.task_id === null ? undefined : findTaskById(deps.db, pr.task_id);
-  if (task === undefined) return { skipped: 'the task the pull request belongs to is not there any more' };
-  if (task.state === 'CANCELLED') return { skipped: 'the task was cancelled' };
+  const task = pr.task_id === null ? null : (findTaskById(deps.db, pr.task_id) ?? null);
+  if (pr.task_id !== null && task === null) return { skipped: 'the task the pull request belongs to is not there any more' };
+  if (task !== null && task.state === 'CANCELLED') return { skipped: 'the task was cancelled' };
   if (pr.state === 'closed') return { skipped: 'the pull request is closed' };
   return { pr, task };
 }
@@ -331,25 +367,30 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
   const beforePush = gone(deps, subject);
   if (beforePush !== null) return { kind: 'skipped', cause: beforePush };
 
-  const pushed = await pushCommit({
-    db: deps.db,
-    clone: bareClonePath(deps.layout.clones, repo.id),
-    localPath: repo.local_path,
-    repoId: repo.id,
-    branch: live.pr.source,
-    commit: subject.run.head,
-    now,
-    taskId: live.pr.task_id,
-    // The approved config says which branches no task may work on, so the push step reads it: a
-    // branch the owner protected is never a branch a task pushes its own commit to.
-    decisions: { blobs: deps.blobs ?? createBlobStore(deps.layout.blobs) } satisfies DecisionEnv,
-    env: deps.env,
-    ...(deps.signal === undefined ? {} : { signal: deps.signal }),
-    ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
-  });
-  if (pushed.kind === 'failed') {
-    note(deps, 'pr.push_failed', { branch: live.pr.source, cause: pushed.cause });
-    return { kind: 'push-failed', cause: pushed.cause };
+  // A pull request that belongs to no task is never pushed for: the branch is the owner's, and
+  // opening or adopting a pull request wrote nothing to it (FR-602.2). A task's submission is
+  // pushed to its own branch before anything is said about it (FR-601.1).
+  if (live.pr.task_id !== null) {
+    const pushed = await pushCommit({
+      db: deps.db,
+      clone: bareClonePath(deps.layout.clones, repo.id),
+      localPath: repo.local_path,
+      repoId: repo.id,
+      branch: live.pr.source,
+      commit: subject.run.head,
+      now,
+      taskId: live.pr.task_id,
+      // The approved config says which branches no task may work on, so the push step reads it: a
+      // branch the owner protected is never a branch a task pushes its own commit to.
+      decisions: { blobs: deps.blobs ?? createBlobStore(deps.layout.blobs) } satisfies DecisionEnv,
+      env: deps.env,
+      ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+      ...(deps.timeoutMs === undefined ? {} : { timeoutMs: deps.timeoutMs }),
+    });
+    if (pushed.kind === 'failed') {
+      note(deps, 'pr.push_failed', { branch: live.pr.source, cause: pushed.cause });
+      return { kind: 'push-failed', cause: pushed.cause };
+    }
   }
 
   // The row is read again: a submission or an adoption may have moved the pull request since the
@@ -358,7 +399,6 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
   if ('skipped' in again) return { kind: 'skipped', cause: again.skipped };
   const pr = again.pr;
   const task = again.task;
-  const facts = factsOf(deps.db, deps, pr, task);
   const section = novaSection({
     outcome: 'queued',
     run: subject.run.id,
@@ -366,17 +406,18 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
     target_tip: subject.run.target_tip ?? '',
     gates: [],
   });
+  const written = bodyFor(deps.db, deps, pr, task, section);
   const ensured = await ensurePull({
     db: deps.db,
     api: ready.api,
     pr,
-    body: composeBody(facts, section),
+    body: written.body,
     section,
-    title: pullTitle(task.key, task.objective),
+    title: written.title,
     stillLive: () => gone(deps, subject),
   });
   if (!ensured.ok) return notEnsured(ensured);
-  if (ensured.shared) noteShared(deps, repo.id, ensured.number, pr.source, task.key);
+  if (ensured.shared) noteShared(deps, repo.id, ensured.number, pr.source, task?.key ?? `#${String(ensured.number)}`);
 
   // A cancel that landed while the pull request was being opened leaves it opened: it is closed
   // by the same step the cancel cycle uses, and no status is posted for it.
@@ -392,7 +433,7 @@ async function submission(deps: PublishDeps, subject: RunSubject): Promise<Publi
     repoId: repo.id,
     sha: subject.run.head,
     state: 'queued',
-    trust: facts.trust.level,
+    trust: trustOf(deps.db, repo.id, pr.target).level,
     now,
   });
   note(deps, 'pr.published', { repo: repo.id, number: ensured.number, created: ensured.created, branch: pr.source });
@@ -467,10 +508,12 @@ async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishO
 
   // What the run would land goes on the branch before anything is said about it: the owner reads,
   // and a merge names, the commit the run published rather than the head it was built from
-  // (FR-601.2). A push that did not land is reported and tried again on the next cycle, and the
-  // verdict it belongs to is already written.
-  const merged = await publishMergeResult(deps, live.pr, live.task, findRun(deps.db, subject.run.id) ?? subject.run);
-  if (merged.kind === 'failed') return { kind: 'push-failed', cause: merged.cause };
+  // (FR-601.2). A pull request that belongs to no task is never pushed to — the run publishes the
+  // head it judged, and one that is not up to date is the branch's owner's to update (A§7).
+  if (live.task !== null) {
+    const merged = await publishMergeResult(deps, live.pr, live.task, findRun(deps.db, subject.run.id) ?? subject.run);
+    if (merged.kind === 'failed') return { kind: 'push-failed', cause: merged.cause };
+  }
 
   // The owner can cancel a task while its merge result is on its way: what the row says after the
   // push is what counts, so a cancelled task is never told its change is verified.
@@ -480,7 +523,7 @@ async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishO
   const task = afterPush.task;
 
   const run = findRun(deps.db, subject.run.id) ?? subject.run;
-  const scope = { task_id: task.id, pr_id: pr.id };
+  const scope = { task_id: task?.id ?? null, pr_id: pr.id };
   const outcome = run.outcome ?? pr.state;
   const section = novaSection({
     outcome,
@@ -490,17 +533,17 @@ async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishO
     gates: gatesOf(deps.db, scope, run.id, now),
   });
 
-  const facts = factsOf(deps.db, deps, pr, task);
+  const written = bodyFor(deps.db, deps, pr, task, section);
   const ensured = await ensurePull({
     db: deps.db,
     api: ready.api,
     pr,
-    body: composeBody(facts, section),
+    body: written.body,
     section,
-    title: pullTitle(task.key, task.objective),
+    title: written.title,
   });
   if (!ensured.ok) return notEnsured(ensured);
-  if (ensured.shared) noteShared(deps, repo.id, ensured.number, pr.source, task.key);
+  if (ensured.shared) noteShared(deps, repo.id, ensured.number, pr.source, task?.key ?? `#${String(ensured.number)}`);
 
   const status = await postVerifyStatus({
     db: deps.db,
@@ -508,7 +551,7 @@ async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishO
     repoId: repo.id,
     sha: run.published ?? run.head,
     state: run.outcome ?? pr.state,
-    trust: facts.trust.level,
+    trust: trustOf(deps.db, repo.id, pr.target).level,
     waived: waivedCount(deps.db, scope, run.id, now),
     now,
   });
@@ -521,13 +564,14 @@ async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishO
  *
  * Accepting moves the task without a run, so no run publishes the line the pull request carries
  * afterwards: this is the step that does, once per cycle. A review that is asked for another
- * change turns the line red for the same reason (C§8).
+ * change turns the line red for the same reason (C§8). A pull request with no task has no run
+ * coming for a verified line that was answered with a pending one, so this step looks at it too.
  */
 const REVIEW_DECIDED = `SELECT p.id AS id
-         FROM managed_prs p JOIN tasks t ON t.id = p.task_id
+         FROM managed_prs p LEFT JOIN tasks t ON t.id = p.task_id
         WHERE p.number IS NOT NULL AND p.head_sha IS NOT NULL
-          AND p.state IN ('verified', 'changes_requested')
-          AND t.state IN ('VERIFIED', 'CHANGES_REQUESTED')`;
+          AND ((p.state IN ('verified', 'changes_requested') AND t.state IN ('VERIFIED', 'CHANGES_REQUESTED'))
+               OR (p.task_id IS NULL AND p.state = 'verified'))`;
 
 /**
  * Posts the status of every pull request an owner's review decided, and says what it came to.
@@ -555,13 +599,20 @@ async function reviewStatus(deps: PublishDeps, prId: string, now: Date): Promise
   const pr = findManagedPr(deps.db, prId);
   if (pr === undefined || pr.number === null || pr.head_sha === null) return null;
   if (statusOf(pr.state) === null) return null;
-  const task = pr.task_id === null ? undefined : findTaskById(deps.db, pr.task_id);
-  if (task === undefined) return null;
+  const task = pr.task_id === null ? null : (findTaskById(deps.db, pr.task_id) ?? null);
+  if (pr.task_id !== null && task === null) return null;
 
   const repo = repoOf(deps.db, pr.repo_id);
   if (repo === undefined) return { kind: 'failed', cause: 'the pull request points at a repo that does not exist' };
   const ready = apiFor(deps, repo);
   if ('paused' in ready) return { kind: 'paused', cause: ready.paused };
+
+  // No review stands behind a pull request with no task: success is claimed only for a verdict that
+  // still covers its head and target, and the target is read only when the line does not say so.
+  if (task === null) {
+    if (postedStatusOn(deps.db, repo.id, pr.head_sha)?.state === 'success') return null;
+    if (!(await verdictStillHolds(deps, pr, pr.head_sha))) return null;
+  }
 
   const run = newestRun(deps.db, pr.id);
   const status = await postVerifyStatus({
@@ -571,10 +622,10 @@ async function reviewStatus(deps: PublishDeps, prId: string, now: Date): Promise
     sha: pr.head_sha,
     state: pr.state,
     trust: trustOf(deps.db, repo.id, pr.target).level,
-    waived: run === undefined ? 0 : waivedCount(deps.db, { task_id: task.id, pr_id: pr.id }, run.id, now),
+    waived: run === undefined ? 0 : waivedCount(deps.db, { task_id: task?.id ?? null, pr_id: pr.id }, run.id, now),
     now,
   });
-  if (status.kind === 'posted') note(deps, 'pr.reviewed', { repo: repo.id, number: pr.number, state: pr.state, task: task.key });
+  if (status.kind === 'posted') note(deps, 'pr.reviewed', { repo: repo.id, number: pr.number, state: pr.state, task: task?.key ?? '' });
   return { kind: 'status', result: status };
 }
 
@@ -600,8 +651,9 @@ export async function resumePublishing(given: PublishDeps): Promise<PublishOutco
         const still = deps.db.prepare(`${PENDING_PUBLISH} AND p.id = ?`).get(String(row['id']));
         if (still === undefined) return [];
         const pr = findManagedPr(deps.db, String(row['id']));
-        const task = pr?.task_id === null || pr?.task_id === undefined ? undefined : findTaskById(deps.db, pr.task_id);
-        if (pr === undefined || task === undefined) return [];
+        if (pr === undefined) return [];
+        const task = pr.task_id === null ? null : (findTaskById(deps.db, pr.task_id) ?? null);
+        if (pr.task_id !== null && task === null) return [];
         const run = newestRun(deps.db, pr.id);
         if (run === undefined) return [];
 
@@ -630,17 +682,17 @@ export async function resumePublishing(given: PublishDeps): Promise<PublishOutco
 /** The pull requests whose GitHub side has not happened yet, as one query that more can be added to. */
 const PENDING_PUBLISH = `SELECT p.id AS id, p.repo_id AS repo_id, p.number AS number, p.head_sha AS head_sha, p.state AS state,
               t.id AS task_id
-         FROM managed_prs p JOIN tasks t ON t.id = p.task_id
+         FROM managed_prs p LEFT JOIN tasks t ON t.id = p.task_id
         WHERE p.head_sha IS NOT NULL AND p.state NOT IN ('closed', 'merged')
-          AND t.state NOT IN ('PROPOSED', 'READY', 'IN_PROGRESS', 'CANCELLED', 'COMPLETED')
+          AND (p.task_id IS NULL OR t.state NOT IN ('PROPOSED', 'READY', 'IN_PROGRESS', 'CANCELLED', 'COMPLETED'))
           AND (p.number IS NULL
                OR NOT EXISTS (SELECT 1 FROM statuses s
                                WHERE s.repo_id = p.repo_id AND s.sha = p.head_sha AND s.outcome = 'posted')
-               OR EXISTS (SELECT 1 FROM runs r
+               OR (p.task_id IS NOT NULL AND EXISTS (SELECT 1 FROM runs r
                            WHERE r.id = (SELECT n.id FROM runs n WHERE n.pr_id = p.id AND n.state = 'done'
                                           ORDER BY n.rowid DESC LIMIT 1)
                              AND r.published IS NULL
-                             AND r.outcome IN ('verified', 'review')))`;
+                             AND r.outcome IN ('verified', 'review'))))`;
 
 /**
  * Runs one step of publishing a pull request while no other step of it runs.

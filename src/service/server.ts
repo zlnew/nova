@@ -49,6 +49,9 @@ import { pollCycle } from '../poller/cycle.ts';
 import { landingWiringOf } from '../landing/landing.ts';
 import { outsideOpHandlers } from '../poller/ops.ts';
 import { runMergeQueue } from '../merge/queue.ts';
+import { nonTaskOpHandlers } from '../nontask/ops.ts';
+import { materializeUnfinished, withNonTaskHeads } from '../nontask/manage.ts';
+import { writeNonTaskReports } from '../reports/pr.ts';
 
 export interface StartServiceOptions {
   /** Defaults to the layout resolved from `env`. */
@@ -187,7 +190,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       ...(options.now === undefined ? {} : { now: options.now }),
     });
     runs = pool;
-    const context: ServiceContext = { db, log, info, runs: pool };
+    const context: ServiceContext = { db, log, info, runs: pool, publish };
     const kinds = createDecisionKinds(options.decisionKinds ?? BUILT_IN_DECISION_KINDS);
     const ops = createOpRegistry({
       'service.status': (_request, ctx) => buildStatus(ctx.db, ctx.info),
@@ -200,6 +203,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       ...taskOpHandlers,
       ...waiverOpHandlers(),
       ...outsideOpHandlers,
+      ...nonTaskOpHandlers(),
     });
     for (const [op, handler] of Object.entries(options.handlers ?? {})) ops.register(op, handler);
 
@@ -378,6 +382,8 @@ async function cycleRepos(
   // keeps a merged pull request from being queued to be verified again, and one whose read did
   // not answer stays untouched until a read answers (FR-608.1).
   await pollWatched(pollGate, log, signal, publish, now);
+  await materialiseNonTasks(log, signal, publish);
+  await reportsOfNonTasks(log, signal, publish);
   await retryPublishing(log, signal, publish);
   await publishReviews(log, signal, publish);
   await reverifyStale(log, signal, publish, runs, now);
@@ -406,6 +412,45 @@ async function closeCancelled(
   } catch (error) {
     if (signal.aborted) return;
     log.write({ level: 'error', event: 'pr.cancel_close_failed', cause: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+/**
+ * Finishes the pull requests that belong to no task and were left short.
+ *
+ * A row is written before GitHub is asked, so a request that died, or a repo whose access was
+ * paused, leaves a row with no number, no head, or nothing queued. This is the step that opens
+ * it, records its head and gives it its first run; it is idempotent, so a row that is already
+ * whole costs a local read and no request.
+ */
+async function materialiseNonTasks(log: ServiceLogger, signal: AbortSignal, publish: PublishDeps): Promise<void> {
+  if (signal.aborted) return;
+  try {
+    for (const done of await materializeUnfinished({ ...publish, signal, log })) {
+      log.write({ level: 'info', event: 'pr.materialised', pr: done });
+    }
+  } catch (error) {
+    if (signal.aborted) return;
+    log.write({ level: 'error', event: 'pr.materialise_failed', cause: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+/**
+ * Writes the report of every verified pull request that belongs to no task (FR-503.1).
+ *
+ * The report is local work: the tasks the pull request includes, their requirements and states,
+ * and the commits no verification covers. It is written again when the verdict that stands or the
+ * head it stands for has moved, so a reader always sees the change as it is now.
+ */
+async function reportsOfNonTasks(log: ServiceLogger, signal: AbortSignal, publish: PublishDeps): Promise<void> {
+  if (signal.aborted) return;
+  try {
+    for (const pr of await writeNonTaskReports({ ...publish, signal, log })) {
+      log.write({ level: 'info', event: 'pr.report', pr });
+    }
+  } catch (error) {
+    if (signal.aborted) return;
+    log.write({ level: 'error', event: 'pr.report_failed', cause: error instanceof Error ? error.message : String(error) });
   }
 }
 
@@ -493,7 +538,7 @@ async function reverifyStale(
       log.write({
         level: entry.status === 'posted' || entry.status === 'unchanged' ? 'info' : 'warn',
         event: 'pr.reverify',
-        task: entry.key,
+        task: entry.key ?? '',
         number: entry.number,
         cause: entry.cause,
         status: entry.status,
@@ -534,7 +579,11 @@ async function pollWatched(
   if (signal.aborted || gate.busy) return;
   gate.busy = true;
   try {
-    const report = await pollCycle({ ...publish, signal, log, now }, landingWiringOf(publish));
+    const wiring = landingWiringOf(publish);
+    const report = await pollCycle(
+      { ...publish, signal, log, now },
+      { seam: wiring.seam, observe: withNonTaskHeads({ ...publish, signal, log }, wiring.observe) },
+    );
     for (const entry of report.outside) {
       log.write({
         level: 'warn',

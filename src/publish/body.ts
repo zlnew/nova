@@ -36,6 +36,21 @@ export interface BodyRule {
   readonly method: string | null;
 }
 
+/**
+ * The generated half of a pull request that belongs to no task.
+ *
+ * There is no task record to write from: what a reader needs is what the pull request is, which
+ * branches it joins, the rule that governs it, the profile it is verified with and how far
+ * GitHub holds the target. The marked section below it is the same as everywhere else.
+ */
+export interface PrBodyFacts {
+  readonly source: string;
+  readonly target: string;
+  readonly rule: BodyRule;
+  readonly profile: string;
+  readonly trust: { readonly level: 'L0' | 'L1'; readonly reason: string };
+}
+
 /** Everything the generated half of the body is built from. */
 export interface BodyFacts {
   readonly key: string;
@@ -124,6 +139,31 @@ function generatedHalf(facts: BodyFacts): string {
 /** A generated body, with the marked section already in place. */
 export function composeBody(facts: BodyFacts, section: string | null): string {
   return replaceNovaSection(generatedHalf(facts), section ?? '');
+}
+
+/** The generated half of a pull request that belongs to no task. */
+function generatedPrHalf(facts: PrBodyFacts): string {
+  const lines = [
+    `# ${facts.source} -> ${facts.target}`,
+    '',
+    'This pull request belongs to no task: Nova verifies it with the rule below.',
+    '',
+    '## Rule',
+    ruleLine(facts.rule),
+    '',
+    '## Profile',
+    facts.profile,
+    '',
+    '## Trust',
+    `${facts.trust.level} on ${facts.target}: ${facts.trust.reason}`,
+    '',
+  ];
+  return lines.join('\n');
+}
+
+/** A body for a pull request that belongs to no task, with the marked section in place. */
+export function composePrBody(facts: PrBodyFacts, section: string | null): string {
+  return replaceNovaSection(generatedPrHalf(facts), section ?? '');
 }
 
 /**

@@ -143,6 +143,7 @@ test('FR-406.1 config approve --task approves the version a run verified, and th
 
     const claimed = claimRun(box.db, { now: new Date(), env: box.env });
     assert.ok(claimed !== null, 'the submission was taken by a worker');
+    assert.ok(claimed.task !== null, 'the run is about the task');
     assert.equal(claimed.task.key, submitted.task.key);
     const first = await runVerification(
       {
