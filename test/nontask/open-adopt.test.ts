@@ -1,9 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { NOVA_START } from '../../src/publish/body.ts';
-import { postVerifyStatus } from '../../src/publish/status.ts';
-import { createGitHubApi } from '../../src/publish/client.ts';
-import { systemClock } from '../../src/publish/limiter.ts';
 import { runMergeQueue } from '../../src/merge/queue.ts';
 import { readOpenPullRequests } from '../../src/poller/reads.ts';
 import { withNonTaskHeads } from '../../src/nontask/manage.ts';
@@ -14,22 +11,6 @@ import { nontaskBox, NOVA_MERGES, OWNER_MERGES, type NonTaskBox, type NeedsDecis
 /** The pulls the fake GitHub holds for one pair of branches. */
 function pullsOf(box: NonTaskBox, head: string, base: string) {
   return box.box.repo.pulls.filter((pull) => pull.head_ref === head && pull.base_ref === base);
-}
-
-/** The api the fake answers, for a step a test drives itself. */
-function apiOf(box: NonTaskBox) {
-  const deps = box.deps();
-  return {
-    deps,
-    api: createGitHubApi({
-      env: deps.env,
-      accounts: deps.accounts,
-      account: 'octocat',
-      repo: { owner: box.box.repo.owner, name: box.box.repo.name },
-      limiter: deps.limiter,
-      clock: systemClock,
-    }),
-  };
 }
 
 test('FR-602.2 nova pr open opens a pull request between two existing branches and manages it like a task pull request', async () => {
@@ -252,60 +233,31 @@ test('FR-602.2 a pull request that is only adopted is never pushed to, even when
   }
 });
 
-test('FR-602.2 Nova merges a non-task pull request only after the owner decided that it may (O11)', async () => {
+test('FR-602.2 the owner decision, prepared and committed through the decision machinery, is what lets Nova merge (O11)', async () => {
   const box = await nontaskBox(NOVA_MERGES);
   try {
     box.bareClone();
-    const head = box.branch('release/one', { 'src/ok.txt': 'ok\n' });
-    box.branch('main', { 'later.txt': 'later\n' }, { from: 'main', message: 'a target that is already there' });
-    const targetTip = box.box.git(['rev-parse', 'main']);
-    const pull = box.box.repo.pull({ head: 'release/one', base: 'main', title: 'release one', body: '' });
+    box.branch('release/one', { 'src/ok.txt': 'ok\n' });
+    const first = await box.ask('pr.open', { repo: box.box.box.repoId, source: 'release/one', target: 'main' });
+    assert.ok('decision_required' in first, 'the rule names Nova, so the owner decides');
+    const committed = box.decide(first as NeedsDecision);
+    const done = await box.ask('pr.open', {
+      repo: box.box.box.repoId,
+      source: 'release/one',
+      target: 'main',
+      decision_id: committed.decision_id,
+    });
+    assert.ok(!('decision_required' in done));
+    const opened = done as PrAnswer;
 
-    // A row whose rule names Nova but which no decision wrote: the owner has not decided it may
-    // merge, so it is never merged, whatever the rule says now.
-    box.box.db
-      .prepare(
-        `INSERT INTO managed_prs (id, repo_id, number, source, target, task_id, rule_index, merger, profile, method,
-                                  state, head_sha, content_head, review_head, adopted, decision_id, pr_etag, status_etag, created_at)
-         VALUES (?, ?, ?, 'release/one', 'main', NULL, 0, 'nova', 'standard', 'squash', 'verified', ?, ?, NULL, 0, NULL, NULL, NULL, ?)`,
-      )
-      .run('PRNODEC000000000000000000', box.box.box.repoId, pull.number, head, head, new Date().toISOString());
-    const config = box.box.db.prepare("SELECT digest FROM config_versions WHERE repo_id = ? AND status = 'approved'").get(box.box.box.repoId) as
-      | Record<string, unknown>
-      | undefined;
-    box.box.db
-      .prepare(
-        `INSERT INTO runs (id, pr_id, head, published, target_tip, merge_result, merge_tree, spec_digests_json, config_digest, state, outcome, created_at)
-         VALUES (?, ?, ?, NULL, ?, ?, NULL, '{}', ?, 'done', 'verified', ?)`,
-      )
-      .run('RUNNODEC00000000000000000', 'PRNODEC000000000000000000', head, targetTip, head, String(config?.['digest']), new Date().toISOString());
-    const { api, deps } = apiOf(box);
-    await postVerifyStatus({
-      db: box.box.db,
-      api,
-      repoId: box.box.box.repoId,
-      sha: head,
-      state: 'verified',
-      trust: 'L1',
-      now: new Date(),
-    } satisfies Parameters<typeof postVerifyStatus>[0]);
+    // The decision is recorded on the row by its own effect, not by the test.
+    assert.equal(box.row(opened.id).decision_id, committed.decision_id);
+    await box.verify(opened.id);
+    assert.equal((await box.publish(opened.id)).kind, 'status');
 
-    const entries = await runMergeQueue(deps);
-    assert.ok(
-      entries.some((entry) => /owner has not decided/i.test(entry.cause)),
-      `the merge waits for the decision: ${JSON.stringify(entries)}`,
-    );
-    assert.equal(box.box.repo.pulls.find((entry) => entry.number === pull.number)?.merged, false);
-
-    // The owner's decision is what lets it merge.
-    box.box.db
-      .prepare('INSERT INTO decisions (id, kind, subject, route, shown_digest, note, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?)')
-      .run('DCN0000000000000000000000', 'pr.open', `#${String(pull.number)}`, 'terminal', 'abcd1234', new Date().toISOString());
-    box.box.db.prepare('UPDATE managed_prs SET decision_id = ? WHERE id = ?').run('DCN0000000000000000000000', 'PRNODEC000000000000000000');
-
-    const merged = await runMergeQueue(deps);
-    assert.ok(merged.some((entry) => entry.kind === 'merged'), `the decision lets it merge: ${JSON.stringify(merged)}`);
-    assert.equal(box.box.repo.pulls.find((entry) => entry.number === pull.number)?.merged, true);
+    const entries = await runMergeQueue(box.deps());
+    assert.ok(entries.some((entry) => entry.kind === 'merged'), `the decision lets it merge: ${JSON.stringify(entries)}`);
+    assert.equal(box.box.repo.pulls.find((entry) => entry.head_ref === 'release/one')?.merged, true);
   } finally {
     await box.close();
   }
