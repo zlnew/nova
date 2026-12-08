@@ -355,7 +355,7 @@ test('a run whose head, task or approved config moved drops its outcome and writ
       name: 'the task was cancelled',
       change: (box: TaskSandbox, claimed: ClaimedRun) => {
         transition(box.db, {
-          key: claimed.task.key,
+          key: claimed.task!.key,
           to: 'CANCELLED',
           by: 'owner',
           actor: 'owner',

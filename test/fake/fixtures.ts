@@ -108,6 +108,8 @@ export interface RefBody {
   ref: string;
   sha: string;
   label: string;
+  /** The repository the branch is in, as GitHub names it: another one for a fork. */
+  repo?: { full_name: string } | null;
 }
 
 export interface PullBody {
@@ -302,7 +304,10 @@ export function pullBody(repo: FakeRepo, pull: PullRequest): PullBody {
     mergeable: !pull.merged,
     merge_commit_sha: pull.merge_commit_sha,
     merge_method: pull.merge_method,
-    head: refBody(repo, pull.head_ref, headSha(repo, pull)),
+    head:
+      pull.head_repo === undefined || pull.head_repo === null
+        ? refBody(repo, pull.head_ref, headSha(repo, pull))
+        : { ...refBody(repo, pull.head_ref, headSha(repo, pull)), repo: { full_name: pull.head_repo } },
     base: refBody(repo, pull.base_ref, tip),
     created_at: pull.created_at,
     updated_at: pull.updated_at,

@@ -36,6 +36,8 @@ export interface PullRequest {
   head_ref: string;
   head_sha: string;
   base_ref: string;
+  /** The repository the head branch is in, when it is not this one: a pull request from a fork. */
+  head_repo?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -127,6 +129,8 @@ export interface PullRequestInput {
   title?: string;
   body?: string;
   number?: number;
+  /** The fork the head branch is in, for a pull request this repository does not own. */
+  head_repo?: string | null;
 }
 
 export interface PushInput {
@@ -326,6 +330,7 @@ function createRepo(state: FakeState, options: RepoOptions): FakeRepo {
         head_ref: input.head,
         head_sha: head,
         base_ref: base,
+        ...(input.head_repo === undefined ? {} : { head_repo: input.head_repo }),
         created_at: now,
         updated_at: now,
       };
