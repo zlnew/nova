@@ -26,6 +26,7 @@ import { waiverModule } from './waiver.ts';
 import { workspaceModule } from './workspace.ts';
 import { passphraseModule } from './passphrase.ts';
 import { serviceModule } from './service.ts';
+import { skillModule } from './skill.ts';
 import type { CommandModule } from '../types.ts';
 
 export const COMMAND_MODULES: readonly CommandModule[] = [
@@ -41,6 +42,7 @@ export const COMMAND_MODULES: readonly CommandModule[] = [
   passphraseModule,
   specModule,
   mcpModule,
+  skillModule,
   targetModule,
   taskModule,
   outsideModule,
