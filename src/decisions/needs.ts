@@ -267,11 +267,20 @@ function collectOutside(db: DatabaseSync, items: NeededDecision[]): void {
     const pending =
       notReverified.length === 0 ? '' : `; ${notReverified.join(', ')} still not re-verified`;
     // A head pushed onto its target is not a branch that moved: it is the change itself landing
-    // without a merge, which is what the owner has to decide about (FR-608.2).
+    // without a merge, which is what the owner has to decide about (FR-608.2). A status is not a
+    // branch that moved either: it is a line somebody else claims Nova said (FR-609.3).
     const what =
       entry.kind === 'direct_push'
         ? `${entry.branch} landed by direct push`
-        : `${entry.branch} moved outside Nova`;
+        : entry.kind === 'foreign_status'
+          ? `${entry.branch} carries a nova/verify status Nova did not post`
+          : `${entry.branch} moved outside Nova`;
+    // What a foreign status reports is the line itself: its state and the text somebody put on the
+    // pull request, under the login that posted it.
+    const detail =
+      entry.kind === 'foreign_status'
+        ? `${entry.commits[0]?.subject ?? 'a status'} by ${authors === '' ? 'an unknown author' : authors}`
+        : `${String(entry.commits.length)} commit${entry.commits.length === 1 ? '' : 's'} by ${authors === '' ? 'an unknown author' : authors}`;
     items.push({
       kind: `outside.${entry.kind}`,
       subject: entry.id,
@@ -280,7 +289,7 @@ function collectOutside(db: DatabaseSync, items: NeededDecision[]): void {
       account: '',
       access: 'ok',
       cause: bounded(
-        `${what}: ${String(entry.commits.length)} commit${entry.commits.length === 1 ? '' : 's'} by ${authors === '' ? 'an unknown author' : authors}; ${touched}${pending}; acknowledge it with "nova outside ack ${entry.id}"`,
+        `${what}: ${detail}; ${touched}${pending}; acknowledge it with "nova outside ack ${entry.id}"`,
       ),
     });
   }
