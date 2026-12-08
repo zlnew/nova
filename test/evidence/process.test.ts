@@ -290,8 +290,17 @@ test("a shallow owner's copy is refused at submit, and accepted once its history
     } finally {
       db.close();
     }
+    // The branch watch may have made the clone from the remote by now; none may hold the shallow
+    // history. A folder still being built carries another name and is not read.
     const clones = join(fixture.home, 'clones');
-    assert.deepEqual(existsSync(clones) ? readdirSync(clones) : [], [], 'no clone was seeded from the shallow copy');
+    const named = existsSync(clones) ? readdirSync(clones).filter((name) => name.endsWith('.git')) : [];
+    for (const name of named) {
+      const shallow = execFileSync('git', ['-C', join(clones, name), 'rev-parse', '--is-shallow-repository'], {
+        env: fixture.env,
+        encoding: 'utf8',
+      });
+      assert.equal(shallow.trim(), 'false', 'no clone was seeded from the shallow copy');
+    }
 
     const remote = join(fixture.box.root, 'remotes', 'app.git');
     execFileSync('git', ['-C', fixture.clone, 'fetch', '--quiet', '--unshallow', `file://${remote}`], {
