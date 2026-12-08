@@ -56,6 +56,8 @@ export interface StatusPayload {
   readonly description: string;
   /** The login that posted it, when GitHub names one: who a foreign status came from. */
   readonly creator?: string | undefined;
+  /** When GitHub dated it, which is what a recorded restore point is compared with. */
+  readonly created_at?: string | undefined;
 }
 
 /** What GitHub answers when it merges a pull request: the commit it made. */
@@ -250,6 +252,7 @@ function statusOf(value: unknown): StatusPayload | null {
     context: typeof value['context'] === 'string' ? value['context'] : '',
     description: typeof value['description'] === 'string' ? value['description'] : '',
     creator: isObject(creator) && typeof creator['login'] === 'string' ? creator['login'] : '',
+    created_at: typeof value['created_at'] === 'string' ? value['created_at'] : '',
   };
 }
 

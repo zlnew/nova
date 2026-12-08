@@ -249,7 +249,7 @@ export async function main(
   try {
     const result = await verb.run(context);
     if (result.silent !== true) writeSuccess(result, options, streams);
-    return 0;
+    return result.exitCode ?? 0;
   } catch (error) {
     return writeFailure(error, { json: options.json }, streams);
   }
