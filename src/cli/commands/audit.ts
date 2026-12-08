@@ -7,7 +7,7 @@
  * state directory is clean, 4 when something was reported — so a script can gate on it and a
  * person still reads the report.
  */
-import { FAILING_KINDS, FINDING_ORDER, type AuditFinding, type AuditReport } from '../../audit/report.ts';
+import { FINDING_ORDER, type AuditFinding, type AuditReport } from '../../audit/report.ts';
 import { AUDIT_OP } from '../../audit/names.ts';
 import { detail, orDash } from '../format.ts';
 import { callService } from '../client.ts';
@@ -57,8 +57,7 @@ export function renderAudit(report: AuditReport): string {
   for (const kind of FINDING_ORDER) {
     const ofKind = report.findings.filter((finding) => finding.kind === kind);
     if (ofKind.length === 0) continue;
-    const mark = FAILING_KINDS.includes(kind) ? '' : ' (listed, not a failure)';
-    out += `${kind}${mark}\n`;
+    out += `${kind}\n`;
     for (const finding of ofKind) out += `  ${finding.subject}  ${finding.detail}\n`;
   }
   return out;
@@ -66,10 +65,9 @@ export function renderAudit(report: AuditReport): string {
 
 /** One line for stderr: what the exit code stands for. */
 function summary(report: AuditReport): string {
-  const failing = report.findings.filter((finding) => FAILING_KINDS.includes(finding.kind));
-  if (failing.length === 0) return '';
-  const kinds = [...new Set(failing.map((finding: AuditFinding) => finding.kind))].join(', ');
-  return `nova audit reported ${String(failing.length)} findings (${kinds})`;
+  if (report.findings.length === 0) return '';
+  const kinds = [...new Set(report.findings.map((finding: AuditFinding) => finding.kind))].join(', ');
+  return `nova audit reported ${String(report.findings.length)} findings (${kinds})`;
 }
 
 export const auditModule: CommandModule = {

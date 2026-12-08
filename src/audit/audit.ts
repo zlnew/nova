@@ -26,8 +26,8 @@ import { readFileSync, readdirSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { sha256Hex } from '../core/canonical.ts';
-import { verifyChain } from '../core/events.ts';
-import { FAILING_KINDS, type AuditChainProblem, type AuditFinding, type AuditFindingKind, type AuditReport } from './report.ts';
+import { verifyChain, type ChainHead } from '../core/events.ts';
+import { type AuditChainProblem, type AuditFinding, type AuditFindingKind, type AuditReport } from './report.ts';
 import { anchorOf } from '../publish/description.ts';
 import { VERIFY_CONTEXT } from '../poller/names.ts';
 import { restorePointOf, type RestorePoint } from './restore.ts';
@@ -44,6 +44,8 @@ export interface AuditStatus {
   readonly state: string;
   readonly context: string;
   readonly description: string;
+  /** The login GitHub names as the one who posted it, empty when it names none. */
+  readonly creator: string;
   /** When GitHub dated it, which is what a restore point is compared with. */
   readonly createdAt: string;
 }
@@ -62,7 +64,7 @@ export interface AuditDeps {
 }
 
 /** The report, its findings and which of them fail the run live apart: the CLI reads them. */
-export { FAILING_KINDS, FINDING_ORDER } from './report.ts';
+export { FINDING_ORDER } from './report.ts';
 export type {
   AuditChainHead,
   AuditChainProblem,
@@ -79,6 +81,9 @@ interface RecordedStatus {
   readonly githubId: string;
   readonly state: string;
   readonly description: string;
+  /** Where in the chain the line stood when it was posted, when the row recorded it. */
+  readonly chainSeq: number | null;
+  readonly chainHash: string | null;
 }
 
 /** One event of the local chain: the position and the hash an anchor names. */
@@ -94,7 +99,7 @@ function chainHashes(db: DatabaseSync): Map<number, string> {
 function recordedStatuses(db: DatabaseSync): RecordedStatus[] {
   const rows = db
     .prepare(
-      `SELECT repo_id, sha, github_id, state, description FROM statuses
+      `SELECT repo_id, sha, github_id, state, description, chain_seq, chain_hash FROM statuses
         WHERE outcome = 'posted' ORDER BY created_at, rowid`,
     )
     .all() as Array<Record<string, unknown>>;
@@ -104,7 +109,32 @@ function recordedStatuses(db: DatabaseSync): RecordedStatus[] {
     githubId: row['github_id'] === null || row['github_id'] === undefined ? '' : String(row['github_id']),
     state: String(row['state']),
     description: String(row['description']),
+    chainSeq: row['chain_seq'] === null || row['chain_seq'] === undefined ? null : Number(row['chain_seq']),
+    chainHash: row['chain_hash'] === null || row['chain_hash'] === undefined ? null : String(row['chain_hash']),
   }));
+}
+
+/**
+ * The chain heads the store recorded outside its own hashes: the point of each status it posted
+ * (FR-411.2) and the restore point the owner recorded.
+ *
+ * These are the only heads the chain is checked against, and they are read from the store rather
+ * than from GitHub: a line somebody else posted, or one this build did not record, says nothing
+ * about what the chain held. A forgery whose later hashes are all recomputed agrees with itself
+ * and disagrees with these, which is what makes it visible.
+ */
+function recordedHeads(recorded: readonly RecordedStatus[], restore: RestorePoint | null): ChainHead[] {
+  const heads = new Map<string, ChainHead>();
+  const add = (seq: number, hash: string): void => {
+    if (!Number.isSafeInteger(seq) || seq < 1 || hash === '') return;
+    heads.set(`${String(seq)}:${hash}`, { seq, hash });
+  };
+  for (const status of recorded) {
+    if (status.chainSeq === null || status.chainHash === null) continue;
+    add(status.chainSeq, status.chainHash);
+  }
+  if (restore !== null) add(restore.seq, restore.hash);
+  return [...heads.values()];
 }
 
 /**
@@ -288,35 +318,39 @@ function auditHead(
     const anchor = anchorOf(status.description);
     if (anchor === null) continue;
 
+    // Whether the store says this line is one Nova posted: by the id GitHub gave it, or, for a
+    // posting whose answer never carried an id, by the very text and state that were sent.
+    const mine =
+      ownIds.has(status.id) ||
+      own.some((record) => record.githubId === '' && record.description === status.description && record.state === status.state);
+
     const local = options.hashes.get(anchor.seq);
     const holds = local !== undefined && local.slice(0, 12) === anchor.hash;
     if (holds) {
       matched += 1;
-      const mine =
-        ownIds.has(status.id) ||
-        own.some((record) => record.githubId === '' && record.description === status.description && record.state === status.state);
       if (mine) confirmed += 1;
       continue;
     }
 
     const at = `#${String(anchor.seq)}:${anchor.hash}`;
+    const where =
+      local === undefined
+        ? `this anchor names event ${String(anchor.seq)}, which the local chain does not hold`
+        : `this anchor names event ${String(anchor.seq)} as ${anchor.hash}, and the local chain holds ${local.slice(0, 12)}`;
+    const whose = mine
+      ? 'the store recorded this status as posted'
+      : `this line is not one this store recorded${status.creator === '' ? ', and GitHub names nobody it came from' : `, and GitHub says ${status.creator} posted it`}`;
+
     const restore = options.restore;
     if (restore !== null && anchor.seq > restore.seq && datedBefore(status.createdAt, restore.decided_at)) {
       findings.push({
         kind: 'lost-in-restore',
         subject: at,
-        detail: `GitHub dated this status before the restore recorded at event ${String(restore.seq)}; the copy does not hold it`,
+        detail: `GitHub dated this status before the restore recorded at event ${String(restore.seq)}; the copy does not hold it; ${whose}`,
       });
       continue;
     }
-    findings.push({
-      kind: 'mismatch',
-      subject: at,
-      detail:
-        local === undefined
-          ? `this anchor names event ${String(anchor.seq)}, which the local chain does not hold`
-          : `this anchor names event ${String(anchor.seq)} as ${anchor.hash}, and the local chain holds ${local.slice(0, 12)}`,
-    });
+    findings.push({ kind: 'mismatch', subject: at, detail: `${where}; ${whose}` });
   }
 
   for (const record of own) {
@@ -361,7 +395,8 @@ function datedBefore(at: string, before: string): boolean {
 export async function runAudit(deps: AuditDeps): Promise<AuditReport> {
   const db = deps.db;
   const restore = restorePointOf(db);
-  const chain = verifyChain(db, restore === null ? {} : { heads: [{ seq: restore.seq, hash: restore.hash }] });
+  const recorded = recordedStatuses(db);
+  const chain = verifyChain(db, { heads: recordedHeads(recorded, restore) });
 
   const findings: AuditFinding[] = chain.problems.map((problem) => ({
     kind: 'chain',
@@ -370,7 +405,6 @@ export async function runAudit(deps: AuditDeps): Promise<AuditReport> {
   }));
 
   const hashes = chainHashes(db);
-  const recorded = recordedStatuses(db);
   const heads = auditHeads(db, recorded);
 
   let checked = 0;
@@ -404,7 +438,7 @@ export async function runAudit(deps: AuditDeps): Promise<AuditReport> {
   for (const finding of blobs.findings) findings.push(finding);
 
   const counts = countOf(findings);
-  const ok = FAILING_KINDS.every((kind) => counts[kind] === 0);
+  const ok = findings.length === 0;
 
   return {
     ok,

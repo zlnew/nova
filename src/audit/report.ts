@@ -6,17 +6,14 @@
  * allowed to talk to the service (FR-701.1). Everything here is a type or a word.
  */
 
-/** How a finding was found. */
-export type AuditFindingKind = 'chain' | 'mismatch' | 'lost-in-restore' | 'damaged' | 'orphaned' | 'unchecked';
-
 /**
- * The kinds that make a run unclean: everything a person has to act on.
+ * How a finding was found.
  *
- * An anchor the recorded restore explains, and a blob no row names, are listed and are not
- * failures: neither says that something the store claims to hold is different from what it said,
- * and the second is the state a crash between a blob and its row leaves, which Phase 1 keeps.
+ * Every kind makes the run unclean: the command reports what it found, and a report is what the
+ * exit code stands for. A finding the owner can explain is still a finding — a restore point
+ * someone recorded explains an anchor, it does not un-report it.
  */
-export const FAILING_KINDS: readonly AuditFindingKind[] = ['chain', 'mismatch', 'damaged', 'unchecked'];
+export type AuditFindingKind = 'chain' | 'mismatch' | 'lost-in-restore' | 'damaged' | 'orphaned' | 'unchecked';
 
 /** The order findings are reported in: what has to be acted on first. */
 export const FINDING_ORDER: readonly AuditFindingKind[] = [
@@ -62,7 +59,7 @@ export interface AuditRestorePoint {
 
 /** The whole report. */
 export interface AuditReport {
-  /** True exactly when no finding makes the run unclean. */
+  /** True exactly when nothing was found to report, which is what the exit code stands for. */
   readonly ok: boolean;
   readonly chain: {
     readonly ok: boolean;
