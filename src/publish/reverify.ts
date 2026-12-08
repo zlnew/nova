@@ -44,7 +44,7 @@ import { postVerifyStatus } from './status.ts';
 const REVERIFY_STATES = "('VERIFIED', 'REVIEW', 'NEEDS_APPROVAL')";
 
 /**
- * The pull requests a stale check is about: open, a task's own, and waiting on nobody's run.
+ * The pull requests a stale check is about: open, and waiting on nobody's run.
  *
  * A pull request a merge of Nova's has already landed is not one of them, whatever its row still
  * says: the merge queue's own record is the answer to "is this merged", and it is written before
@@ -52,12 +52,13 @@ const REVERIFY_STATES = "('VERIFIED', 'REVIEW', 'NEEDS_APPROVAL')";
  * with a moved target is verified again before its landing is recognised, and its status turns
  * pending on a head that is already on the target.
  *
- * A pull request that is not a task is not here yet: it has no submission, so it is verified
- * again whenever its head or the target moved in any open state, and that belongs with the work
- * that watches branches for what landed outside Nova.
+ * A task's pull request is verified again only where a person or a merge could act on its verdict;
+ * a pull request that belongs to no task has no submission to wait for, so it is verified again
+ * on any head or target change, in any open state (FR-408.2, C§10).
  */
-const CANDIDATES_WHERE = `SELECT p.id AS id, p.repo_id AS repo_id, p.number AS number, p.target AS target,
-              p.head_sha AS head_sha, p.pr_etag AS pr_etag, t.key AS key, t.req_ids_json AS req_ids_json
+const TASK_CANDIDATES = `SELECT p.id AS id, p.repo_id AS repo_id, p.number AS number, p.target AS target,
+              p.head_sha AS head_sha, p.pr_etag AS pr_etag, p.task_id AS task_id,
+              t.key AS key, t.req_ids_json AS req_ids_json
          FROM managed_prs p JOIN tasks t ON t.id = p.task_id
         WHERE p.number IS NOT NULL
           AND p.state NOT IN ('closed', 'merged')
@@ -66,11 +67,28 @@ const CANDIDATES_WHERE = `SELECT p.id AS id, p.repo_id AS repo_id, p.number AS n
           AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.pr_id = p.id AND r.state IN ('queued', 'running'))
           AND NOT EXISTS (SELECT 1 FROM merge_queue q WHERE q.pr_id = p.id AND q.state = 'done')`;
 
-const CANDIDATES = `${CANDIDATES_WHERE} ORDER BY p.created_at, p.rowid`;
+const NON_TASK_CANDIDATES = `SELECT p.id AS id, p.repo_id AS repo_id, p.number AS number, p.target AS target,
+              p.head_sha AS head_sha, p.pr_etag AS pr_etag, p.task_id AS task_id,
+              NULL AS key, NULL AS req_ids_json
+         FROM managed_prs p
+        WHERE p.task_id IS NULL
+          AND p.number IS NOT NULL
+          AND p.state IN ('queued', 'failed', 'needs_approval', 'review', 'verified')
+          AND p.head_sha IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.pr_id = p.id AND r.state IN ('queued', 'running'))
+          AND NOT EXISTS (SELECT 1 FROM merge_queue q WHERE q.pr_id = p.id AND q.state = 'done')`;
+
+/** The candidates of one kind, as the read and the transaction that re-queues it both ask. */
+function candidatesOf(nonTask: boolean): string {
+  return nonTask ? NON_TASK_CANDIDATES : TASK_CANDIDATES;
+}
+
+const CANDIDATES = `SELECT * FROM (${TASK_CANDIDATES} UNION ALL ${NON_TASK_CANDIDATES}) ORDER BY id`;
 
 /** What one pull request's stale check came to. */
 export interface ReverifyEntry {
-  readonly key: string;
+  /** The task's key, or null for a pull request that belongs to no task. */
+  readonly key: string | null;
   readonly number: number | null;
   /** Why the run the pull request last had no longer describes it. */
   readonly cause: string;
@@ -221,6 +239,7 @@ export async function reverifyStalePullRequests(given: PublishDeps): Promise<Rev
     const repoId = String(row['repo_id']);
     const head = String(row['head_sha']);
     const target = String(row['target']);
+    const nonTask = row['task_id'] === null;
 
     const run = latestDoneRun(deps.db, prId);
     if (run === undefined) continue;
@@ -234,7 +253,7 @@ export async function reverifyStalePullRequests(given: PublishDeps): Promise<Rev
     const currency = currencyOf(deps.db, {
       pr: { id: prId, repo_id: repoId, head_sha: head },
       run,
-      cited: citedOf(row),
+      cited: nonTask ? [] : citedOf(row),
       target_tip: targetTip,
     });
     if (currency.current) continue;
@@ -255,7 +274,7 @@ export async function reverifyStalePullRequests(given: PublishDeps): Promise<Rev
     // The run is queued in the same transaction that re-reads the row, so a submission or a
     // decision that landed in between is not queued over.
     const requeued = withTx(deps.db, (tx) => {
-      const still = tx.prepare(`${CANDIDATES_WHERE} AND p.id = ?`).get(prId);
+      const still = tx.prepare(`${candidatesOf(nonTask)} AND p.id = ?`).get(prId);
       if (still === undefined) return false;
       enqueueRun(tx, { pr_id: prId, head, config_digest: approved.digest, now });
       tx.prepare("UPDATE managed_prs SET state = 'queued' WHERE id = ?").run(prId);
@@ -265,7 +284,7 @@ export async function reverifyStalePullRequests(given: PublishDeps): Promise<Rev
 
     const status = await postStale(deps, repo, { repo_id: repoId, target, head, cause: currency.cause }, now);
     entries.push({
-      key: String(row['key']),
+      key: nonTask ? null : String(row['key']),
       number,
       cause: currency.cause,
       requeued: true,

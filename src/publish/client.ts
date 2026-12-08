@@ -41,7 +41,11 @@ export interface PullPayload {
   readonly body: string;
   readonly merged: boolean;
   readonly merge_commit_sha: string | null;
-  readonly head: { readonly ref: string; readonly sha: string };
+  /**
+   * The branch the pull request comes from. `repo` is the repository GitHub says it is in, which
+   * is another one for a pull request opened from a fork, and null when that branch is gone.
+   */
+  readonly head: { readonly ref: string; readonly sha: string; readonly repo?: { readonly full_name: string } | null };
   readonly base: { readonly ref: string; readonly sha: string };
 }
 
@@ -204,10 +208,18 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function refOf(value: unknown, withRepo: boolean): { readonly ref: string; readonly sha: string; readonly repo?: { readonly full_name: string } | null } {
+  const ref = isObject(value) ? value : {};
+  const repo = isObject(ref['repo']) ? ref['repo'] : null;
+  return {
+    ref: typeof ref['ref'] === 'string' ? ref['ref'] : '',
+    sha: typeof ref['sha'] === 'string' ? ref['sha'] : '',
+    ...(withRepo ? { repo: repo !== null && typeof repo['full_name'] === 'string' ? { full_name: repo['full_name'] } : null } : {}),
+  };
+}
+
 function pullOf(value: unknown): PullPayload | null {
   if (!isObject(value) || typeof value['number'] !== 'number') return null;
-  const head = isObject(value['head']) ? value['head'] : {};
-  const base = isObject(value['base']) ? value['base'] : {};
   return {
     number: value['number'],
     state: typeof value['state'] === 'string' ? value['state'] : '',
@@ -215,14 +227,8 @@ function pullOf(value: unknown): PullPayload | null {
     body: typeof value['body'] === 'string' ? value['body'] : '',
     merged: value['merged'] === true,
     merge_commit_sha: typeof value['merge_commit_sha'] === 'string' ? value['merge_commit_sha'] : null,
-    head: {
-      ref: typeof head['ref'] === 'string' ? head['ref'] : '',
-      sha: typeof head['sha'] === 'string' ? head['sha'] : '',
-    },
-    base: {
-      ref: typeof base['ref'] === 'string' ? base['ref'] : '',
-      sha: typeof base['sha'] === 'string' ? base['sha'] : '',
-    },
+    head: refOf(value['head'], true),
+    base: refOf(value['base'], false),
   };
 }
 

@@ -176,7 +176,7 @@ async function tipOf(deps: PublishDeps, repo: MergeRepo, branch: string): Promis
 /** The gates a run wrote as failing and no live waiver covers, as the merge reads them. */
 function unwaivedFailures(
   db: DatabaseSync,
-  scope: { readonly task_id: string; readonly pr_id: string },
+  scope: { readonly task_id: string | null; readonly pr_id: string },
   runId: string,
   now: Date,
 ): string[] {
@@ -264,9 +264,11 @@ function enqueueVerifiedMerges(deps: PublishDeps, now: Date): MergeEntry[] {
               p.task_id AS task_id, r.gh_owner AS gh_owner, r.gh_name AS gh_name,
               (r.gh_owner || '/' || r.gh_name || '#' || CAST(p.number AS TEXT)) AS subject
          FROM managed_prs p
-         JOIN tasks t ON t.id = p.task_id
+         LEFT JOIN tasks t ON t.id = p.task_id
          JOIN repos r ON r.id = p.repo_id
-        WHERE p.state = 'verified' AND t.state = 'VERIFIED' AND p.number IS NOT NULL
+        WHERE p.state = 'verified'
+          AND (p.task_id IS NULL OR t.state = 'VERIFIED')
+          AND p.number IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM merge_queue q WHERE q.pr_id = p.id)
         ORDER BY p.created_at, p.rowid`,
     )
@@ -575,7 +577,7 @@ function beingVerified(db: DatabaseSync, prId: string): boolean {
 /** What may happen to one entry now. */
 type Turn =
   /** Everything the merge was verified against still holds: it may be merged. */
-  | { readonly kind: 'ready'; readonly pr: ManagedPrRow; readonly task: TaskRow; readonly run: RunRow; readonly rule: MergeRule }
+  | { readonly kind: 'ready'; readonly pr: ManagedPrRow; readonly task: TaskRow | null; readonly run: RunRow; readonly rule: MergeRule }
   /** Nothing about it can be merged, now or later: it leaves the queue. */
   | { readonly kind: 'drop'; readonly cause: string }
   /**
@@ -607,9 +609,9 @@ async function turnOf(deps: PublishDeps, row: EntryRow, now: Date): Promise<Turn
   if (pr === undefined) return { kind: 'drop', cause: 'the pull request is not there any more' };
   if (pr.state === 'closed' || pr.state === 'merged') return { kind: 'drop', cause: `the pull request is ${pr.state}` };
 
-  const task = pr.task_id === null ? undefined : findTaskById(deps.db, pr.task_id);
-  if (task === undefined) return { kind: 'drop', cause: 'the task the pull request belongs to is gone' };
-  if (task.state === 'CANCELLED' || task.state === 'COMPLETED') {
+  const task = pr.task_id === null ? null : (findTaskById(deps.db, pr.task_id) ?? null);
+  if (pr.task_id !== null && task === null) return { kind: 'drop', cause: 'the task the pull request belongs to is gone' };
+  if (task !== null && (task.state === 'CANCELLED' || task.state === 'COMPLETED')) {
     return { kind: 'drop', cause: `the task is ${task.state}` };
   }
 
@@ -620,14 +622,27 @@ async function turnOf(deps: PublishDeps, row: EntryRow, now: Date): Promise<Turn
 
   // A change sent back, blocked, waiting for the owner or waiting for an approval is not a
   // verdict a merge may act on — but it can become one, so its entry waits and gives way.
-  if (task.state !== 'VERIFIED' || pr.state !== 'verified') {
+  if (task !== null && (task.state !== 'VERIFIED' || pr.state !== 'verified')) {
     return { kind: 'give-way', cause: `the task is ${task.state} and the pull request is ${pr.state}` };
+  }
+  if (task === null && pr.state !== 'verified') {
+    return { kind: 'give-way', cause: `the pull request is ${pr.state}` };
   }
 
   const rule = mergeRuleOf(deps.db, { blobs: storeOf(deps) }, pr);
   if (rule === undefined) return { kind: 'drop', cause: 'no approved rule binds this repository' };
   if (rule.merger !== 'nova') return { kind: 'drop', cause: `the approved rule names the ${rule.merger} as the merger` };
   if (rule.method === null) return { kind: 'drop', cause: 'the approved rule names no merge method' };
+
+  // A pull request that belongs to no task may be merged by Nova only because the owner asked for
+  // it, and the decision is recorded on the row (FR-602.2, O11). A row written when the rule named
+  // the owner has none, and a rule that came to name Nova later does not stand in for it.
+  if (pr.task_id === null && pr.decision_id === null) {
+    return {
+      kind: 'give-way',
+      cause: 'the owner has not decided that Nova may merge this pull request, so it is theirs to merge',
+    };
+  }
 
   const run = latestDoneRun(deps.db, pr.id);
   if (run === undefined) return { kind: 'give-way', cause: 'the pull request has no finished run' };
@@ -639,7 +654,7 @@ async function turnOf(deps: PublishDeps, row: EntryRow, now: Date): Promise<Turn
 
   // A verdict a live waiver held up stops holding the moment that waiver expires or is revoked:
   // the gate fails again, and a merge is not made on it (FR-409.3).
-  const failed = unwaivedFailures(deps.db, { task_id: task.id, pr_id: pr.id }, run.id, now);
+  const failed = unwaivedFailures(deps.db, { task_id: task?.id ?? null, pr_id: pr.id }, run.id, now);
   if (failed.length > 0) return { kind: 'give-way', cause: `a waiver no longer covers ${failed.join(', ')}` };
 
   // A tip nothing could read says nothing: every entry of the target gives way, so nothing is
@@ -649,7 +664,7 @@ async function turnOf(deps: PublishDeps, row: EntryRow, now: Date): Promise<Turn
   const currency = currencyOf(deps.db, {
     pr: { id: pr.id, repo_id: pr.repo_id, head_sha: pr.head_sha },
     run,
-    cited: task.req_ids,
+    cited: task?.req_ids ?? [],
     target_tip: tip,
   });
   if (!currency.current) {

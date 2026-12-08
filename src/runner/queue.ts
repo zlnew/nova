@@ -211,7 +211,8 @@ export function enqueueRun(db: DatabaseSync, input: EnqueueInput): RunRow {
 export interface ClaimedRun {
   readonly run: RunRow;
   readonly pr: ManagedPrRow;
-  readonly task: TaskRow;
+  /** The task the pull request belongs to, or null for one that belongs to no task. */
+  readonly task: TaskRow | null;
   readonly repo: RunnerRepo;
   readonly config: Config;
   /** The approved config version whose digest the run records. */
@@ -283,19 +284,22 @@ function claimOne(db: DatabaseSync, run: RunRow, options: ClaimOptions): Claimed
     cancelQueued(db, run.id);
     return null;
   }
-  const task = pr.task_id === null ? undefined : findTaskById(db, pr.task_id);
+  const task = pr.task_id === null ? null : (findTaskById(db, pr.task_id) ?? null);
   // A task in SUBMITTED waits for its first run of this head; one in NEEDS_APPROVAL waits for the
   // run an owner decision asked for — a waiver, or an approved config version; and one in
   // VERIFIED or REVIEW waits for the run a stale check queued, which judges the same change
-  // against the inputs that bind now. Anything else has moved past what the run was queued for,
-  // so the run is cancelled rather than judged against it.
+  // against the inputs that bind now. A pull request that belongs to no task has no submission:
+  // it waits for a run while it is queued, and the stale check re-queues it from any open state.
+  // Anything else has moved past what the run was queued for, so the run is cancelled rather
+  // than judged against it.
   const waitsForRun =
-    task !== undefined &&
-    (task.state === 'SUBMITTED' ||
-      task.state === 'NEEDS_APPROVAL' ||
-      task.state === 'VERIFIED' ||
-      task.state === 'REVIEW');
-  if (task === undefined || !waitsForRun || pr.head_sha !== run.head) {
+    task === null
+      ? pr.state === 'queued'
+      : task.state === 'SUBMITTED' ||
+        task.state === 'NEEDS_APPROVAL' ||
+        task.state === 'VERIFIED' ||
+        task.state === 'REVIEW';
+  if ((pr.task_id !== null && task === null) || !waitsForRun || pr.head_sha !== run.head) {
     cancelQueued(db, run.id);
     return null;
   }
@@ -324,7 +328,7 @@ function claimOne(db: DatabaseSync, run: RunRow, options: ClaimOptions): Claimed
   const gates: GateInputs = {
     config_digest: approved.version.digest,
     allowed_paths: profile.allowed_paths === null ? [] : [...profile.allowed_paths],
-    task_allowed_paths: [...task.allowed_paths],
+    task_allowed_paths: task === null ? [] : [...task.allowed_paths],
     check_files: files,
     test_patterns: { ...profile.test_patterns },
   };
@@ -337,15 +341,17 @@ function claimOne(db: DatabaseSync, run: RunRow, options: ClaimOptions): Claimed
   if (Number(written.changes) !== 1) return null;
 
   db.prepare("UPDATE managed_prs SET state = 'verifying', profile = ? WHERE id = ?").run(rule.profile, pr.id);
-  transition(db, {
-    key: task.key,
-    to: 'VERIFYING',
-    by: 'service',
-    actor: 'service',
-    route: 'service',
-    now: options.now,
-    data: { run: run.id },
-  });
+  if (task !== null) {
+    transition(db, {
+      key: task.key,
+      to: 'VERIFYING',
+      by: 'service',
+      actor: 'service',
+      route: 'service',
+      now: options.now,
+      data: { run: run.id },
+    });
+  }
 
   return {
     run: { ...(findRun(db, run.id) as RunRow) },
