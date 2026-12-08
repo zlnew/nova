@@ -12,6 +12,7 @@ async function landedVerified(b: Box, key: string): Promise<void> {
 }
 
 async function noOutsideWork(b: Box): Promise<void> {
+  await b.explainOutsideWork();
   assert.match(await b.ok(['outside', 'list']), /no outside work/);
 }
 

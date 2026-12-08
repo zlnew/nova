@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { bareClonePath } from '../../src/runner/paths.ts';
 import { pushCommit, remoteBranchTip } from '../../src/publish/push.ts';
 import { publishSubmission } from '../../src/publish/publish.ts';
+import { pollWatchedBranches } from '../../src/poller/cycle.ts';
 import { publishBox, type PublishBox, type SubmittedWork } from './helpers.ts';
 
 /** The tip one branch holds on the bare remote, as git sees it. */
@@ -256,6 +258,46 @@ test('FR-601.1 a refused origin never puts the credential its url carried into t
     assert.equal(outcome.kind, 'failed', JSON.stringify(outcome));
     assert.doesNotMatch(outcome.kind === 'failed' ? outcome.cause : '', /ghp_PLANTEDsecret1|x-access-token/);
     assert.match(outcome.kind === 'failed' ? outcome.cause : '', /acme\/other/);
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-609.1 a first push cut off after the branch moved is still counted as nova own', async () => {
+  const box = await publishBox();
+  try {
+    const task = await box.box.create({ source: 'feature/cut' });
+    const work = await box.work({ task });
+    // The remote has already moved the branch when its answer is cut off: the hook that runs
+    // after the update says so and then keeps the connection open.
+    const marker = join(box.box.remotes, 'moved');
+    const hook = join(box.box.remotes, 'app.git', 'hooks', 'post-receive');
+    writeFileSync(hook, `#!/bin/sh\ntouch '${marker}'\nsleep 2\n`, { mode: 0o755 });
+
+    const stopping = new AbortController();
+    const attempt = pushCommit({
+      db: box.db,
+      clone: bareClonePath(box.layout.clones, box.box.repoId),
+      localPath: box.box.clone,
+      repoId: box.box.repoId,
+      branch: task.source,
+      commit: work.commit,
+      now: new Date(box.clock.now()),
+      taskId: task.id,
+      env: box.env,
+      signal: stopping.signal,
+    });
+    for (let waited = 0; waited < 200 && !existsSync(marker); waited += 1) await new Promise((done) => setTimeout(done, 50));
+    assert.ok(existsSync(marker), 'the push reached the remote');
+    stopping.abort();
+    const outcome = await attempt;
+    assert.equal(outcome.kind, 'failed', JSON.stringify(outcome));
+    assert.equal(remoteTip(box, task.source), work.commit, 'the branch holds the commit all the same');
+
+    const rows = box.db.prepare('SELECT state FROM pushes').all() as Array<Record<string, unknown>>;
+    assert.deepEqual(rows.map((row) => row['state']), ['intent'], 'a push nobody answered is not a refusal');
+    const report = await pollWatchedBranches(box.deps());
+    assert.deepEqual(report.outside, [], 'what the branch holds is nova own push');
   } finally {
     await box.close();
   }

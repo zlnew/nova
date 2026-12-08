@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -141,6 +142,8 @@ export interface Box {
   /** Somebody pushes straight to a branch of GitHub. */
   push(branch: string, files: Record<string, string>): string;
   log(): Array<Record<string, unknown>>;
+  /** Prints the push records and the service log when something is listed as outside work. */
+  explainOutsideWork(): Promise<void>;
   logText(...events: string[]): string;
   close(): Promise<void>;
 }
@@ -340,6 +343,16 @@ export async function box(options: BoxOptions = {}): Promise<Box> {
       return repo.pulls;
     },
     statuses: (sha) => (repo.statuses.get(sha) ?? []).filter((s) => s.context === 'nova/verify').map((s) => `${s.state}: ${s.description}`),
+    explainOutsideWork: async () => {
+      const listed = await ok(['outside', 'list']);
+      if (/no outside work/.test(listed)) return;
+      const db = new DatabaseSync(join(home, 'nova.db'), { readOnly: true });
+      console.error(listed);
+      console.error(JSON.stringify(db.prepare('SELECT branch, sha, state, created_branch, created_at FROM pushes').all()));
+      console.error(JSON.stringify(db.prepare('SELECT * FROM outside_work').all()));
+      db.close();
+      for (const line of self.log()) if (line['event'] !== 'request') console.error(JSON.stringify(line));
+    },
     ownerMerge: async (number, method) => {
       const response = await fetch(`${fake.url}/repos/acme/app/pulls/${String(number)}/merge`, {
         method: 'PUT',

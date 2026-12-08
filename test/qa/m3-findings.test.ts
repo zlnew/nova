@@ -122,6 +122,7 @@ test("F7 Nova's own merge is not outside work when one pull read is rate limited
     b.proxy.rule({ ...rateLimited });
     hold.release('forward');
     await b.waitState(key, 'COMPLETED', 60_000);
+    await b.explainOutsideWork();
     assert.match(await b.ok(['outside', 'list']), /no outside work/);
   }));
 

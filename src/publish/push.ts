@@ -441,7 +441,9 @@ export async function createRemoteBranch(request: CreateBranchRequest): Promise<
     settle(request.db, id, 'done');
     return { kind: 'created' };
   }
-  settle(request.db, id, 'failed');
+  // Only an answer is a failure: a push nobody answered may have made the branch all the same,
+  // and its row is what keeps the branch from reading as somebody else's work.
+  if (!attempt.transient) settle(request.db, id, 'failed');
   const after = await remoteBranchTip({ ...request, branch });
   if (after.ok && after.tip !== null) return { kind: 'exists' };
   return { kind: 'failed', cause: attempt.cause };
@@ -501,6 +503,13 @@ export async function pushCommit(request: PushRequest): Promise<PushOutcome> {
     return { kind: 'pushed', created, forced: false };
   }
 
+  // A push nobody answered decided nothing, and the remote may have moved the branch before the
+  // answer was lost: the row stays an intent, so what the branch holds still reads as nova's own,
+  // and nothing is forced on the strength of an answer that never came.
+  if (direct.transient) {
+    return { kind: 'failed', cause: `the push of ${commit} to ${branch} was not answered: ${direct.cause}` };
+  }
+
   if (tip === null) {
     settle(request.db, id, 'failed');
     return { kind: 'failed', cause: `the push of ${commit} to ${branch} was refused: ${direct.cause}` };
@@ -530,7 +539,7 @@ export async function pushCommit(request: PushRequest): Promise<PushOutcome> {
     settle(request.db, id, 'done');
     return { kind: 'pushed', created, forced: true };
   }
-  settle(request.db, id, 'failed');
+  if (!forced.transient) settle(request.db, id, 'failed');
   return { kind: 'failed', cause: `the push of ${commit} to ${branch} was refused: ${forced.cause}` };
 }
 
