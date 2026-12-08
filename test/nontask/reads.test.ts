@@ -6,11 +6,18 @@
  * `pr open` or `pr adopt` returns, so a script reads one shape everywhere.
  */
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { prModule } from '../../src/cli/commands/pr.ts';
 import { prReadHandlers, MANAGED_PR_STATES } from '../../src/nontask/reads.ts';
 import { isRefused } from '../specs/helpers.ts';
+import { PROJECT_ID } from '../tasks/helpers.ts';
 import { nontaskBox, OWNER_MERGES, type NonTaskBox, type PrAnswer } from './helpers.ts';
+
+const OTHER_REPO = 'RP0000000000000000000001';
+const OTHER_NUMBER = 4242;
 
 /** The state words a managed pull request holds, as C§10 uses them. */
 const ROW_STATES = ['queued', 'verifying', 'failed', 'needs_approval', 'review', 'verified', 'changes_requested', 'blocked', 'merged', 'closed'];
@@ -127,6 +134,75 @@ test('FR-703.1 pr show answers the row by number, and names the list when the re
     );
   } finally {
     await box.close();
+  }
+});
+
+/** A second registered repo of the same project, holding one managed pull request. */
+function addOtherRepo(box: NonTaskBox, clone: string): void {
+  box.box.db
+    .prepare(
+      `INSERT INTO repos (id, project_id, local_path, gh_owner, gh_name, remote_url, account, git_identity,
+                          rights_json, access, access_cause, status, created_at)
+       VALUES (?, ?, ?, 'acme', 'other', 'git@github.com:acme/other.git', 'octocat', 'octocat <octocat@example.com>',
+               '{}', 'ok', NULL, 'active', ?)`,
+    )
+    .run(OTHER_REPO, PROJECT_ID, clone, new Date().toISOString());
+  box.box.db
+    .prepare(
+      `INSERT INTO managed_prs (id, repo_id, number, source, target, task_id, rule_index, merger, profile, method,
+                                state, head_sha, content_head, review_head, adopted, decision_id, pr_etag, status_etag, created_at)
+       VALUES ('PR0000000000000000000001', ?, ?, 'dev/other', 'develop', NULL, 0, 'owner', 'standard', 'merge',
+               'verified', NULL, NULL, NULL, 0, NULL, NULL, NULL, ?)`,
+    )
+    .run(OTHER_REPO, OTHER_NUMBER, new Date().toISOString());
+}
+
+test('FR-703.1 pr list and pr show answer one repo and never another repo\'s rows', async () => {
+  const clone = mkdtempSync(join(tmpdir(), 'nova-other-repo-'));
+  const box = await nontaskBox(OWNER_MERGES);
+  try {
+    addOtherRepo(box, clone);
+    const { first, second } = await twoRows(box);
+
+    const before = box.box.db.prepare('SELECT COUNT(*) AS count FROM managed_prs').get() as Record<string, unknown>;
+
+    const mine = await read<PrListAnswer>(box, 'pr.list', { repo: box.box.box.repoId });
+    assert.equal(mine.repo, 'acme/app');
+    assert.deepEqual(
+      mine.pull_requests.map((row) => row.number),
+      [second.number, first.number],
+      'the list holds this repo\'s rows and nothing else',
+    );
+    assert.ok(
+      mine.pull_requests.every((row) => row.number !== OTHER_NUMBER),
+      'a pull request of another repo never appears',
+    );
+
+    const theirs = await read<PrListAnswer>(box, 'pr.list', { repo: OTHER_REPO });
+    assert.equal(theirs.repo, 'acme/other');
+    assert.deepEqual(
+      theirs.pull_requests.map((row) => row.number),
+      [OTHER_NUMBER],
+      'the other repo answers its own row',
+    );
+
+    // The same number read against the wrong repo is not found, and each repo answers its own.
+    const shown = await read<PrListRow>(box, 'pr.show', { repo: OTHER_REPO, number: OTHER_NUMBER });
+    assert.equal(shown.repo, 'acme/other');
+    await assert.rejects(
+      () => read(box, 'pr.show', { repo: box.box.box.repoId, number: OTHER_NUMBER }),
+      (error: unknown) => {
+        assert.ok(isNotFound(error));
+        assert.match((error as Error).message, /acme\/app/);
+        return true;
+      },
+    );
+
+    const after = box.box.db.prepare('SELECT COUNT(*) AS count FROM managed_prs').get() as Record<string, unknown>;
+    assert.equal(Number(after['count']), Number(before['count']), 'a read writes no row');
+  } finally {
+    await box.close();
+    rmSync(clone, { recursive: true, force: true });
   }
 });
 
