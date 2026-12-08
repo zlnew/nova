@@ -66,7 +66,7 @@ export const ACCESS_CHECKS: readonly Check[] = [
         const absent = 'nova-ghs-no-such-login';
         const refused = await checkAccess({ ...target, account: absent }, { env, accounts: suite.accounts });
         assert.equal(refused.ok, false, 'an account with no login must be refused');
-        assert.notEqual(refused.apiCause, null, `the second half is what refuses it: ${describeAccess(refused)}`);
+        assert.match(refused.apiCause ?? '', /^no token for /, `the missing login is what refuses it: ${describeAccess(refused)}`);
         const shown = describeAccess(refused);
         assert.match(shown, new RegExp(`failed for ${absent} `), 'the refusal names the account it refused');
         assert.match(shown, /git ok \(identity /, 'the refusal names the identity git was greeted with');
