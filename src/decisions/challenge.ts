@@ -14,8 +14,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { canonicalJson, sha256Hex } from '../core/canonical.ts';
 import { decisionRefusedError, internalError, notFoundError, refusedError, usageError } from '../core/errors.ts';
-import { faultPoint } from '../core/fault.ts';
 import { appendEvent } from '../core/events.ts';
+import { faultPoint } from '../core/fault.ts';
 import { withTx } from '../store/db.ts';
 import { ulid } from '../store/id.ts';
 import type { DecisionEnv, DecisionKinds, DecisionRoute, DecisionValues, ShownDecision } from './kinds.ts';

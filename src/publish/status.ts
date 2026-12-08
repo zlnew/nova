@@ -27,9 +27,9 @@
  * claim it (FR-609.3).
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { faultPoint } from '../core/fault.ts';
 import type { TrustLevel } from '../github/protection.ts';
 import { VERIFY_CONTEXT } from '../github/protection.ts';
-import { faultPoint } from '../core/fault.ts';
 import { ulid } from '../store/id.ts';
 import { serialize, type GitHubApi } from './client.ts';
 import { descriptionOf, statusOf, textBeforeAnchor, type StatusWordOptions } from './description.ts';

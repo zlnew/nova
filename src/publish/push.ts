@@ -34,8 +34,8 @@
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
-import type { DecisionEnv } from '../decisions/kinds.ts';
 import { faultPoint } from '../core/fault.ts';
+import type { DecisionEnv } from '../decisions/kinds.ts';
 import { branchTaken } from '../tasks/branches.ts';
 import { remoteGitEnv } from '../github/access.ts';
 import { runCommand } from '../process/command.ts';

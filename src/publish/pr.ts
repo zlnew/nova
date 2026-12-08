@@ -14,8 +14,8 @@
  * not this task's to write at all: the number is recorded and the text stays as it is.
  */
 import type { DatabaseSync } from 'node:sqlite';
-import { replaceNovaSection } from './body.ts';
 import { faultPoint } from '../core/fault.ts';
+import { replaceNovaSection } from './body.ts';
 import type { GitHubApi, GitHubFailure, PullPayload } from './client.ts';
 import type { ManagedPrRow } from '../runner/queue.ts';
 
