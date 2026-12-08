@@ -237,7 +237,10 @@ export function bindArgs(
 export function requireFlag(args: BoundArgs, name: string, command: string): string {
   const value = args.get(name);
   if (value === undefined) {
-    throw usageError(`Missing required flag "--${name}" for ${command}.`, `Pass --${name} <value>.`);
+    throw usageError(
+      `Missing required flag "--${name}" for ${command}.`,
+      `Pass --${name} <value>; "nova ${command.split('.').join(' ')} --help" shows the full usage.`,
+    );
   }
   return value;
 }
