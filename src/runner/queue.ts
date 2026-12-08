@@ -25,6 +25,7 @@ import { approvedConfig, approvedVersion } from '../config/approved.ts';
 import type { Config, ConfigCheck, ConfigProfile } from '../config/model.ts';
 import { matchRule, type RuleSelection } from '../config/rules.ts';
 import { internalError } from '../core/errors.ts';
+import { faultPoint } from '../core/fault.ts';
 import type { DecisionEnv } from '../decisions/kinds.ts';
 import type { BlobStore } from '../store/blobs.ts';
 import { withTx } from '../store/db.ts';
@@ -718,6 +719,9 @@ export function createRunPool(options: RunPoolOptions): RunPool {
         await signal.wait(IDLE_WAIT_MS);
         continue;
       }
+      // The run row is committed and running, and no check has started: a stop here leaves the
+      // state row 1 of the recovery table describes.
+      faultPoint('K01');
       await executeRun(options, signal, controller.signal, claimed);
     }
   }

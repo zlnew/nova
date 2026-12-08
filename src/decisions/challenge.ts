@@ -14,6 +14,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { canonicalJson, sha256Hex } from '../core/canonical.ts';
 import { decisionRefusedError, internalError, notFoundError, refusedError, usageError } from '../core/errors.ts';
+import { faultPoint } from '../core/fault.ts';
 import { appendEvent } from '../core/events.ts';
 import { withTx } from '../store/db.ts';
 import { ulid } from '../store/id.ts';
@@ -130,6 +131,9 @@ export function prepareDecision(
     `INSERT INTO challenges (id, kind, subject, shown_blob, digest, expires_at, used_at, created_at)
      VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
   ).run(id, kind.name, subject, canonicalJson(stored), digest, expiresAt, now.toISOString());
+  // The challenge is open and no decision was committed with it: a stop here is row 12 of the
+  // recovery table, and the next start expires what it finds open.
+  faultPoint('K12');
 
   return { challenge_id: id, shown, digest, expires_at: expiresAt };
 }
@@ -170,6 +174,25 @@ function storedOf(text: string, id: string): StoredChallenge {
   }
   const input = typeof record.input === 'object' && record.input !== null ? (record.input as DecisionValues) : {};
   return { shown: shown as ShownDecision, input };
+}
+
+/**
+ * Expires every challenge a previous process left open.
+ *
+ * A challenge belongs to the process that issued it: what the owner was shown may have moved
+ * since, and the decision it would have committed never committed. So a start gives each open
+ * challenge the moment it stopped being usable — the start itself — and a commit against one is
+ * refused as expired rather than rebuilt against a state nobody looked at (row 12 of the
+ * recovery table). Nothing is deleted: the owner's attempt stays readable.
+ */
+export function expireOpenChallenges(db: DatabaseSync, now: Date): number {
+  // A millisecond before the start, so that a commit in the same millisecond as the start is
+  // refused too: expiry is compared with `now > expires_at`.
+  const past = new Date(now.getTime() - 1).toISOString();
+  const written = db
+    .prepare('UPDATE challenges SET expires_at = ? WHERE used_at IS NULL AND expires_at > ?')
+    .run(past, past);
+  return Number(written.changes);
 }
 
 /** Reads one challenge, or undefined when no such row exists. */
