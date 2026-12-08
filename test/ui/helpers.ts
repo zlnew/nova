@@ -85,6 +85,13 @@ export interface UiSandbox {
 export interface SandboxOptions {
   /** Extra decision kinds this sandbox serves; the passphrase reset is always served. */
   readonly kinds?: readonly DecisionKind[];
+  /**
+   * The state directory the pages read approved bytes from. A test that seeds reports and
+   * approved configs passes a temporary one; the default is the placeholder path tests use.
+   */
+  readonly home?: string | undefined;
+  /** The clock the sandbox starts at. */
+  readonly now?: Date | undefined;
 }
 
 /**
@@ -94,8 +101,12 @@ export interface SandboxOptions {
 export async function uiSandbox(options: SandboxOptions = {}): Promise<UiSandbox> {
   const db = openDatabase(':memory:');
   const kinds = createDecisionKinds([probeKind(), passphraseResetKind, ...(options.kinds ?? [])]);
-  const clock = { now: new Date('2026-12-05T09:00:00.000Z') };
-  const context: ServiceContext = { db, log: memoryLogger(), info: serviceInfo() };
+  const clock = { now: options.now ?? new Date('2026-12-05T09:00:00.000Z') };
+  const context: ServiceContext = {
+    db,
+    log: memoryLogger(),
+    info: serviceInfo(options.home === undefined ? {} : { home: options.home }),
+  };
 
   setPassphrase(db, { next: PASSPHRASE, now: clock.now });
 
