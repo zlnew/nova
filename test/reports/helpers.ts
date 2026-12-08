@@ -1,4 +1,6 @@
 import { execFileSync } from 'node:child_process';
+import { appendEvent } from '../../src/core/events.ts';
+import { withTx } from '../../src/store/db.ts';
 import { join } from 'node:path';
 import { commitDecision, prepareDecision } from '../../src/decisions/challenge.ts';
 import { finishRun } from '../../src/runner/evidence.ts';
@@ -80,6 +82,8 @@ export function reportDeps(box: TaskSandbox): ReportDeps {
 export interface NamedTest {
   readonly name: string;
   readonly outcome: 'passed' | 'failed' | 'skipped';
+  /** The criteria the stored record links to this test. */
+  readonly acs?: readonly string[];
 }
 
 /** One check's evidence, carrying the per-test results its report named. */
@@ -202,4 +206,123 @@ export function reportBox(): TaskSandbox {
   // change the work a test submits, not the paperwork the sandbox approved.
   commitIn(box, {});
   return box;
+}
+
+/** One run of a recorded landing, as the rows it leaves hold it. */
+export interface RecordedRun {
+  readonly head: string;
+  /** The tree of the merge result this run built. */
+  readonly merge_tree: string;
+  /** `verified`, `review` (an owner accepted it), `changes_requested`, and so on. */
+  readonly outcome: string;
+  readonly tests?: readonly NamedTest[];
+  readonly checkResult?: 'PASS' | 'FAIL' | 'NOT_RUN' | 'INCONCLUSIVE';
+  readonly at?: Date;
+}
+
+/** A landing written straight into the rows, for the shapes a real run cannot make quickly. */
+export interface RecordedLanding {
+  readonly task: TaskRow;
+  /** The branch the landing moved, as the landing event records it. */
+  readonly target: string;
+  /** The branch the pull request names now, when it was retargeted after it landed. */
+  readonly pull_target?: string;
+  readonly number: number;
+  readonly runs: readonly RecordedRun[];
+  /** The merge tree of the run the landing was judged by, or null when nothing passed. */
+  readonly verified_tree: string | null;
+  readonly at?: Date;
+}
+
+/** The per-test JSON one check's evidence stores: the list itself, and nothing around it. */
+function storedTests(tests: readonly NamedTest[]): string {
+  return JSON.stringify(tests.map((test) => ({ name: test.name, state: test.outcome, acs: test.acs ?? [] })));
+}
+
+/**
+ * Writes one landing as the service would have: a pull request, its runs and their evidence, the
+ * landing row, and the event that records the branch the landing moved.
+ */
+export function recordLanding(box: TaskSandbox, input: RecordedLanding): { readonly prId: string } {
+  const blobs = box.env.blobs;
+  if (blobs === undefined) throw new Error('the sandbox has no blob store');
+  const at = input.at ?? new Date(box.now.getTime());
+  const prId = `PR${String(input.number).padStart(24, '0')}`.slice(0, 26);
+  const last = input.runs.at(-1);
+  box.db
+    .prepare(
+      `INSERT INTO managed_prs (id, repo_id, number, source, target, task_id, rule_index, merger, profile, method,
+                                state, head_sha, content_head, review_head, adopted, decision_id, pr_etag, status_etag, created_at)
+       VALUES (?, ?, ?, 'feature/one', ?, ?, 2, 'owner', 'standard', '', 'merged', ?, ?, NULL, 0, NULL, NULL, NULL, ?)`,
+    )
+    .run(
+      prId,
+      box.repoId,
+      input.number,
+      input.pull_target ?? input.target,
+      input.task.id,
+      last?.head ?? '',
+      last?.head ?? '',
+      at.toISOString(),
+    );
+  box.db.prepare('UPDATE tasks SET pr_id = ? WHERE id = ?').run(prId, input.task.id);
+
+  const insertRun = box.db.prepare(
+    `INSERT INTO runs (id, pr_id, head, published, target_tip, merge_result, merge_tree, spec_digests_json,
+                       config_digest, state, outcome, created_at)
+     VALUES (?, ?, ?, NULL, ?, ?, ?, '{}', 'cfg', 'done', ?, ?)`,
+  );
+  const insertEvidence = box.db.prepare(
+    `INSERT INTO evidence (id, run_id, gate, check_name, command, exit_code, result, findings_json, tests_blob,
+                           artifacts_json, started_at, ended_at, created_at)
+     VALUES (?, ?, 'checks', 'unit', 'run-unit', 0, ?, '[]', ?, '[]', ?, ?, ?)`,
+  );
+  for (const [index, run] of input.runs.entries()) {
+    const runId = `RUN${String(input.number)}${String(index)}`.padEnd(26, '0').slice(0, 26);
+    const when = (run.at ?? at).toISOString();
+    insertRun.run(runId, prId, run.head, run.head, run.merge_tree, run.merge_tree, run.outcome, when);
+    insertEvidence.run(
+      `EV${runId}`.slice(0, 26),
+      runId,
+      run.checkResult ?? 'PASS',
+      run.tests === undefined ? null : blobs.put(Buffer.from(storedTests(run.tests), 'utf8')),
+      when,
+      when,
+      when,
+    );
+  }
+
+  box.db
+    .prepare(
+      `INSERT INTO landings (pr_id, merge_commit_sha, landed_tree, verified_tree, verdict, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      prId,
+      `c${String(input.number)}`.padEnd(40, '0'),
+      input.verified_tree ?? 'd'.repeat(40),
+      input.verified_tree,
+      input.verified_tree === null ? 'unverified' : 'verified',
+      at.toISOString(),
+    );
+
+  withTx(box.db, (tx) => {
+    appendEvent(tx, {
+      actor: 'service',
+      route: 'service',
+      type: 'landing.recognised',
+      subject: `acme/app#${String(input.number)}`,
+      data: {
+        repo: box.repoId,
+        target: input.target,
+        merge_commit_sha: `c${String(input.number)}`.padEnd(40, '0'),
+        landed_tree: input.verified_tree ?? 'd'.repeat(40),
+        verified_tree: input.verified_tree,
+        verdict: input.verified_tree === null ? 'unverified' : 'verified',
+        direct_push: false,
+      },
+      now: at,
+    });
+  });
+  return { prId };
 }

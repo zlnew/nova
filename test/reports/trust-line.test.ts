@@ -70,8 +70,8 @@ test('FR-504.1 the coverage view states the trust of the target whose run it jud
     const view = coverageFor(box.db, box.env, { repoIds: [box.repoId] });
     const repo = view.repos[0];
     assert.ok(repo !== undefined);
-    assert.equal(repo.target, 'main');
-    assert.deepEqual(repo.trust, {
+    assert.equal(repo.targets[0]?.target, 'main');
+    assert.deepEqual(repo.targets[0]?.trust, {
       target: 'main',
       level: 'L1',
       reason: 'ruleset "strict" (#7) requires nova/verify, is strict and cannot be bypassed',

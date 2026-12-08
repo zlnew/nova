@@ -455,9 +455,18 @@ export async function taskReportOf(deps: ReportDeps, key: string): Promise<TaskR
 
   const cited = [...task.req_ids];
   const coverage = coverageFor(deps.db, { blobs: blobsOf(deps) }, { repoIds: [repo.id] });
-  const requirements = (coverage.repos[0]?.domains ?? [])
-    .flatMap((domain) => domain.requirements)
-    .filter((requirement) => cited.includes(requirement.id));
+  // The coverage answers per branch the requirement was judged on; the report lists the cited
+  // requirements in the task's own order, each with the landing that judged it.
+  const covered = new Map(
+    (coverage.repos[0]?.targets ?? [])
+      .flatMap((section) => section.domains)
+      .flatMap((domain) => domain.requirements)
+      .map((requirement) => [requirement.id, requirement] as const),
+  );
+  const requirements = cited.flatMap((id) => {
+    const requirement = covered.get(id);
+    return requirement === undefined ? [] : [requirement];
+  });
 
   const head = prRow === undefined ? null : optionalText(prRow['head_sha']);
   const directPush = landing !== undefined && head !== null && text(landing['merge_commit_sha']) === head;

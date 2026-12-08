@@ -1,25 +1,28 @@
 /**
  * Coverage: each acceptance criterion, in one of five states, and never one percentage (FR-502).
  *
- * A criterion is judged from one run: the newest landing on a target of a task that cites its
- * requirement and whose landing the tree comparison called verified. Nothing else counts. A
- * landed pull request that did not verify, a run that came after the merge, an approved spec no
- * landing has judged — none of them can move a criterion, because none of them is a judgement of
- * what landed.
+ * A criterion is judged from one run: the run its landing was judged by, on the branch that
+ * landing moved, of a task citing the criterion's requirement. That run is the one whose merge
+ * tree the landing compared with, which is not always one that ended `verified` — a run the owner
+ * accepted ends `review` and is the judgement all the same — and it is found by the tree rather
+ * than by the head or the time, so a verified run of a head that was later replaced cannot stand
+ * in for the work that landed.
+ *
+ * The branch comes from the landing's own event, so a pull request retargeted after it merged is
+ * still judged where it landed. Every state is stated under that branch, with the trust line the
+ * protection read recorded for it (FR-504.1): a covered state judged at L0 is not the same claim
+ * as one judged at L1, and a reader never sees one target's state under another's trust. A
+ * requirement no landing has judged is stated last, under no target at all.
  *
  * The five states are the ones the contracts fix, and each is read from a record: a linked test
  * that failed, a linked test that passed, linked tests that were skipped or a check that did not
  * run, a criterion whose pointer names a check but whose run linked nothing, and a criterion
- * proven only by hand. A requirement shows the worst state of its criteria, and results are
- * grouped by the domain the spec heading gave.
+ * proven only by hand. A requirement shows the worst state of its criteria, grouped by the domain
+ * the spec heading gave, and names the landing that judged it so a reader can go and read it.
  *
- * Two overlays say what a state alone would hide. A requirement an outside change touched reads
- * "not re-verified" until a later verified landing of a task citing it covers it (FR-502.2); the
- * flag sits beside the state and never replaces it. And each repository names its target's trust
- * line, because a covered state judged at L0 is not the same claim as one judged at L1 (FR-504.1).
- *
- * There is no denominator here and none is computed: a state per criterion is what the view
- * answers, and a reader who wants a proportion can count the lines.
+ * The "not re-verified" flag of an outside change overlays the state without replacing it
+ * (FR-502.2). There is no denominator here and none is computed: a state per criterion is what
+ * the view answers, and a reader who wants a proportion can count the lines.
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
@@ -62,6 +65,14 @@ export interface CoverageCriterion {
   readonly not_reverified: boolean;
 }
 
+/** The landing one requirement was judged by, so a reader can find the record it came from. */
+export interface CoverageJudge {
+  readonly task: string;
+  readonly landing: string;
+  readonly target: string;
+  readonly at: string;
+}
+
 /** One requirement as the view answers it. */
 export interface CoverageRequirement {
   readonly id: string;
@@ -69,6 +80,8 @@ export interface CoverageRequirement {
   readonly domain: string | null;
   readonly state: CoverageState;
   readonly not_reverified: boolean;
+  /** The landing that judged it, or null when no landing has. */
+  readonly judged: CoverageJudge | null;
   readonly acs: readonly CoverageCriterion[];
 }
 
@@ -78,12 +91,22 @@ export interface CoverageDomain {
   readonly requirements: readonly CoverageRequirement[];
 }
 
-/** One repository's coverage, with the target its newest landing judged and that target's trust. */
-export interface CoverageRepo {
-  readonly repo: string;
+/**
+ * One branch's coverage: the requirements judged on it, and the trust line of that branch.
+ *
+ * `target` is null for the requirements no landing has judged yet, which belong to no branch and
+ * are therefore trusted by none.
+ */
+export interface CoverageSection {
   readonly target: string | null;
   readonly trust: TrustView | null;
   readonly domains: readonly CoverageDomain[];
+}
+
+/** One repository's coverage, one section per branch its requirements were judged on. */
+export interface CoverageRepo {
+  readonly repo: string;
+  readonly targets: readonly CoverageSection[];
 }
 
 /** Every repository the command is about. */
@@ -100,11 +123,13 @@ interface RunFacts {
   readonly results: ReadonlyMap<string, string>;
 }
 
-/** The run one requirement is judged from, and the target its landing moved. */
+/** The run one requirement is judged from, and the landing it came with. */
 interface Judged {
   readonly run_id: string;
   readonly target: string;
   readonly at: string;
+  readonly task: string;
+  readonly landing: string;
 }
 
 function text(value: unknown): string {
@@ -219,28 +244,70 @@ function factsOf(db: DatabaseSync, blobs: BlobStore, runId: string, cache: Map<s
 }
 
 /**
- * The run each requirement is judged from: the newest verified landing of a task citing it.
+ * The branch each landing moved, as the landing's own event recorded it.
  *
- * A landing whose run did not verify is not one, and neither is a landing on a target the task's
- * own record no longer names: the query walks the rows the landing wrote, so what it answers is
- * what happened rather than what a later row says.
+ * A pull request may be retargeted after it merged, and its row then names the new branch; the
+ * event written when the landing was recognised names the one it landed on, so that is what a
+ * state is attributed to. A landing whose event the chain no longer holds falls back to the
+ * branch the pull request names.
+ */
+function landingTargets(db: DatabaseSync, repoId: string): Map<string, string> {
+  const rows = db
+    .prepare("SELECT data_json FROM events WHERE type = 'landing.recognised' ORDER BY seq")
+    .all() as Array<Record<string, unknown>>;
+  const targets = new Map<string, string>();
+  for (const row of rows) {
+    try {
+      const parsed: unknown = JSON.parse(text(row['data_json']));
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      const data = parsed as Record<string, unknown>;
+      if (text(data['repo']) !== repoId) continue;
+      const sha = text(data['merge_commit_sha']);
+      if (sha === '') continue;
+      // A later event for the same commit is a later word on the same landing, so it wins.
+      targets.set(sha, text(data['target']));
+    } catch {
+      // A row the chain would already report; the pull request's own branch is the fallback.
+    }
+  }
+  return targets;
+}
+
+/**
+ * The run each requirement is judged from: the run its newest verified landing compared with.
+ *
+ * The landing records the merge tree it was compared against, and the run it compared is the one
+ * that built that tree. Joining on the head or on the newest verified run would answer about work
+ * that never landed: a verified run of a head the owner later replaced is not the run the landing
+ * used, and the run of an accepted review is not one that ended `verified` at all. A run created
+ * after the merge cannot join here, because its own judgement is what makes the landing unverified
+ * and its tree is then not the one recorded as verified. Two runs that built the same tree judged
+ * the same content, so the newest of them is the one read.
  */
 function judgedByRequirement(db: DatabaseSync, repoId: string): Map<string, Judged> {
+  const targets = landingTargets(db, repoId);
   const rows = db
     .prepare(
-      `SELECT l.created_at AS landing_at, p.target AS target, t.req_ids_json AS req_ids,
-              r.id AS run_id
+      `SELECT l.created_at AS landing_at, l.merge_commit_sha AS merge_commit_sha, p.target AS pull_target,
+              t.req_ids_json AS req_ids, t.key AS task_key, r.id AS run_id
          FROM landings l
          JOIN managed_prs p ON p.id = l.pr_id
          JOIN tasks t ON t.id = p.task_id
-         JOIN runs r ON r.pr_id = p.id AND r.state = 'done'
-        WHERE t.repo_id = ? AND l.verdict = 'verified' AND r.outcome = 'verified'
-        ORDER BY l.created_at DESC, r.rowid DESC`,
+         JOIN runs r ON r.pr_id = p.id AND r.state = 'done' AND r.merge_tree = l.verified_tree
+        WHERE t.repo_id = ? AND l.verdict = 'verified'
+        ORDER BY l.created_at DESC, r.created_at DESC, r.rowid DESC`,
     )
     .all(repoId) as Array<Record<string, unknown>>;
   const judged = new Map<string, Judged>();
   for (const row of rows) {
-    const entry: Judged = { run_id: text(row['run_id']), target: text(row['target']), at: text(row['landing_at']) };
+    const merge = text(row['merge_commit_sha']);
+    const entry: Judged = {
+      run_id: text(row['run_id']),
+      target: targets.get(merge) ?? text(row['pull_target']),
+      at: text(row['landing_at']),
+      task: text(row['task_key']),
+      landing: merge,
+    };
     for (const id of citedOf(row['req_ids'])) if (!judged.has(id)) judged.set(id, entry);
   }
   return judged;
@@ -280,11 +347,10 @@ function coverageOfRepo(
   }
 
   const cache = new Map<string, RunFacts>();
-  const byDomain = new Map<string, CoverageRequirement[]>();
-  let target: string | null = null;
+  // One group per branch a requirement was judged on, and a last one for the rest.
+  const sections = new Map<string, CoverageRequirement[]>();
   for (const requirement of requirements) {
     const judge = judged.get(requirement.id);
-    if (judge !== undefined && target === null) target = judge.target;
     const facts = judge === undefined ? null : factsOf(db, blobs, judge.run_id, cache);
     const all = facts === null ? [] : [...facts.tests.values()].flat();
     const acs: CoverageCriterion[] = requirement.acs.map((ac) => {
@@ -310,22 +376,44 @@ function coverageOfRepo(
       domain: requirement.domain,
       state: worstState(acs.map((ac) => ac.state)),
       not_reverified: pending.has(requirement.id),
+      judged:
+        judge === undefined
+          ? null
+          : { task: judge.task, landing: judge.landing, target: judge.target, at: judge.at },
       acs,
     };
-    const domain = requirement.domain ?? 'no domain';
-    const list = byDomain.get(domain) ?? [];
+    const key = judge?.target ?? '';
+    const list = sections.get(key) ?? [];
     list.push(requirementView);
-    byDomain.set(domain, list);
+    sections.set(key, list);
   }
 
-  const domains = [...byDomain.entries()]
-    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-    .map(([domain, list]) => ({ domain, requirements: list }));
+  const ordered = [...sections.entries()].sort(([left], [right]) => {
+    // The requirements no landing judged come last: they belong to no branch.
+    if (left === right) return 0;
+    if (left === '') return 1;
+    if (right === '') return -1;
+    return left < right ? -1 : 1;
+  });
   return {
     repo: `${text(repo['gh_owner'])}/${text(repo['gh_name'])}`,
-    target,
-    trust: target === null ? null : { target, ...trustOf(db, repoId, target) },
-    domains,
+    targets: ordered.map(([target, list]) => {
+      const byDomain = new Map<string, CoverageRequirement[]>();
+      for (const requirement of list) {
+        const domain = requirement.domain ?? 'no domain';
+        const found = byDomain.get(domain) ?? [];
+        found.push(requirement);
+        byDomain.set(domain, found);
+      }
+      const domains = [...byDomain.entries()]
+        .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+        .map(([domain, found]) => ({ domain, requirements: found }));
+      return {
+        target: target === '' ? null : target,
+        trust: target === '' ? null : { target, ...trustOf(db, repoId, target) },
+        domains,
+      };
+    }),
   };
 }
 
