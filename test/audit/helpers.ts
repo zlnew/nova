@@ -248,7 +248,11 @@ export async function auditBox(options: AuditBoxOptions = {}): Promise<AuditBox>
       const prepared = prepareDecision(kinds, db, {
         kind: restoreRecordKind.name,
         subject: 'state directory',
-        input: { ...(input.seq === undefined ? {} : { seq: input.seq }), ...(input.before === undefined ? {} : { before: input.before }) },
+        input: {
+          ...(input.seq === undefined ? {} : { seq: input.seq }),
+          ...(input.before === undefined ? {} : { before: input.before }),
+          head: readChainHead(db)?.seq ?? 0,
+        },
         now,
       });
       const committed = commitDecision(kinds, db, {

@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { decisionHandlers } from '../../src/decisions/ops.ts';
+import { restoreOpHandlers } from '../../src/audit/ops.ts';
 import { createDecisionKinds } from '../../src/decisions/kinds.ts';
-import { prepareDecision } from '../../src/decisions/challenge.ts';
+import { commitDecision, prepareDecision } from '../../src/decisions/challenge.ts';
 import { restoreRecordKind } from '../../src/audit/restore.ts';
 import { RESTORE_RECORD_KIND } from '../../src/audit/names.ts';
 import { assertInteractiveTerminal } from '../../src/cli/terminal-decision.ts';
 import { readChainHead } from '../../src/core/events.ts';
 import type { ServiceHandler, ServiceRequest } from '../../src/service/ops.ts';
 import { memoryLogger, serviceInfo } from '../service/helpers.ts';
-import { AT, auditBox, forgedLine, subjects } from './helpers.ts';
+import { AT, auditBox, forgedLine, subjects, type AuditBox } from './helpers.ts';
 
 const SHA = 'a'.repeat(40);
 
@@ -43,8 +44,7 @@ test('FR-411.3 an anchor beyond the restore point that GitHub dated before the d
     assert.equal(report.findings.length, 1, JSON.stringify(report.findings));
     assert.equal(report.findings[0]?.kind, 'lost-in-restore');
     assert.equal(report.findings[0]?.subject, `#6:${head.hash.slice(0, 12)}`);
-    // Explained, not a failure: the owner recorded the point and the audit says where it is.
-    assert.equal(report.ok, true);
+    assert.equal(report.ok, false);
   } finally {
     await box.close();
   }
@@ -175,10 +175,10 @@ test('FR-411.3 an agent cannot record a restore', async () => {
   }
 });
 
-test('FR-411.3 a script cannot record a restore: the commit needs a terminal, and the web route is refused', async () => {
+test('FR-411.3 a restore is committed only through the terminal route, with the digest it was prepared with', async () => {
   const box = await auditBox();
   try {
-    // A script's stdin is a pipe, not a terminal.
+    // The command line's own guard: a pipe is not a terminal, so it never even asks the service.
     assert.throws(
       () => assertInteractiveTerminal(false, true),
       (error: unknown) => {
@@ -194,7 +194,7 @@ test('FR-411.3 a script cannot record a restore: the commit needs a terminal, an
     const prepared = prepareDecision(kinds, box.db, {
       kind: RESTORE_RECORD_KIND,
       subject: 'state directory',
-      input: { seq: 2 },
+      input: { seq: 2, head: 6 },
     });
     assert.throws(
       () =>
@@ -215,6 +215,144 @@ test('FR-411.3 a script cannot record a restore: the commit needs a terminal, an
       context,
     );
     assert.equal(box.db.prepare('SELECT COUNT(*) AS total FROM restores').get()?.['total'], 1);
+  } finally {
+    await box.close();
+  }
+});
+
+/** The hash the chain holds at one position. */
+function hashAt(box: AuditBox, seq: number): string {
+  return String((box.db.prepare('SELECT hash FROM events WHERE seq = ?').get(seq) as Record<string, unknown>)['hash']);
+}
+
+test('FR-411.3 a restore row whose decision is gone explains nothing', async () => {
+  const box = await auditBox();
+  try {
+    const head = readChainHead(box.db);
+    assert.ok(head !== null);
+    box.managedPull(SHA);
+    box.post({ sha: SHA, at: head, record: false });
+    box.restoreCopy(4);
+    box.restore({ seq: 4, at: new Date(AT + 10 * 60_000) });
+    assert.equal(box.db.prepare('SELECT COUNT(*) AS total FROM restores').get()?.['total'], 1);
+
+    // Somebody edited the file: the row stays, the decision that recorded it does not.
+    box.db.exec('PRAGMA foreign_keys = OFF');
+    box.db.prepare('DELETE FROM decisions').run();
+    box.db.exec('PRAGMA foreign_keys = ON');
+
+    const report = await box.audit();
+    assert.equal(report.restore, null);
+    assert.equal(report.ok, false);
+    assert.deepEqual(subjects(report, 'lost-in-restore'), []);
+    assert.equal(subjects(report, 'mismatch').length, 1);
+    assert.equal(hashAt(box, 4).length, 64);
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-411.3 a restore row whose recorded event is gone explains nothing', async () => {
+  const box = await auditBox();
+  try {
+    const head = readChainHead(box.db);
+    assert.ok(head !== null);
+    box.managedPull(SHA);
+    box.post({ sha: SHA, at: head, record: false });
+    box.restoreCopy(4);
+    box.restore({ seq: 4, at: new Date(AT + 10 * 60_000) });
+    box.tamper((tx) => {
+      tx.prepare("DELETE FROM events WHERE type = 'restore.recorded'").run();
+    });
+
+    const report = await box.audit();
+    assert.equal(report.restore, null);
+    assert.equal(report.ok, false);
+    assert.deepEqual(subjects(report, 'lost-in-restore'), []);
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-411.3 the restore record shows the events after the point, and the count holds still while the decision is open', async () => {
+  const box = await auditBox();
+  try {
+    const kinds = createDecisionKinds([restoreRecordKind]);
+    const now = new Date(AT + 20 * 60_000);
+    const prepared = prepareDecision(kinds, box.db, {
+      kind: RESTORE_RECORD_KIND,
+      subject: 'state directory',
+      input: { seq: 4, head: 6 },
+      now,
+    });
+    assert.equal(prepared.shown.facts['events_after'], 2);
+    assert.equal(prepared.shown.facts['head'], 6);
+
+    // The service keeps writing events while the owner reads the document.
+    box.event();
+    box.event();
+
+    const committed = commitDecision(kinds, box.db, {
+      challenge_id: prepared.challenge_id,
+      route: 'terminal',
+      typed: prepared.digest,
+      now: new Date(now.getTime() + 1000),
+    });
+    assert.equal(committed.kind, RESTORE_RECORD_KIND);
+    assert.equal(box.db.prepare('SELECT COUNT(*) AS total FROM restores').get()?.['total'], 1);
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-411.3 a restore record refuses a bound the chain does not hold, or none at all', async () => {
+  const box = await auditBox();
+  try {
+    const kinds = createDecisionKinds([restoreRecordKind]);
+    const prepare = (input: Record<string, unknown>, at: number) =>
+      prepareDecision(kinds, box.db, { kind: RESTORE_RECORD_KIND, subject: 'state directory', input, now: new Date(AT + at * 60_000) });
+
+    // A count that runs past the chain, and one that ends before the point it counts from.
+    assert.throws(
+      () => prepare({ seq: 4, head: 99 }, 10),
+      (error: { exitCode?: number }) => error.exitCode === 4,
+    );
+    assert.throws(
+      () => prepare({ seq: 4, head: 2 }, 11),
+      (error: { exitCode?: number }) => error.exitCode === 4,
+    );
+    // Without a bound, the count would move while the document is being read.
+    assert.throws(
+      () => prepare({ seq: 4 }, 12),
+      (error: { exitCode?: number; hint?: string }) => error.exitCode === 4 && /head/.test(String(error.hint)),
+    );
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-411.3 a preview names where the restored copy ends, and how much of the chain is after it', async () => {
+  const box = await auditBox();
+  try {
+    const context = { db: box.db, log: memoryLogger(), info: serviceInfo() };
+    const preview = async (body: unknown): Promise<Record<string, unknown>> => {
+      const handler = restoreOpHandlers['restore.preview'];
+      assert.ok(handler !== undefined, 'the service answers no restore.preview');
+      return (await handler(request('restore.preview', 'cli', body), context)) as Record<string, unknown>;
+    };
+
+    // The default point is the newest event, and nothing is after it.
+    const last = await preview({});
+    assert.equal(last['seq'], 6);
+    assert.equal(last['head'], 6);
+    assert.equal(last['events_after'], 0);
+
+    const behind = await preview({ seq: 4 });
+    assert.equal(behind['seq'], 4);
+    assert.equal(behind['head'], 6);
+    assert.equal(behind['events_after'], 2);
+    const event = box.db.prepare('SELECT hash FROM events WHERE seq = 4').get() as Record<string, unknown>;
+    assert.equal(behind['hash'], String(event['hash']));
   } finally {
     await box.close();
   }
