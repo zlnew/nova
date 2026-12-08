@@ -164,13 +164,30 @@ function landingsOf(db: DatabaseSync, repoId: string): LandingRow[] {
   }));
 }
 
-/** Every commit one verified landing put on a target, as the commit shas it covers. */
-async function coveredBy(reader: BranchReader, anchor: string, landing: LandingRow): Promise<Set<string>> {
+/**
+ * Every commit one verified landing itself put on its target, as the commit shas it covers.
+ *
+ * A squash is one commit and covers only itself. A merge commit covers itself and the range from
+ * its first parent to its second, which is the branch it merged. A rebase covers itself and the
+ * copies GitHub made of the branch's commits (`rebaseCopies`). Nothing else is covered: a commit
+ * that was on the branch but that no landing brought in was never verified, so a read that cannot
+ * tell which of the three a landing was covers only the commit it knows — the landing's own.
+ */
+async function coveredBy(reader: BranchReader, landing: LandingRow): Promise<Set<string>> {
   const covered = new Set<string>([landing.merge_commit_sha]);
+  const parents = await reader.parentsOf(landing.merge_commit_sha);
+  if (parents === null) return covered;
+  if (parents.length >= 2) {
+    const first = parents[0];
+    const second = parents[1];
+    if (first === undefined || second === undefined) return covered;
+    const range = await reader.commitsBetween(first, second);
+    if (range === null) return covered;
+    for (const commit of range) covered.add(commit.sha);
+    return covered;
+  }
   if (landing.head === null) return covered;
-  const commits = await reader.commitsBetween(anchor, landing.head);
-  if (commits === null) return covered;
-  for (const commit of commits) covered.add(commit.sha);
+  for (const sha of await reader.rebaseCopies(landing.merge_commit_sha, landing.head)) covered.add(sha);
   return covered;
 }
 
@@ -225,7 +242,7 @@ export async function prReportOf(deps: PublishDeps, prId: string): Promise<PrRep
   const covered = new Set<string>();
   for (const landing of landings) {
     if (landing.verdict !== 'verified') continue;
-    for (const sha of await coveredBy(reader, anchor, landing)) covered.add(sha);
+    for (const sha of await coveredBy(reader, landing)) covered.add(sha);
   }
 
   const tasks: ReportTask[] = [];
