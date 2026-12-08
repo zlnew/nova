@@ -52,6 +52,7 @@ import { landingWiringOf } from '../landing/landing.ts';
 import { outsideOpHandlers } from '../poller/ops.ts';
 import { runMergeQueue } from '../merge/queue.ts';
 import { nonTaskOpHandlers } from '../nontask/ops.ts';
+import { prReadHandlers } from '../nontask/reads.ts';
 import { materializeUnfinished, withNonTaskHeads } from '../nontask/manage.ts';
 import { writeNonTaskReports } from '../reports/pr.ts';
 import { reportOpHandlers } from '../reports/ops.ts';
@@ -215,6 +216,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       ...auditOpHandlers,
       ...restoreOpHandlers,
       ...nonTaskOpHandlers(),
+      ...prReadHandlers(),
       ...reportOpHandlers,
     });
     for (const [op, handler] of Object.entries(options.handlers ?? {})) ops.register(op, handler);

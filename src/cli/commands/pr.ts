@@ -12,6 +12,7 @@
  * adopting one is a read, so a pull request that is only adopted is never pushed to.
  */
 import { decisionRefusedError, usageError } from '../../core/errors.ts';
+import type { ManagedPrList, ManagedPrRead } from '../../nontask/reads.ts';
 import { callService } from '../client.ts';
 import { decideInTerminal } from '../terminal-decision.ts';
 import type { CliContext, CommandModule } from '../types.ts';
@@ -64,6 +65,15 @@ function render(answer: PrSummary, action: string): string {
   const method = answer.method === null ? '' : `, method ${answer.method}`;
   const merger = answer.merger === 'nova' ? 'Nova merges it when the rule says so' : 'the owner merges';
   return `${action} pull request ${number} ${answer.source} -> ${answer.target} in ${answer.repo}\n  profile ${answer.profile}${method}; ${merger}; state ${answer.state}\n`;
+}
+
+/** One managed pull request as a read prints it, with the task that owns it. */
+function renderRead(answer: ManagedPrRead): string {
+  const number = answer.number === null ? '(no number yet)' : `#${String(answer.number)}`;
+  const method = answer.method === null ? '' : `, method ${answer.method}`;
+  const owner = answer.task === null ? 'no task' : `task ${answer.task}`;
+  const head = answer.head === null ? '' : `, head ${answer.head.slice(0, 8)}`;
+  return `${number} ${answer.source} -> ${answer.target} in ${answer.repo}\n  state ${answer.state}; ${owner}; profile ${answer.profile}${method}${head}\n`;
 }
 
 /** The source and target flags `open` needs. */
@@ -122,7 +132,7 @@ async function ask(context: CliContext, command: string, body: Record<string, un
 
 export const prModule: CommandModule = {
   name: 'pr',
-  summary: 'Open or adopt a pull request that belongs to no task',
+  summary: 'Open, adopt or read the pull requests Nova manages',
   verbs: [
     {
       verb: 'open',
@@ -150,6 +160,58 @@ export const prModule: CommandModule = {
           ...(title === undefined ? {} : { title }),
         });
         return { data: answer, human: render(answer, verb) };
+      },
+    },
+    {
+      verb: 'list',
+      command: 'pr.list',
+      summary: 'List the pull requests Nova manages in this repo, newest first, or one state of them',
+      usage: 'nova pr list [--state <S>]',
+      positionals: [],
+      flags: [{ name: 'state', kind: 'string', placeholder: '<S>', description: 'One state, such as verifying' }],
+      examples: ['nova pr list', 'nova pr list --state review', 'nova pr list --state verified --json'],
+      run: async (context) => {
+        const listed = await callService<ManagedPrList>(
+          'pr.list',
+          { repo: context.options.repo, cwd: context.cwd, state: context.args.get('state') },
+          { env: context.env, cwd: context.cwd },
+        );
+        const human =
+          listed.pull_requests.length === 0
+            ? `no managed pull request in ${listed.repo}\n`
+            : listed.pull_requests.map(renderRead).join('');
+        return { data: listed, human };
+      },
+    },
+    {
+      verb: 'show',
+      command: 'pr.show',
+      summary: 'Show one managed pull request by the number GitHub gave it',
+      usage: 'nova pr show <number>',
+      positionals: ['number'],
+      flags: [],
+      examples: ['nova pr show 34', 'nova pr show 34 --json'],
+      run: async (context) => {
+        const raw = context.args.positionals[0];
+        if (raw === undefined || raw.trim() === '') {
+          throw usageError(
+            'nova pr show needs the pull request number.',
+            'Pass the number GitHub gives it; "nova pr list" shows the ones Nova manages.',
+          );
+        }
+        const number = Number(raw);
+        if (!Number.isInteger(number) || number < 1) {
+          throw usageError(
+            `"${raw}" is not a pull request number.`,
+            'Pass the number GitHub gives it, such as 34; "nova pr list" shows the ones Nova manages.',
+          );
+        }
+        const shown = await callService<ManagedPrRead>(
+          'pr.show',
+          { repo: context.options.repo, cwd: context.cwd, number },
+          { env: context.env, cwd: context.cwd },
+        );
+        return { data: shown, human: renderRead(shown) };
       },
     },
     {
