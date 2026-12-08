@@ -27,6 +27,7 @@ import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { COMMAND_MODULES } from '../../src/cli/commands/index.ts';
 import { TOOL_NAMES } from '../../src/mcp/tools.ts';
+import { startLocalRegistry, type LocalRegistry } from './registry.ts';
 
 const PACKAGE_ROOT = fileURLToPath(new URL('../../', import.meta.url)).replace(/\/$/, '');
 const GUIDE = join(PACKAGE_ROOT, 'skills', 'nova', 'SKILL.md');
@@ -92,14 +93,6 @@ function mustRun(command: string, args: readonly string[], options: { cwd: strin
   return ran;
 }
 
-/** The npm cache this machine already has, so installing the two dependencies needs no network. */
-function ambientCache(): string | null {
-  const ran = spawnSync('npm', ['config', 'get', 'cache'], { encoding: 'utf8' });
-  if (ran.status !== 0) return null;
-  const path = (ran.stdout ?? '').trim();
-  return path === '' || path === 'undefined' || path === 'null' ? null : path;
-}
-
 /** Every file below one directory, as absolute paths. */
 function walk(dir: string): string[] {
   const found: string[] = [];
@@ -113,6 +106,7 @@ function walk(dir: string): string[] {
 
 interface Installed {
   readonly box: string;
+  readonly registry: LocalRegistry;
   readonly tarball: string;
   readonly entries: readonly string[];
   readonly prefix: string;
@@ -137,21 +131,43 @@ function copyPackage(box: string): string {
   return target;
 }
 
-/** Installs the packed tarball into an empty prefix, offline when this machine can. */
-function installTarball(tarball: string, prefix: string, home: string, work: string): Ran {
-  const base = ['install', '-g', tarball, '--prefix', prefix, '--no-audit', '--no-fund', '--no-update-notifier', '--loglevel=error'];
-  const cache = ambientCache();
-  if (cache !== null) {
-    const offline = run('npm', [...base, '--offline', '--cache', cache, '--logs-dir', join(work, 'logs')], {
-      cwd: work,
-      env: isolatedEnv(home),
-    });
-    if (offline.code === 0) return offline;
-  }
-  return run('npm', [...base, '--cache', join(work, 'cache'), '--logs-dir', join(work, 'logs')], {
-    cwd: work,
-    env: isolatedEnv(home),
-  });
+/**
+ * Installs the packed tarball into an empty prefix.
+ *
+ * The dependencies come from the loopback registry with a cache of the test's own, so the
+ * install reaches nothing outside this machine and writes nothing under the real home.
+ */
+async function installTarball(
+  registry: LocalRegistry,
+  tarball: string,
+  prefix: string,
+  home: string,
+  work: string,
+): Promise<Ran> {
+  // Asynchronous on purpose: the registry lives in this process, so a blocking spawn would
+  // starve it and the install would wait on a server that cannot answer.
+  return runAsync(
+    'npm',
+    [
+      'install',
+      '-g',
+      tarball,
+      '--prefix',
+      prefix,
+      '--registry',
+      registry.url,
+      '--cache',
+      join(work, 'cache'),
+      '--logs-dir',
+      join(work, 'logs'),
+      '--no-audit',
+      '--no-fund',
+      '--no-update-notifier',
+      '--fetch-retries=0',
+      '--loglevel=error',
+    ],
+    { cwd: work, env: isolatedEnv(home), timeout: 180_000 },
+  );
 }
 
 let packed: Promise<Installed> | undefined;
@@ -159,7 +175,9 @@ let packed: Promise<Installed> | undefined;
 /** One build, one tarball and one prefix for the whole file; removed when the file ends. */
 after(async () => {
   const packedHere = await packed;
-  if (packedHere !== undefined) rmSync(packedHere.box, { recursive: true, force: true });
+  if (packedHere === undefined) return;
+  await packedHere.registry.close();
+  rmSync(packedHere.box, { recursive: true, force: true });
 });
 
 /** Packs and installs once for the whole file: one build, one tarball, one prefix. */
@@ -188,11 +206,12 @@ function installed(): Promise<Installed> {
       .map((line) => line.trim())
       .filter((line) => line !== '');
 
+    const registry = await startLocalRegistry({ packageRoot: PACKAGE_ROOT, work: join(box, 'registry') });
     const prefix = join(box, 'prefix');
-    const install = installTarball(tarball, prefix, home, join(box, 'npm-work'));
+    const install = await installTarball(registry, tarball, prefix, home, join(box, 'npm-work'));
     assert.equal(install.code, 0, `npm install -g failed:\n${install.stdout}\n${install.stderr}`);
 
-    return { box, tarball, entries, prefix, home, executable: join(prefix, 'bin', 'nova'), empty: join(box, 'empty') };
+    return { box, registry, tarball, entries, prefix, home, executable: join(prefix, 'bin', 'nova'), empty: join(box, 'empty') };
   })();
   return packed;
 }
@@ -233,6 +252,18 @@ test('NFR-12.1 the packed tarball installs into an empty prefix and runs', async
 
   const native = walk(packedHere.prefix).filter((file) => file.endsWith('.node'));
   assert.deepEqual(native, [], 'no native addon is installed with nova');
+
+  assert.match(packedHere.registry.url, /^http:\/\/127\.0\.0\.1:\d+\/$/, 'the registry is on loopback');
+  // The whole tree, not a cache and not the internet: every package npm resolved came from the
+  // loopback registry this test runs.
+  assert.ok(
+    packedHere.registry.tarballs.length >= 90,
+    `npm fetched ${String(packedHere.registry.tarballs.length)} tarballs from the loopback registry`,
+  );
+  assert.ok(
+    packedHere.registry.tarballs.includes('yaml-2.9.1.tgz'),
+    `the install asked for yaml: ${packedHere.registry.tarballs.join(', ')}`,
+  );
 
   const version = installedNova(packedHere, ['--version']);
   assert.equal(version.code, 0, version.stderr);
@@ -353,9 +384,9 @@ test('nova service unit prints a unit that runs the installed serve and carries 
   assert.match(unit, /^WantedBy=default\.target$/m);
 });
 
-test('the unit quotes a path with a space and a systemd specifier', async () => {
+test('the unit quotes a path with a space, a systemd specifier and a dollar sign', async () => {
   const packedHere = await installed();
-  const awkward = join(packedHere.box, 'no va %t');
+  const awkward = join(packedHere.box, 'no va %t $home');
   mkdirSync(awkward, { recursive: true });
   symlinkSync(packedHere.executable, join(awkward, 'nova'));
 
@@ -368,10 +399,12 @@ test('the unit quotes a path with a space and a systemd specifier', async () => 
   assert.equal(envelope.data.executable, join(awkward, 'nova'));
 
   const execStart = envelope.data.unit.split('\n').find((line) => line.startsWith('ExecStart='));
+  // A function replacement, because "$$" as a replacement string means one dollar sign.
+  const systemdWord = join(awkward, 'nova').replaceAll('%', '%%').replaceAll('$', () => '$$');
   assert.equal(
     execStart,
-    `ExecStart="${join(awkward, 'nova').replaceAll('%', '%%')}" serve`,
-    'a space is quoted and a percent sign is doubled, so systemd passes the real path',
+    `ExecStart="${systemdWord}" serve`,
+    'a space is quoted, a percent sign is doubled and a dollar sign is doubled, so systemd passes the real path',
   );
 });
 
