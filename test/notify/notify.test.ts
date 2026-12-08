@@ -12,6 +12,7 @@ import { resolveStateLayout } from '../../src/service/home.ts';
 import { startService } from '../../src/service/server.ts';
 import { buildStatus, type StatusPayload } from '../../src/service/status.ts';
 import { openDatabase } from '../../src/store/db.ts';
+import { decisionsPage } from '../../src/ui/views.ts';
 import { serviceInfo } from '../service/helpers.ts';
 
 /** The instant every fixture is written at; the clock the step reads moves with a test. */
@@ -258,8 +259,8 @@ test('FR-805.3 a notification that cannot be sent is not recorded as sent, is sh
     assert.deepEqual(noticeKeys(boxed.db), ['notify.sent:task.review:AL-1'], 'the failure is forgotten once it is sent');
     assert.deepEqual(
       buildStatus(boxed.db, serviceInfo()).notices.map((notice) => notice.key),
-      ['notify.sent:task.review:AL-1'],
-      'and status shows only what is recorded',
+      [],
+      'and status lists no notice for an item that was told: the row is this feature\u2019s memory',
     );
   } finally {
     boxed.close();
@@ -363,7 +364,7 @@ test('FR-805.1 a notification runs with an argument vector: the stored text can 
   }
 });
 
-test('FR-805.1 draft changes are listed for a decision and never notified', async () => {
+test('FR-805.1 draft changes never notify', async () => {
   const boxed = box();
   try {
     boxed.insertRepo('r1', 'acme', 'alpha');
@@ -380,6 +381,140 @@ test('FR-805.1 draft changes are listed for a decision and never notified', asyn
     const told = await step(boxed, owner, { items: () => [draft] });
     assert.deepEqual(told, [], 'a draft is something to read, not news');
     assert.equal(owner.calls.length, 0, 'no notification');
+  } finally {
+    boxed.close();
+    rmSync(boxed.root, { recursive: true, force: true });
+  }
+});
+
+test('FR-805.2 the same item with a different cause is not told again', async () => {
+  const boxed = box();
+  try {
+    boxed.insertRepo('r1', 'acme', 'alpha');
+    const id = boxed.insertTask('AL-1', 'BLOCKED');
+    const owner = recorder();
+    await step(boxed, owner);
+    assert.equal(owner.calls.length, 1, 'told once');
+
+    // The item is the same task; what the list says about it moved.
+    boxed.db.prepare('UPDATE tasks SET failures = 2 WHERE id = ?').run(id);
+    assert.deepEqual(await step(boxed, owner), [], 'a moved cause is not news');
+    assert.equal(owner.calls.length, 1, 'still one notification');
+    assert.deepEqual(noticeKeys(boxed.db), ['notify.sent:task.blocked:AL-1'], 'and the record still names the item once');
+  } finally {
+    boxed.close();
+    rmSync(boxed.root, { recursive: true, force: true });
+  }
+});
+
+test('FR-805.2 the same items in another order are not told again', async () => {
+  const boxed = box();
+  try {
+    boxed.insertRepo('r1', 'acme', 'alpha');
+    boxed.insertTask('AL-1', 'REVIEW');
+    boxed.insertTask('AL-2', 'REVIEW');
+    const owner = recorder();
+    await step(boxed, owner);
+    assert.deepEqual(
+      owner.calls.map((call) => call.body),
+      ['acme/alpha — AL-1', 'acme/alpha — AL-2'],
+      'both told, in the order the list holds them',
+    );
+
+    // The list is ordered oldest first, and what it is ordered by can move.
+    boxed.db.prepare('UPDATE tasks SET created_at = ? WHERE key = ?').run('2026-12-06T00:00:00.000Z', 'AL-1');
+    assert.deepEqual(await step(boxed, owner), [], 'the same items, read in another order, are not news');
+    assert.equal(owner.calls.length, 2, 'no second notification for either');
+  } finally {
+    boxed.close();
+    rmSync(boxed.root, { recursive: true, force: true });
+  }
+});
+
+test('FR-805.1 two items that differ only in kind are both told', async () => {
+  const boxed = box();
+  try {
+    boxed.insertRepo('r1', 'acme', 'alpha');
+    const owner = recorder();
+    const item = (kind: string): NeededDecision => ({
+      kind,
+      subject: 'AL-1',
+      repo: 'acme/alpha',
+      path: '/work/r1',
+      account: 'acme-user',
+      access: 'ok',
+      cause: 'two things wait on the same task',
+      task: 'AL-1',
+    });
+    const told = await step(boxed, owner, { items: () => [item('task.review'), item('task.needs_approval')] });
+    assert.deepEqual(
+      told.map((entry) => `${entry.kind}:${entry.subject}`),
+      ['task.review:AL-1', 'task.needs_approval:AL-1'],
+      'the kind is part of what an item is',
+    );
+    assert.equal(owner.calls.length, 2, 'both are told');
+  } finally {
+    boxed.close();
+    rmSync(boxed.root, { recursive: true, force: true });
+  }
+});
+
+test('FR-805.2 a decision list that cannot be read tells nobody and deletes no row', async () => {
+  const boxed = box();
+  try {
+    boxed.insertRepo('r1', 'acme', 'alpha');
+    boxed.insertTask('AL-1', 'REVIEW');
+    const owner = recorder();
+    await step(boxed, owner);
+    assert.deepEqual(noticeKeys(boxed.db), ['notify.sent:task.review:AL-1'], 'the item was told');
+
+    await assert.rejects(
+      step(boxed, owner, {
+        items: () => {
+          throw new Error('the store is busy');
+        },
+      }),
+      /the store is busy/,
+      'the failure reaches the cycle, which reports it and carries on',
+    );
+    assert.equal(owner.calls.length, 1, 'and nothing is sent from a list nobody read');
+    assert.deepEqual(noticeKeys(boxed.db), ['notify.sent:task.review:AL-1'], 'no row is deleted on a read that failed');
+  } finally {
+    boxed.close();
+    rmSync(boxed.root, { recursive: true, force: true });
+  }
+});
+
+test('FR-805.2 a list longer than the one a person reads is read whole, so no waiting item is told twice', async () => {
+  const boxed = box();
+  try {
+    boxed.insertRepo('r1', 'acme', 'alpha');
+    // One more item than the list a CLI or a page returns, so the last one sits outside it.
+    for (let index = 1; index <= 201; index += 1) boxed.insertTask(`AL-${String(index)}`, 'REVIEW');
+    const owner = recorder();
+    await step(boxed, owner);
+    assert.equal(owner.calls.length, 201, 'every new item is told once');
+    assert.equal(noticeKeys(boxed.db).length, 201, 'and every one of them is recorded');
+
+    assert.deepEqual(await step(boxed, owner), [], 'a second cycle tells none of them');
+    assert.equal(owner.calls.length, 201, 'still one each');
+
+    // One item resolves, so the last item moves inside the cap: an item that still waits is not
+    // resolved, and reading a cut list would forget it here and tell it again below.
+    boxed.db.prepare('UPDATE tasks SET state = ? WHERE key = ?').run('IN_PROGRESS', 'AL-1');
+    await step(boxed, owner);
+    assert.equal(noticeKeys(boxed.db).length, 200, 'only the resolved item is forgotten');
+    assert.deepEqual(await step(boxed, owner), [], 'the item that moved inside the cap is not told again');
+    assert.equal(owner.calls.length, 201, 'no notification for it');
+
+    boxed.db.prepare('UPDATE tasks SET state = ? WHERE key = ?').run('REVIEW', 'AL-1');
+    await step(boxed, owner);
+    assert.equal(owner.calls.length, 202, 'the resolved item, listed again, is told again');
+    assert.deepEqual(
+      owner.calls.at(-1)?.body,
+      'acme/alpha — AL-1',
+      'and it is the one that came back',
+    );
   } finally {
     boxed.close();
     rmSync(boxed.root, { recursive: true, force: true });
@@ -447,6 +582,32 @@ async function until(ready: () => boolean, timeoutMs = 8_000): Promise<void> {
     await sleep(25);
   }
 }
+
+test('FR-805.3 a told item is not listed as a notice, and a failed one is shown as what it is', async () => {
+  const boxed = box();
+  try {
+    boxed.insertRepo('r1', 'acme', 'alpha');
+    boxed.insertTask('AL-1', 'REVIEW');
+    await step(boxed, recorder());
+    boxed.insertTask('AL-2', 'REVIEW');
+    await step(boxed, recorder(() => ({ ok: false, cause: 'no session bus' })));
+
+    assert.deepEqual(
+      buildStatus(boxed.db, serviceInfo()).notices.map((notice) => notice.key),
+      ['notify.failed:task.review:AL-2: no session bus'],
+      'status lists the item that could not be told, and not the one that was',
+    );
+
+    const page = decisionsPage({ db: boxed.db, env: {}, info: serviceInfo(), now: new Date(boxed.at.getTime()) });
+    assert.match(page, /notify\.failed:task\.review:AL-2: no session bus/, 'the cause reaches the page');
+    assert.doesNotMatch(page, /notify\.sent:/, 'an item the owner was told about is not listed again');
+    assert.match(page, /could not be told/, 'and the row says the send failed');
+    assert.doesNotMatch(page, /told you once at/, 'nothing on the page claims a notification that was not sent');
+  } finally {
+    boxed.close();
+    rmSync(boxed.root, { recursive: true, force: true });
+  }
+});
 
 test('FR-805.1 the service tells the owner of a new item within one poll interval, and not again after a restart', async () => {
   const root = mkdtempSync(join(tmpdir(), `nova-notify-service-${String(process.pid)}-`));
