@@ -16,11 +16,12 @@ import { approvedConfig } from '../config/approved.ts';
 import { notFoundError, usageError } from '../core/errors.ts';
 import type { DecisionEnv } from '../decisions/kinds.ts';
 import { needsDecisions, type NeededDecision } from '../decisions/needs.ts';
+import { FAILED_PREFIX } from '../notify/notify.ts';
 import { listOutsideWork } from '../poller/outside.ts';
 import { listWorkspaces, showProject } from '../registry/store.ts';
 import { listTargets } from '../registry/targets.ts';
 import { coverageFor } from '../reports/coverage.ts';
-import { buildStatus } from '../service/status.ts';
+import { buildStatus, type StatusNotice } from '../service/status.ts';
 import type { ServiceInfo } from '../service/context.ts';
 import { versionsOf } from '../specs/approved.ts';
 import type { Config } from '../config/model.ts';
@@ -247,11 +248,22 @@ export function decisionsPage(input: ViewInput): string {
   target.add('<h2>What the service recorded</h2>');
   rows(
     target,
-    status.notices.map((notice) => row(notice.key, `told you once at ${text(notice.sent_at)}`)),
+    status.notices.map((notice) => row(notice.key, noticeLabel(notice))),
     'Nothing was recorded.',
   );
 
   return page('Needs your decision', target.finish());
+}
+
+/**
+ * What one recorded notice is, in the owner's words.
+ *
+ * A notice is one of two things by now: something that could not be done for the owner and is
+ * still owed, whose cause travels in its own key, or a line this build filed once. The first is
+ * never labelled as told: nothing was.
+ */
+function noticeLabel(notice: StatusNotice): string {
+  return notice.key.startsWith(FAILED_PREFIX) ? 'could not be told' : `told you once at ${text(notice.sent_at)}`;
 }
 
 /** Every workspace, with its projects and where its folder is. */

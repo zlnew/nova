@@ -5,6 +5,7 @@
  * registration exists, and the shape is fixed now so the CLI needs no change later.
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { SENT_PREFIX } from '../notify/notify.ts';
 import { readSchemaVersion } from '../store/db.ts';
 import type { ServiceInfo } from './context.ts';
 import type { ServiceSettings } from './settings.ts';
@@ -102,9 +103,14 @@ export function buildStatus(db: DatabaseSync, info: ServiceInfo, now = new Date(
           access_cause: record.access_cause ?? null,
         };
       }),
+    // A row this build wrote to remember an item it already told the owner about is not news:
+    // it is the memory that keeps the next cycle quiet, and `nova status` lists what the owner
+    // has to act on. A send that failed keeps its row, with the cause in its key (FR-805.3).
     notices: db
-      .prepare('SELECT key, sent_at FROM notices ORDER BY created_at, key')
-      .all()
+      .prepare(
+        'SELECT key, sent_at FROM notices WHERE substr(key, 1, ?) <> ? ORDER BY created_at, key',
+      )
+      .all(SENT_PREFIX.length, SENT_PREFIX)
       .map((row) => {
         const record = row as Record<string, unknown>;
         return { key: String(record['key']), sent_at: String(record['sent_at']) };

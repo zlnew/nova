@@ -107,8 +107,9 @@ export interface LaunchedServe {
 /** Spawns `nova serve` without waiting for it; the caller decides how to follow it. */
 export function launchServe(home: string, options: RunOptions & { args?: readonly string[] } = {}): LaunchedServe {
   // Test services run side by side, so each asks the system for a free UI port instead of
-  // competing for the one a real install uses.
-  const args = options.args ?? ['--ui-port', '0'];
+  // competing for the one a real install uses, and none of them shows a desktop notification:
+  // what a test service finds is the test's business, not the owner's screen.
+  const args = options.args ?? ['--ui-port', '0', '--no-notify'];
   const child = spawn(process.execPath, [CLI_ENTRY, 'serve', ...args], {
     cwd: options.cwd ?? dirname(home),
     env: childEnv(home, options.env),

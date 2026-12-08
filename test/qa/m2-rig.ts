@@ -111,7 +111,7 @@ export async function m2Rig(options: RigOptions = {}): Promise<M2Rig> {
     NOVA_POLL_MS: String(options.pollMs ?? 300),
     ...(options.env ?? {}),
   };
-  const args = ['--ui-port', '0', '--parallel', String(options.parallel ?? 2)];
+  const args = ['--ui-port', '0', '--parallel', String(options.parallel ?? 2), '--no-notify'];
   let service = await startService(fixture.home, { env, args });
   const mcp = await connectMcp(fixture.home, env);
   const bare = join(remotes, 'app.git');

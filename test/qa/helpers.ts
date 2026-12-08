@@ -89,7 +89,9 @@ export interface Rig {
 export async function rig(checks: ChecksFor, options: { extra?: number; parallel?: number; env?: Record<string, string> } = {}): Promise<Rig> {
   const { fixture, keys } = await prepared(checks, options.extra ?? 0);
   const env = { ...fixture.env, ...(options.env ?? {}) };
-  const args = ['--ui-port', '0', '--parallel', String(options.parallel ?? 2)];
+  // `--no-notify`: a fixture service finds work for the owner on every cycle, and none of it
+  // belongs on the screen of whoever runs the suite.
+  const args = ['--ui-port', '0', '--parallel', String(options.parallel ?? 2), '--no-notify'];
   let service = await startService(fixture.home, { env, args });
   const mcp = await connectMcp(fixture.home, env);
   const self: Rig = {

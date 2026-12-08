@@ -57,6 +57,8 @@ import { materializeUnfinished, withNonTaskHeads } from '../nontask/manage.ts';
 import { writeNonTaskReports } from '../reports/pr.ts';
 import { reportOpHandlers } from '../reports/ops.ts';
 import { writeTaskReports } from '../reports/task.ts';
+import { notifyNewDecisions } from '../notify/notify.ts';
+import type { Notifier } from '../notify/send.ts';
 
 export interface StartServiceOptions {
   /** Defaults to the layout resolved from `env`. */
@@ -90,6 +92,12 @@ export interface StartServiceOptions {
    * Defaults to the system clock.
    */
   readonly now?: (() => Date) | undefined;
+  /**
+   * How the owner is told that a new item waits for a decision. A start that names none sends
+   * no desktop notification at all: `nova serve` supplies the one that runs `notify-send`, so a
+   * service a test starts is silent, and `--no-notify` is honoured either way.
+   */
+  readonly notifier?: Notifier | undefined;
 }
 
 /** Where the UI listener is asked to bind; port 0 asks the system for a free one. */
@@ -253,6 +261,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     // left in SUBMITTED with nothing to judge is given a run on the same cycle, which is how an
     // interrupted run is tried again.
     const store = db;
+    const notifier = settings.notify ? options.notifier : undefined;
     const recheck = new AbortController();
     let sweep: Promise<void> = Promise.resolve();
     let inFlight = false;
@@ -264,7 +273,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       // rather than queued, so a slow host cannot pile checks up.
       if (inFlight || recheck.signal.aborted) return sweep;
       inFlight = true;
-      sweep = cycleRepos(store, log, env, recheck.signal, readNow, decisions, pool, publish, pollGate).finally(() => {
+      sweep = cycleRepos(store, log, env, recheck.signal, readNow, decisions, pool, publish, pollGate, notifier).finally(() => {
         inFlight = false;
       });
       return sweep;
@@ -386,6 +395,7 @@ async function cycleRepos(
   runs: RunPool,
   publish: PublishDeps,
   pollGate: PollGate,
+  notifier: Notifier | undefined,
 ): Promise<void> {
   if (signal.aborted) return;
   sweepLeases(db, log, now());
@@ -404,6 +414,42 @@ async function cycleRepos(
   await reverifyStale(log, signal, publish, runs, now);
   await mergeQueues(log, signal, publish);
   await recheckRepos(db, log, env, signal);
+  await tellOwner(db, log, notifier, now, decisions, signal);
+}
+
+/**
+ * Tells the owner, once, about every item that is new under "needs your decision".
+ *
+ * It runs after the access check, so a repository that this cycle found unreachable is part of
+ * what the owner is told. A step that cannot read the list, or a notifier that fails, is a
+ * cause in the log and in `nova status`; it never stops the cycle, and each send is bounded by
+ * its own timeout, so a desktop that hangs costs this step no more than that.
+ */
+async function tellOwner(
+  db: DatabaseSync,
+  log: ServiceLogger,
+  notifier: Notifier | undefined,
+  now: () => Date,
+  decisions: DecisionEnv,
+  signal: AbortSignal,
+): Promise<void> {
+  if (notifier === undefined || signal.aborted) return;
+  try {
+    for (const told of await notifyNewDecisions({ db, notifier, now, env: decisions })) {
+      if (told.result === 'sent') {
+        log.write({ level: 'info', event: 'notify.sent', kind: told.kind, subject: told.subject });
+        continue;
+      }
+      log.write({ level: 'warn', event: 'notify.failed', kind: told.kind, subject: told.subject, cause: told.cause });
+    }
+  } catch (error) {
+    if (signal.aborted) return;
+    log.write({
+      level: 'error',
+      event: 'notify.failed',
+      cause: error instanceof Error ? error.message : String(error),
+    });
+  }
 }
 
 /**
