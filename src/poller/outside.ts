@@ -55,6 +55,13 @@ export interface OutsideInput {
   readonly files: readonly string[];
   readonly touched: readonly string[];
   readonly kind: OutsideKind;
+  /**
+   * The GitHub id of the status a `foreign_status` row is about.
+   *
+   * One status is one thing somebody did, so the id is what tells two hand-posted lines on the same
+   * head apart, and what keeps one of them from being reported twice.
+   */
+  readonly status_id?: string | undefined;
 }
 
 /** A JSON column of text, or an empty list when the row holds none. */
@@ -176,11 +183,33 @@ export function recordOutsideWork(db: DatabaseSync, input: OutsideInput, now: Da
         files: input.files.length,
         touched: [...input.touched],
         kind: input.kind,
+        ...(input.status_id === undefined ? {} : { status_id: input.status_id }),
       },
       now,
     });
   });
   return outsideWorkById(db, id);
+}
+
+/**
+ * True when one foreign status is already reported.
+ *
+ * The id GitHub gave the line is the only thing that tells two hand-posted statuses on one head
+ * apart, so it is what the record is keyed on: a line already listed is not listed again, and a
+ * second line is a second row (FR-609.3).
+ */
+export function foreignStatusReported(db: DatabaseSync, repoId: string, statusId: string): boolean {
+  const row = db
+    .prepare(
+      `SELECT 1 AS found FROM events
+        WHERE type = 'outside.found'
+          AND json_extract(data_json, '$.kind') = 'foreign_status'
+          AND json_extract(data_json, '$.repo') = ?
+          AND json_extract(data_json, '$.status_id') = ?
+        LIMIT 1`,
+    )
+    .get(repoId, statusId);
+  return row !== undefined;
 }
 
 /**
@@ -224,14 +253,16 @@ export function outsideRowsNaming(db: DatabaseSync, repoId: string, branch: stri
  * A landing accounts for its own commit and nothing else: a push the landing was made on is still
  * somebody else's change, and it stays. A rewrite is the fact that the branch no longer held where
  * it was, and taking the landing's commit out of it does not unmake that fact, so the row stays
- * even when it reports nothing else (FR-609.1, FR-609.2).
+ * even when it reports nothing else (FR-609.1, FR-609.2). A foreign status is the same kind of
+ * fact: no landing makes somebody else's `nova/verify` line one the owner acknowledged.
  */
 export function withoutCommits(
   entry: OutsideEntry,
   removed: ReadonlySet<string>,
 ): { readonly commits: OutsideCommit[]; readonly remove: boolean } {
   const commits = entry.commits.filter((commit) => !removed.has(commit.sha));
-  return { commits, remove: commits.length === 0 && entry.kind !== 'rewrite' };
+  const kept = entry.kind === 'rewrite' || entry.kind === 'foreign_status';
+  return { commits, remove: commits.length === 0 && !kept };
 }
 
 /** One row's change, as the transaction that writes a landing applies it. */
