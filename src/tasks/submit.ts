@@ -186,7 +186,10 @@ function prFor(
  * Records one submission and queues its run.
  *
  * The fetch happens outside the transaction, so a slow owner copy never holds the database; the
- * lease is read again inside it, and everything the submission writes commits together.
+ * lease is read again inside it, and what the submission records commits together. The run is
+ * queued after that commit, not inside it: a submission whose run is missing is a state the next
+ * start settles by queueing the run, and a submission and a run written in one transaction would
+ * be a state a crash could never leave.
  */
 export async function submitTask(db: DatabaseSync, input: SubmitInput): Promise<Submitted> {
   // Read again inside the transaction: the fetch can outlast the lease (see below).
