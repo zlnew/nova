@@ -62,6 +62,19 @@ export interface NeededDecision {
 /** How many items one read returns; a list this long is already more than a person reads. */
 const LIMIT = 200;
 
+/** What one read of the list is asked for. */
+export interface NeedsOptions {
+  /**
+   * How many items to return, or `null` for all of them. It defaults to the cap, which is what a
+   * command and a page read: past it, the list is more than a person reads in one sitting.
+   *
+   * A caller that compares the list with the one it read last cycle asks for all of it. A cut
+   * list cannot answer what is new: an item that waits outside the cut would read as one that
+   * was resolved, and the step that keeps such a record would forget it and tell it again.
+   */
+  readonly limit?: number | null | undefined;
+}
+
 /** The longest cause one item carries; more than this is a report, not a line. */
 const MAX_CAUSE = 500;
 
@@ -72,14 +85,20 @@ const MAX_CAUSE = 500;
  * names now. A caller that has no store to hand over still gets the list: a pull request whose
  * rule cannot be read falls back to the merger recorded on its row.
  */
-export function needsDecisions(db: DatabaseSync, env: DecisionEnv = {}): NeededDecision[] {
+export function needsDecisions(db: DatabaseSync, env: DecisionEnv = {}, options: NeedsOptions = {}): NeededDecision[] {
+  const limit = options.limit === undefined ? LIMIT : options.limit;
   const items: NeededDecision[] = [];
-  collectTasks(db, items);
-  collectOutside(db, items);
-  collectMerges(db, env, items);
-  collectPullRequests(db, items);
-  collectRepos(db, items);
-  return items.slice(0, LIMIT);
+  collectTasks(db, items, limit);
+  collectOutside(db, items, limit);
+  collectMerges(db, env, items, limit);
+  collectPullRequests(db, items, limit);
+  collectRepos(db, items, limit);
+  return limit === null ? items : items.slice(0, limit);
+}
+
+/** True when the list already holds as much as this read may return. */
+function full(items: readonly NeededDecision[], limit: number | null): boolean {
+  return limit !== null && items.length >= limit;
 }
 
 /** One pull request as the merge items are read: what the owner needs to open it. */
@@ -137,7 +156,7 @@ function pullUrl(row: MergeRow): string {
  * the owner is listed once its verdict is verified and it has no queue entry, because Nova does not
  * queue what it may not merge.
  */
-function collectMerges(db: DatabaseSync, env: DecisionEnv, items: NeededDecision[]): void {
+function collectMerges(db: DatabaseSync, env: DecisionEnv, items: NeededDecision[], limit: number | null): void {
   const refused = db
     .prepare(
       `SELECT ${MERGE_COLUMNS}, q.reason AS reason
@@ -151,7 +170,7 @@ function collectMerges(db: DatabaseSync, env: DecisionEnv, items: NeededDecision
     .all() as Array<Record<string, unknown>>;
 
   for (const raw of refused) {
-    if (items.length >= LIMIT) return;
+    if (full(items, limit)) return;
     const row = mergeRowOf(raw);
     items.push({
       kind: 'merge.refused',
@@ -184,7 +203,7 @@ function collectMerges(db: DatabaseSync, env: DecisionEnv, items: NeededDecision
     .all() as Array<Record<string, unknown>>;
 
   for (const raw of held) {
-    if (items.length >= LIMIT) return;
+    if (full(items, limit)) return;
     const row = mergeRowOf(raw);
     const rule = mergeRuleOf(db, env, { repo_id: row.repo_id, source: row.source, target: row.target });
     const merger = rule === undefined ? row.merger : rule.merger;
@@ -223,7 +242,7 @@ function collectMerges(db: DatabaseSync, env: DecisionEnv, items: NeededDecision
  * saying so. The item names the pull request, what it waits for and the command or page that
  * answers it.
  */
-function collectPullRequests(db: DatabaseSync, items: NeededDecision[]): void {
+function collectPullRequests(db: DatabaseSync, items: NeededDecision[], limit: number | null): void {
   const rows = db
     .prepare(
       `SELECT p.id AS id, p.repo_id AS repo_id, p.number AS number, p.source AS source, p.target AS target,
@@ -237,7 +256,7 @@ function collectPullRequests(db: DatabaseSync, items: NeededDecision[]): void {
     .all() as Array<Record<string, unknown>>;
 
   for (const raw of rows) {
-    if (items.length >= LIMIT) return;
+    if (full(items, limit)) return;
     const id = textOf(raw['id']);
     const number = Number(raw['number']);
     const repo = `${textOf(raw['gh_owner'])}/${textOf(raw['gh_name'])}`;
@@ -279,7 +298,7 @@ function failingGates(db: DatabaseSync, prId: string): string[] {
 }
 
 /** The tasks only an owner can move: a blocked one, and one waiting for a decision. */
-function collectTasks(db: DatabaseSync, items: NeededDecision[]): void {
+function collectTasks(db: DatabaseSync, items: NeededDecision[], limit: number | null): void {
   const rows = db
     .prepare(
       `SELECT t.id AS id, t.key AS key, t.state AS state, t.failures AS failures,
@@ -295,6 +314,7 @@ function collectTasks(db: DatabaseSync, items: NeededDecision[]): void {
     .all() as Array<Record<string, unknown>>;
 
   for (const row of rows) {
+    if (full(items, limit)) return;
     const state = textOf(row['state']);
     const key = textOf(row['key']);
     const failures = Number(row['failures']);
@@ -336,9 +356,9 @@ function collectTasks(db: DatabaseSync, items: NeededDecision[]): void {
  * list and out of no other: the requirements it touched keep reading "not re-verified" until a
  * verified landing covers them (FR-802.2).
  */
-function collectOutside(db: DatabaseSync, items: NeededDecision[]): void {
+function collectOutside(db: DatabaseSync, items: NeededDecision[], limit: number | null): void {
   for (const entry of listOutsideWork(db, { open: true })) {
-    if (items.length >= LIMIT) return;
+    if (full(items, limit)) return;
     const repo = db
       .prepare('SELECT gh_owner, gh_name, local_path FROM repos WHERE id = ?')
       .get(entry.repo_id) as Record<string, unknown> | undefined;
@@ -395,7 +415,7 @@ function reasonOf(dataJson: unknown): string | null {
 }
 
 /** The repositories whose GitHub half is paused: nothing runs on them until it is fixed. */
-function collectRepos(db: DatabaseSync, items: NeededDecision[]): void {
+function collectRepos(db: DatabaseSync, items: NeededDecision[], limit: number | null): void {
   const repos = db
     .prepare(
       `SELECT id, local_path, gh_owner, gh_name, account, access, access_cause
@@ -404,7 +424,7 @@ function collectRepos(db: DatabaseSync, items: NeededDecision[]): void {
     .all() as Array<Record<string, unknown>>;
 
   for (const row of repos) {
-    if (items.length >= LIMIT) return;
+    if (full(items, limit)) return;
     const access = textOf(row['access']);
     // One rule for the pause, shared with whatever pushes, posts statuses or merges.
     if (!githubPaused({ access: access as RepoRow['access'] })) continue;
