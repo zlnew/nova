@@ -26,7 +26,7 @@ export interface PollGitDeps {
 
 /** The clone the object reads run in, and the owner's copy the remote calls use. */
 export interface PollRepoGit {
-  /** The bare clone of the repository, or the owner's copy when no run has made one yet. */
+  /** The service's bare clone of the repository, whose `origin` is the repository's remote. */
   readonly clone: string;
   /** The owner's working copy, whose SSH command and keys a remote call uses. */
   readonly localPath: string;

@@ -11,6 +11,8 @@ import type { RepoRow } from '../registry/types.ts';
 export interface PollRepo {
   readonly id: string;
   readonly local_path: string;
+  /** The URL the service's bare clone keeps as `origin`, which is the repository's own remote. */
+  readonly remote_url: string;
   readonly gh_owner: string;
   readonly gh_name: string;
   readonly account: string;
@@ -21,11 +23,14 @@ export interface PollRepo {
 /** Every registered repository, ordered so two cycles read them in the same order. */
 export function reposOf(db: DatabaseSync): PollRepo[] {
   const rows = db
-    .prepare('SELECT id, local_path, gh_owner, gh_name, account, access, access_cause FROM repos ORDER BY local_path, id')
+    .prepare(
+      'SELECT id, local_path, remote_url, gh_owner, gh_name, account, access, access_cause FROM repos ORDER BY local_path, id',
+    )
     .all() as Array<Record<string, unknown>>;
   return rows.map((row) => ({
     id: String(row['id']),
     local_path: String(row['local_path']),
+    remote_url: String(row['remote_url']),
     gh_owner: String(row['gh_owner']),
     gh_name: String(row['gh_name']),
     account: String(row['account']),
