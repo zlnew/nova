@@ -118,7 +118,7 @@ export interface SubmittedTask {
 /** Claims a fresh task, commits a file for it, and submits that commit. */
 export async function submitWork(
   box: TaskSandbox,
-  options: { readonly agent?: string; readonly files?: Record<string, string> } = {},
+  options: { readonly agent?: string; readonly files?: Record<string, string>; readonly summary?: string } = {},
 ): Promise<SubmittedTask> {
   const task = await box.create();
   const claimed = claimTask(box.db, {
@@ -133,7 +133,7 @@ export async function submitWork(
     key: task.key,
     lease_id: claimed.lease_id,
     commit,
-    summary: 'add the work',
+    summary: options.summary ?? 'add the work',
     route: 'mcp',
     env: box.env,
     layout: layoutOfBox(box),
