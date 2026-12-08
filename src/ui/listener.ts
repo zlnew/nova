@@ -8,6 +8,7 @@
  *
  * Only the pages of the five views exist, plus the decision form: `/decisions`, `/workspaces`,
  * `/projects/<slug>`, `/tasks`, `/tasks/<key>`, `/reports`, `/reports/<id>` and `/decide/<token>`.
+ * The root path is the way in: it answers with a redirect to `/decisions`.
  * Each view reads the store through the same reads the command line uses; the one route that
  * changes anything is the decision form, and it is the only one that takes a post.
  */
@@ -38,6 +39,12 @@ const VIEW_PATHS: ReadonlyArray<{ readonly pattern: RegExp; readonly name: strin
   { pattern: /^\/reports$/, name: 'reports' },
   { pattern: /^\/reports\/([0-9A-Za-z]{1,26})$/, name: 'report' },
 ];
+
+/** The path a reader asks for when they ask for the UI at all. */
+const HOME_PATH = '/';
+
+/** The view the root path sends a reader to: what waits for the owner. */
+const HOME_TARGET = '/decisions';
 
 /** The views a reader is told about when a path is not one of them. */
 const KNOWN_PATHS = '/decisions, /workspaces, /projects/<id>, /tasks, /reports';
@@ -146,6 +153,18 @@ async function handle(
     if (match === null) {
       if (request.method !== 'GET' && request.method !== 'HEAD') {
         sendHtml(response, 405, noticePage({ title: 'Method not allowed', message: `${request.method ?? 'That method'} is not served here.` }));
+        return;
+      }
+      if (path === HOME_PATH) {
+        sendHtml(
+          response,
+          302,
+          noticePage({
+            title: 'This UI starts here',
+            message: `What waits for your decision is on ${HOME_TARGET}.`,
+          }),
+          { location: HOME_TARGET },
+        );
         return;
       }
       const view = viewOf(options, readClock, request, path);
@@ -356,11 +375,12 @@ function titleOf(status: number): string {
   return 'Something went wrong';
 }
 
-function sendHtml(response: ServerResponse, status: number, html: string): void {
+function sendHtml(response: ServerResponse, status: number, html: string, extra: Readonly<Record<string, string>> = {}): void {
   if (response.writableEnded) return;
   const body = Buffer.from(html, 'utf8');
   response.writeHead(status, {
     ...HTML_HEADERS,
+    ...extra,
     'content-type': 'text/html; charset=utf-8',
     'content-length': body.length,
   });
