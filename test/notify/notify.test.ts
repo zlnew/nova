@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -705,6 +705,8 @@ function nova(args: readonly string[], env: NodeJS.ProcessEnv, cwd: string): Pro
 
 test('FR-805.3 --no-notify on nova serve sends nothing, while the same home without it does', async () => {
   const root = mkdtempSync(join(tmpdir(), `nova-notify-flag-${String(process.pid)}-`));
+  // Every service started here, so a failed assertion cannot leave one running and hang the file.
+  const services: ChildProcess[] = [];
   try {
     const home = join(root, 'home');
     const layout = resolveStateLayout({ env: { NOVA_HOME: home }, cwd: root });
@@ -738,14 +740,19 @@ test('FR-805.3 --no-notify on nova serve sends nothing, while the same home with
         env: { ...env, PATH: `${fake.bin}:${env.PATH ?? ''}` },
         stdio: ['ignore', 'ignore', 'pipe'],
       });
+      services.push(child);
       let said = '';
       child.stderr.on('data', (chunk: Buffer) => (said += chunk.toString('utf8')));
       const exited = new Promise<number | null>((resolve) => child.once('close', (code) => resolve(code)));
 
       // Wait for the service to answer, so the run below is a cycle and not a start-up race, and
       // for its first cycle to finish telling what it found.
-      await sleep(300);
-      const ready = await nova(['status', '--json'], env, root);
+      // A fixed pause is not enough on a loaded machine: ask until it answers or the time is up.
+      let ready = await nova(['status', '--json'], env, root);
+      for (const deadline = Date.now() + 15_000; ready.code !== 0 && Date.now() < deadline; ) {
+        await sleep(100);
+        ready = await nova(['status', '--json'], env, root);
+      }
       assert.equal(ready.code, 0, `nova serve ${label} was up: ${ready.stderr}${said}`);
       const calls = (): number => {
         try {
@@ -769,6 +776,9 @@ test('FR-805.3 --no-notify on nova serve sends nothing, while the same home with
       }
     }
   } finally {
+    for (const service of services) {
+      if (service.exitCode === null && service.signalCode === null) service.kill('SIGKILL');
+    }
     rmSync(root, { recursive: true, force: true });
   }
 });
