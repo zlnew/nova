@@ -369,9 +369,10 @@ export function projectPage(input: ViewInput, slug: string): string {
     );
 
     target.add('<h3>Outside work</h3>');
+    const outside = listOutsideWork(input.db, { repoId: repo.id });
     rows(
       target,
-      listOutsideWork(input.db, { repoId: repo.id }).map((entry) =>
+      outside.map((entry) =>
         row(
           entry.branch,
           `${text(entry.kind)}${entry.ack_decision_id === null ? '' : ', acknowledged'}, ${String(entry.commits.length)} commit(s), ${String(entry.files.length)} file(s), requirements ${text(entry.touched.join(', ') || 'none')}, ${text(entry.created_at)}`,
@@ -379,6 +380,16 @@ export function projectPage(input: ViewInput, slug: string): string {
       ),
       'Nobody moved a branch of this repo outside Nova.',
     );
+    for (const entry of outside) {
+      if (entry.commits.length === 0) continue;
+      rows(
+        target,
+        entry.commits.map((commit) =>
+          row(`${entry.branch} ${commit.sha.slice(0, 12)}`, `${text(commit.subject)} — ${text(commit.author)} <${text(commit.email)}>`),
+        ),
+        'This change recorded no commit.',
+      );
+    }
 
     target.add('<h3>Coverage</h3>');
     rows(target, coverageRows(input, [repo.id], shown.project.slug), 'No requirement was judged on this repo yet.');

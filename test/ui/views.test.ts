@@ -189,6 +189,7 @@ test('every value a page shows is escaped, and a link is never a non-http scheme
 
     const project = await sandbox.get(`/projects/${seeded.project}`);
     assert.match(project.text, /&lt;script&gt;/, 'the cause a repo records is escaped');
+    assert.match(project.text, /Subject &lt;script&gt;/, 'so is the subject of a commit somebody else pushed');
   } finally {
     await sandbox.dispose();
   }
