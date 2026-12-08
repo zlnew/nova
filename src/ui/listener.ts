@@ -6,8 +6,10 @@
  * posted to it is checked for a same-origin `Origin` (NFR-03.3), the per-page token, and the
  * passphrase (FR-804.3) before anything is written.
  *
- * Only the decision form exists so far: `/decide/<challenge>`. The views that lead to it are
- * built on top of this listener, not inside it.
+ * Only the pages of the five views exist, plus the decision form: `/decisions`, `/workspaces`,
+ * `/projects/<slug>`, `/tasks`, `/tasks/<key>`, `/reports`, `/reports/<id>` and `/decide/<token>`.
+ * Each view reads the store through the same reads the command line uses; the one route that
+ * changes anything is the decision form, and it is the only one that takes a post.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { decisionRefusedError, refusedError, toNovaError, usageError, type NovaError } from '../core/errors.ts';
@@ -18,12 +20,27 @@ import type { ServiceContext } from '../service/context.ts';
 import { submitUiDecision } from './decide.ts';
 import { assertOwnHost, assertSameOriginDecision, UI_HOST, uiOrigin } from './origin.ts';
 import { decisionPage, donePage, noticePage } from './pages.ts';
+import { decisionsPage, projectPage, reportPage, reportsPage, taskPage, tasksPage, workspacesPage } from './views.ts';
 
 /** Largest form the listener reads; a decision form is a token, a passphrase and a note. */
 export const MAX_FORM_BYTES = 8 * 1024;
 
-/** The one page this listener serves: the form of one challenge. */
+/** The one page that changes something: the form of one challenge. */
 const DECIDE_PATH = /^\/decide\/([A-Za-z0-9_-]{1,64})$/;
+
+/** The views, each one a path this listener renders from the store. */
+const VIEW_PATHS: ReadonlyArray<{ readonly pattern: RegExp; readonly name: string }> = [
+  { pattern: /^\/decisions$/, name: 'decisions' },
+  { pattern: /^\/workspaces$/, name: 'workspaces' },
+  { pattern: /^\/projects\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})$/, name: 'project' },
+  { pattern: /^\/tasks$/, name: 'tasks' },
+  { pattern: /^\/tasks\/([A-Za-z0-9]{1,16}-[0-9]{1,9})$/, name: 'task' },
+  { pattern: /^\/reports$/, name: 'reports' },
+  { pattern: /^\/reports\/([0-9A-Za-z]{1,26})$/, name: 'report' },
+];
+
+/** The views a reader is told about when a path is not one of them. */
+const KNOWN_PATHS = '/decisions, /workspaces, /projects/<id>, /tasks, /reports';
 
 const HTML_HEADERS: Readonly<Record<string, string>> = {
   'cache-control': 'no-store',
@@ -127,7 +144,24 @@ async function handle(
     const path = pathOf(request);
     const match = DECIDE_PATH.exec(path);
     if (match === null) {
-      sendHtml(response, 404, noticePage({ title: 'Not found', message: `${path} is not a page this UI serves.` }));
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        sendHtml(response, 405, noticePage({ title: 'Method not allowed', message: `${request.method ?? 'That method'} is not served here.` }));
+        return;
+      }
+      const view = viewOf(options, readClock, request, path);
+      if (view === undefined) {
+        sendHtml(
+          response,
+          404,
+          noticePage({
+            title: 'Not found',
+            message: `${path} is not a page this UI serves.`,
+            hint: `The UI serves ${KNOWN_PATHS}, and the decision form of a challenge.`,
+          }),
+        );
+        return;
+      }
+      sendHtml(response, 200, view);
       return;
     }
     const token = match[1] as string;
@@ -207,6 +241,52 @@ function pathOf(request: IncomingMessage): string {
   const url = request.url ?? '/';
   const question = url.indexOf('?');
   return question === -1 ? url : url.slice(0, question);
+}
+
+/** The query of the request, as the filter a task list takes. */
+function filterOf(request: IncomingMessage): { readonly state?: string | undefined; readonly project?: string | undefined } {
+  const url = request.url ?? '/';
+  const question = url.indexOf('?');
+  const query = new URLSearchParams(question === -1 ? '' : url.slice(question + 1));
+  const state = (query.get('state') ?? '').trim();
+  const project = (query.get('project') ?? '').trim();
+  return {
+    ...(state === '' ? {} : { state }),
+    ...(project === '' ? {} : { project }),
+  };
+}
+
+/**
+ * The page one view path answers, or undefined when no view serves it.
+ *
+ * Only a read is reached from here: nothing a view renders writes a row, a blob or an event.
+ */
+function viewOf(options: UiListenerOptions, readClock: () => Date, request: IncomingMessage, path: string): string | undefined {
+  const input = { db: options.context.db, env: envOf(options.context), info: options.context.info, now: readClock() };
+  for (const view of VIEW_PATHS) {
+    const match = view.pattern.exec(path);
+    if (match === null) continue;
+    const id = match[1] ?? '';
+    switch (view.name) {
+      case 'decisions':
+        return decisionsPage(input);
+      case 'workspaces':
+        return workspacesPage(input);
+      case 'project':
+        return projectPage(input, id);
+      case 'tasks':
+        return tasksPage(input, filterOf(request));
+      case 'task':
+        return taskPage(input, id);
+      case 'reports':
+        return reportsPage(input);
+      case 'report':
+        return reportPage(input, id);
+      default:
+        return undefined;
+    }
+  }
+  return undefined;
 }
 
 /** The form of a decision post, refusing anything that is not one. */

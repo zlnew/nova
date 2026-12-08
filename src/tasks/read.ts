@@ -149,6 +149,11 @@ export function listTasks(db: DatabaseSync, filter: TaskListFilter = {}): TaskLi
   return (rows as Array<Record<string, unknown>>).map((row) => summaryOf(db, row));
 }
 
+/** The URL of one pull request on GitHub, as every view and report links to it. */
+export function pullRequestUrl(owner: string, name: string, number: number): string {
+  return `https://github.com/${owner}/${name}/pull/${String(number)}`;
+}
+
 /** The pull request a task is on, as its URL, or null while it has none. */
 export function prUrlOf(db: DatabaseSync, task: TaskRow): string | null {
   if (task.pr_id === null) return null;
@@ -162,7 +167,7 @@ export function prUrlOf(db: DatabaseSync, task: TaskRow): string | null {
   // A task's pull request row exists from the first submission, before GitHub has given it a
   // number and before the branch has been pushed; there is no URL to show until it has one.
   if (row['number'] === null || row['number'] === undefined) return null;
-  return `https://github.com/${textOf(row['gh_owner'])}/${textOf(row['gh_name'])}/pull/${String(row['number'])}`;
+  return pullRequestUrl(textOf(row['gh_owner']), textOf(row['gh_name']), Number(row['number']));
 }
 
 /** What one task's events say about how it moved. */
