@@ -3,7 +3,9 @@ import { test } from 'node:test';
 import { needsDecisions } from '../../src/decisions/needs.ts';
 import { runMergeQueue } from '../../src/merge/queue.ts';
 import { withNonTaskHeads } from '../../src/nontask/manage.ts';
+import { pollCycle } from '../../src/poller/cycle.ts';
 import { readOpenPullRequests } from '../../src/poller/reads.ts';
+import { publishReviewOutcomes } from '../../src/publish/publish.ts';
 import { isRefused } from '../specs/helpers.ts';
 import { nontaskBox, type NeedsDecision, type NonTaskBox, type PrAnswer } from './helpers.ts';
 
@@ -231,6 +233,50 @@ test('FR-602.2 a pull request retargeted onto another target the rule lets Nova 
     assert.equal(pull.base_ref, 'stable');
     const rows = box.box.db.prepare('SELECT COUNT(*) AS count FROM managed_prs').get() as Record<string, unknown>;
     assert.equal(Number(rows['count']), 1, 'one row for one pull request');
+  } finally {
+    await box.close();
+  }
+});
+
+/** A verified release whose line went pending: a hand-posted status met a target that could not be read. */
+async function pendingAfterForeign(box: NonTaskBox) {
+  const clone = box.bareClone();
+  box.branch('release/one', { 'src/ok.txt': 'ok\n' }, { from: 'main' });
+  const pull = box.box.repo.pull({ head: 'release/one', base: 'main', title: 'a release', body: '' });
+  const adopted = await decidedRelease(box, 'release/one', 'main');
+  const head = String(box.row(adopted.id).head_sha);
+  const last = () => box.box.repo.statuses.get(head)?.at(-1)?.state;
+  assert.equal(last(), 'success');
+
+  box.box.repo.status({ sha: head, state: 'success', context: 'nova/verify', description: 'L1 verified #7:0123456789ab', creator: 'owner' });
+  const url = box.box.git(['-C', clone, 'remote', 'get-url', 'origin']);
+  box.box.git(['-C', clone, 'remote', 'set-url', 'origin', '/nonexistent/app.git']);
+  await pollCycle(box.deps());
+  box.box.git(['-C', clone, 'remote', 'set-url', 'origin', url]);
+  assert.equal(last(), 'pending', 'the verdict could not be checked, so it is not claimed');
+  return { pull, last };
+}
+
+test('FR-609.3 a pull request with no task is claimed verified again once its verdict can be checked', async () => {
+  const box = await nontaskBox(TWO_TARGETS);
+  try {
+    const { pull, last } = await pendingAfterForeign(box);
+    await publishReviewOutcomes(box.deps());
+    assert.equal(last(), 'success', 'the next step posts what its record says');
+    await runMergeQueue(box.deps());
+    assert.equal(pull.merged, true, 'and Nova merges it');
+  } finally {
+    await box.close();
+  }
+});
+
+test('FR-609.3 a pull request with no task is not claimed again after its target moved', async () => {
+  const box = await nontaskBox(TWO_TARGETS);
+  try {
+    const { last } = await pendingAfterForeign(box);
+    box.branch('main', { 'moved.txt': 'moved\n' }, { from: 'main', message: 'the target moves' });
+    await publishReviewOutcomes(box.deps());
+    assert.equal(last(), 'pending', 'a verdict for the old target is not posted');
   } finally {
     await box.close();
   }

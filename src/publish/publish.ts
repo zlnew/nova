@@ -34,8 +34,9 @@ import { statusOf } from './description.ts';
 import { systemClock, type GitHubLimiter, type LimiterClock } from './limiter.ts';
 import { publishMergeResult } from './merged.ts';
 import { ensurePull, closePull, pullStateOf, type EnsurePullResult } from './pr.ts';
+import { verdictStillHolds } from '../poller/statuses.ts';
 import { pushCommit } from './push.ts';
-import { postVerifyStatus, type StatusResult } from './status.ts';
+import { postedStatusOn, postVerifyStatus, type StatusResult } from './status.ts';
 import { pullTitle, titled } from './title.ts';
 
 /**
@@ -563,13 +564,14 @@ async function settled(deps: PublishDeps, subject: RunSubject): Promise<PublishO
  *
  * Accepting moves the task without a run, so no run publishes the line the pull request carries
  * afterwards: this is the step that does, once per cycle. A review that is asked for another
- * change turns the line red for the same reason (C§8).
+ * change turns the line red for the same reason (C§8). A pull request with no task has no run
+ * coming for a verified line that was answered with a pending one, so this step looks at it too.
  */
 const REVIEW_DECIDED = `SELECT p.id AS id
-         FROM managed_prs p JOIN tasks t ON t.id = p.task_id
+         FROM managed_prs p LEFT JOIN tasks t ON t.id = p.task_id
         WHERE p.number IS NOT NULL AND p.head_sha IS NOT NULL
-          AND p.state IN ('verified', 'changes_requested')
-          AND t.state IN ('VERIFIED', 'CHANGES_REQUESTED')`;
+          AND ((p.state IN ('verified', 'changes_requested') AND t.state IN ('VERIFIED', 'CHANGES_REQUESTED'))
+               OR (p.task_id IS NULL AND p.state = 'verified'))`;
 
 /**
  * Posts the status of every pull request an owner's review decided, and says what it came to.
@@ -604,6 +606,13 @@ async function reviewStatus(deps: PublishDeps, prId: string, now: Date): Promise
   if (repo === undefined) return { kind: 'failed', cause: 'the pull request points at a repo that does not exist' };
   const ready = apiFor(deps, repo);
   if ('paused' in ready) return { kind: 'paused', cause: ready.paused };
+
+  // No review stands behind a pull request with no task: success is claimed only for a verdict that
+  // still covers its head and target, and the target is read only when the line does not say so.
+  if (task === null) {
+    if (postedStatusOn(deps.db, repo.id, pr.head_sha)?.state === 'success') return null;
+    if (!(await verdictStillHolds(deps, pr, pr.head_sha))) return null;
+  }
 
   const run = newestRun(deps.db, pr.id);
   const status = await postVerifyStatus({

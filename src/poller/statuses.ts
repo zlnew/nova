@@ -192,7 +192,7 @@ function citedOf(db: DatabaseSync, pull: PullRow): readonly string[] {
  * A target tip nothing could read is not a verdict that holds: the line is posted pending rather
  * than claimed, and the cycle that reads the target again is what lets a success be claimed later.
  */
-async function verdictStillHolds(deps: PublishDeps, pull: PullRow, sha: string): Promise<boolean> {
+export async function verdictStillHolds(deps: PublishDeps, pull: PullRow, sha: string): Promise<boolean> {
   const run = latestDoneRun(deps.db, pull.id);
   if (run === undefined) return false;
   const repo = deps.db.prepare('SELECT local_path FROM repos WHERE id = ?').get(pull.repo_id) as
