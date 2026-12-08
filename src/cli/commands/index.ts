@@ -10,6 +10,7 @@ import { decisionsModule } from './decisions.ts';
 import { initModule } from './init.ts';
 import { mcpModule } from './mcp.ts';
 import { outsideModule } from './outside.ts';
+import { prModule } from './pr.ts';
 import { projectModule } from './project.ts';
 import { repoModule } from './repo.ts';
 import { serveModule } from './serve.ts';
@@ -37,6 +38,7 @@ export const COMMAND_MODULES: readonly CommandModule[] = [
   targetModule,
   taskModule,
   outsideModule,
+  prModule,
   waiverModule,
 ];
 

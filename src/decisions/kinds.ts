@@ -23,6 +23,7 @@ import { outsideAckKind } from '../poller/kind.ts';
 import { targetPauseKind, targetResumeKind } from '../registry/decision.ts';
 import { passphraseResetKind } from '../ui/passphrase.ts';
 import { specApproveKind } from '../specs/kind.ts';
+import { prOpenKind } from '../nontask/kind.ts';
 import { taskApproveKind, taskCancelKind, taskReviewKind, taskUnblockKind } from '../tasks/kind.ts';
 import { waiverGrantKind, waiverRevokeKind } from '../waivers/kind.ts';
 
@@ -138,6 +139,7 @@ export const BUILT_IN_DECISION_KINDS: readonly DecisionKind[] = [
   configApproveKind,
   outsideAckKind,
   passphraseResetKind,
+  prOpenKind,
   specApproveKind,
   targetPauseKind,
   targetResumeKind,
