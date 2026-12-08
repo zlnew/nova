@@ -52,7 +52,7 @@ function assertIntact(box: Rig): void {
 
 test(
   'FR-701.3 NFR-10.1 K01 a run killed after its row is running is interrupted and the change verified again',
-  { timeout: 300_000 },
+  { timeout: 420_000 },
   async () => {
     const box = await rig();
     try {
@@ -69,7 +69,7 @@ test(
       assert.deepEqual(evidenceOf(box, String(killed[0]?.['id'])), []);
 
       await box.start();
-      await box.waitState(prepared.key, 'COMPLETED', 240_000);
+      await box.waitState(prepared.key, 'COMPLETED', 180_000);
 
       const after = runsOf(box, prepared.commit);
       assert.deepEqual(
@@ -94,7 +94,7 @@ test(
 
 test(
   'FR-701.3 NFR-10.1 K02 a checkout a killed run left is removed at the next start, and the work is judged again',
-  { timeout: 300_000 },
+  { timeout: 420_000 },
   async () => {
     const box = await rig();
     try {
@@ -119,7 +119,7 @@ test(
       assert.equal(box.git('-C', clone, 'worktree', 'list', '--porcelain').includes(join(folder, 'wt')), false);
 
       // Nothing was lost with the folder: the head is verified again and lands.
-      await box.waitState(prepared.key, 'COMPLETED', 240_000);
+      await box.waitState(prepared.key, 'COMPLETED', 180_000);
       assert.deepEqual(
         runsOf(box, prepared.commit).map((run) => run['state']),
         ['interrupted', 'done'],
@@ -133,7 +133,7 @@ test(
 
 test(
   'FR-701.3 NFR-10.1 K03 a merge cut short before and after the call is made once, and its result sha recorded',
-  { timeout: 300_000 },
+  { timeout: 420_000 },
   async () => {
     const box = await rig();
     try {
@@ -148,7 +148,7 @@ test(
       assert.equal(box.pulls().filter((pull) => pull.merged).length, 0, 'GitHub holds no merge');
 
       await box.start();
-      await box.waitState(before.key, 'COMPLETED', 240_000);
+      await box.waitState(before.key, 'COMPLETED', 180_000);
       const mergedOnce = box.pulls().filter((pull) => pull.merged);
       assert.equal(mergedOnce.length, 1, 'the pull request was merged, and not twice');
       const recorded = box.rows("SELECT state, attempt, result_sha FROM merge_queue WHERE result_sha IS NOT NULL");
@@ -171,7 +171,7 @@ test(
       );
 
       await box.start();
-      await box.waitState(after.key, 'COMPLETED', 240_000);
+      await box.waitState(after.key, 'COMPLETED', 180_000);
       const merged = box.pulls().filter((pull) => pull.merged);
       assert.equal(merged.length, 2, 'no pull request was merged a second time');
       const second = box.row(
@@ -188,7 +188,7 @@ test(
 
 test(
   'FR-701.3 NFR-10.1 K04 a push intent cut short puts the branch at the sha once, and the run publishes it',
-  { timeout: 300_000 },
+  { timeout: 420_000 },
   async () => {
     const box = await rig();
     try {
@@ -206,7 +206,7 @@ test(
       assert.equal(remoteTip(box, prepared.branch), null, 'the branch GitHub holds was never moved');
 
       await box.start();
-      await box.waitState(prepared.key, 'COMPLETED', 240_000);
+      await box.waitState(prepared.key, 'COMPLETED', 180_000);
 
       assert.equal(remoteTip(box, prepared.branch), prepared.commit, 'the branch holds the submitted commit');
       const history = box.hub('rev-list', prepared.branch).split('\n').filter((line) => line === prepared.commit);
@@ -224,7 +224,7 @@ test(
 
 test(
   'FR-701.3 NFR-10.1 K04b a merge-result push cut short leaves the branch at that result once, and the run publishes it',
-  { timeout: 300_000 },
+  { timeout: 420_000 },
   async () => {
     // The owner merges, so a passing run leaves its pull request open: the target can move under
     // it, which is what makes the next run's merge result a commit of its own.
@@ -232,7 +232,7 @@ test(
     try {
       const prepared = await box.prepare(good());
       await box.submit(prepared);
-      await box.waitState(prepared.key, 'VERIFIED', 240_000);
+      await box.waitState(prepared.key, 'VERIFIED', 180_000);
 
       // The target moves while nothing is verifying. The run that follows merges it in, and the
       // commit it comes to is what that run publishes to the task branch.
@@ -283,7 +283,7 @@ test(
 
 test(
   'FR-701.3 NFR-10.1 K05 a status intent cut short is posted once the service is back, and only once per state',
-  { timeout: 300_000 },
+  { timeout: 420_000 },
   async () => {
     const box = await rig();
     try {
@@ -301,7 +301,7 @@ test(
       assert.deepEqual(box.statuses(prepared.commit), [], 'nothing reached GitHub');
 
       await box.start();
-      await box.waitState(prepared.key, 'COMPLETED', 240_000);
+      await box.waitState(prepared.key, 'COMPLETED', 180_000);
 
       // Each line the pull request carries is one row: the anchor changes with the chain, the text
       // before it does not, and a line posted again is the same row taken over rather than a new
@@ -329,7 +329,7 @@ test(
 
 test(
   'FR-701.3 NFR-10.1 K06 a pull request opened before the stop is adopted, and no second one is opened',
-  { timeout: 300_000 },
+  { timeout: 420_000 },
   async () => {
     const box = await rig();
     try {
@@ -348,7 +348,7 @@ test(
       );
 
       await box.start();
-      await box.waitState(prepared.key, 'COMPLETED', 240_000);
+      await box.waitState(prepared.key, 'COMPLETED', 180_000);
 
       const forBranch = box.pulls().filter((pull) => pull.head_ref === prepared.branch);
       assert.equal(forBranch.length, 1, 'still exactly one pull request for the branch');
@@ -367,7 +367,7 @@ test(
 
 test(
   'FR-701.3 NFR-10.1 K07 a lease left live is put back where it was taken from once it runs out',
-  { timeout: 300_000 },
+  { timeout: 420_000 },
   async () => {
     const box = await rig();
     try {
@@ -410,7 +410,7 @@ test(
 
 test(
   'FR-701.3 NFR-10.1 K08 a submission recorded without its run is queued once at the next start',
-  { timeout: 300_000 },
+  { timeout: 420_000 },
   async () => {
     const box = await rig();
     try {
@@ -428,7 +428,7 @@ test(
       assert.deepEqual(runsOf(box, prepared.commit), [], 'and no run was queued for it');
 
       await box.start();
-      await box.waitState(prepared.key, 'COMPLETED', 240_000);
+      await box.waitState(prepared.key, 'COMPLETED', 180_000);
 
       const runs = runsOf(box, prepared.commit);
       assert.deepEqual(
@@ -449,7 +449,7 @@ test(
 
 test(
   'FR-701.3 NFR-10.1 K09 a run stopped after its evidence is settled from what the evidence says',
-  { timeout: 300_000 },
+  { timeout: 420_000 },
   async () => {
     const box = await rig();
     try {
@@ -465,7 +465,7 @@ test(
       );
 
       await box.start();
-      await box.waitState(prepared.key, 'COMPLETED', 240_000);
+      await box.waitState(prepared.key, 'COMPLETED', 180_000);
 
       // The outcome the run that settled the head recorded is the one its own evidence supports:
       // every gate it stored came to PASS, so the change is verified.
@@ -490,13 +490,13 @@ test(
 
 test(
   'FR-701.3 NFR-10.1 K10 a landing read before the task completes is recognised once, and completes it once',
-  { timeout: 300_000 },
+  { timeout: 420_000 },
   async () => {
     const box = await rig({ config: { merger: 'owner' } });
     try {
       const prepared = await box.prepare(good());
       await box.submit(prepared);
-      await box.waitState(prepared.key, 'VERIFIED', 240_000);
+      await box.waitState(prepared.key, 'VERIFIED', 180_000);
 
       // The owner merges on GitHub while the service is down, so the read that recognises the
       // landing is the first thing the next start does.
@@ -515,7 +515,7 @@ test(
       assert.equal(box.row('SELECT state FROM tasks WHERE key = ?', prepared.key)?.['state'], 'VERIFIED', 'the task did not complete');
 
       await box.start();
-      await box.waitState(prepared.key, 'COMPLETED', 240_000);
+      await box.waitState(prepared.key, 'COMPLETED', 180_000);
 
       const landings = box.rows('SELECT pr_id, merge_commit_sha, verdict FROM landings');
       assert.deepEqual(
@@ -539,7 +539,7 @@ test(
 
 test(
   'FR-701.3 NFR-10.1 K11 a blob renamed before its row commits is left for the owner, and the run is redone',
-  { timeout: 300_000 },
+  { timeout: 420_000 },
   async () => {
     const box = await rig();
     try {
@@ -559,7 +559,7 @@ test(
       assert.equal(runsOf(box, prepared.commit)[0]?.['state'], 'running');
 
       await box.start();
-      await box.waitState(prepared.key, 'COMPLETED', 240_000);
+      await box.waitState(prepared.key, 'COMPLETED', 180_000);
 
       // The orphan is left where it is — nothing deletes what it cannot explain — and the work is
       // done again: the run that settled the head filed its evidence.
@@ -580,7 +580,7 @@ test(
 
 test(
   'FR-701.3 NFR-10.1 K12 a challenge left open expires at the next start, and a decision with it is refused',
-  { timeout: 300_000 },
+  { timeout: 420_000 },
   async () => {
     const box = await rig();
     try {
