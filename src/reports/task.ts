@@ -36,7 +36,7 @@ import type { StateLayout } from '../service/home.ts';
 import type { ServiceLogger } from '../service/log.ts';
 import { anyPathMatches } from '../specs/paths.ts';
 import { createBlobStore, type BlobStore } from '../store/blobs.ts';
-import { ulid } from '../store/id.ts';
+import { fileReport } from './rows.ts';
 import { loadTask, type TaskRow } from '../tasks/store.ts';
 import { prUrlOf } from '../tasks/read.ts';
 import { waivedGates } from '../waivers/live.ts';
@@ -688,11 +688,10 @@ export function renderTaskReportHtml(report: TaskReport): string {
 }
 
 /**
- * Writes the report of one task, replacing the one an earlier state left.
+ * Writes the report of one task as it stands now.
  *
- * One row per task: the report of the task as it stands now. The bytes are filed by digest, so
- * the row holds the digest of what it says and nothing else, exactly as a pull request's report
- * does.
+ * The bytes are filed by digest, so a row holds the digest of what it says and nothing else,
+ * exactly as a pull request's report does.
  */
 export async function writeTaskReport(deps: ReportDeps, key: string): Promise<string | null> {
   const report = await taskReportOf(deps, key);
@@ -704,24 +703,12 @@ export async function writeTaskReport(deps: ReportDeps, key: string): Promise<st
   const htmlBlob = store.put(Buffer.from(html, 'utf8'));
   const now = deps.now?.() ?? new Date();
   const task = loadTask(deps.db, report.key);
-  const existing = deps.db.prepare('SELECT id FROM reports WHERE task_id = ?').get(task.id) as
-    | Record<string, unknown>
-    | undefined;
-  if (existing === undefined) {
-    deps.db
-      .prepare('INSERT INTO reports (id, task_id, pr_id, md_blob, html_blob, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(ulid(now.getTime()), task.id, task.pr_id, mdBlob, htmlBlob, now.toISOString());
-    return report.key;
-  }
-  deps.db.prepare('UPDATE reports SET pr_id = ?, md_blob = ?, html_blob = ?, created_at = ? WHERE id = ?').run(
-    task.pr_id,
-    mdBlob,
-    htmlBlob,
-    now.toISOString(),
-    text(existing['id']),
-  );
+  fileReport(deps.db, { subject: { taskId: task.id }, prId: task.pr_id, mdBlob, htmlBlob, now });
   return report.key;
 }
+
+/** How long a report that could not be written waits before it is tried again. */
+const RETRY_AFTER_MS = 60 * 60 * 1000;
 
 /** One task a report is owed for. */
 interface OwedTask {
@@ -735,7 +722,7 @@ interface OwedTask {
  * A completed task that already has a report is not owed one, so a repeated poll or a restart
  * writes nothing; a task a later transition moved is owed a report of where it stands now.
  */
-function owedTasks(db: DatabaseSync): OwedTask[] {
+function owedTasks(db: DatabaseSync, now: Date): OwedTask[] {
   const rows = db
     .prepare(
       `SELECT t.id AS id, t.key AS key,
@@ -756,11 +743,12 @@ function owedTasks(db: DatabaseSync): OwedTask[] {
     const reported = optionalText(row['reported_at']);
     const moved = optionalText(row['moved_at']);
     if (reported !== null && (moved === null || reported >= moved)) return [];
-    // A report that already failed this state is not tried again: the owner has been told, and a
-    // cycle that keeps asking a broken store only fills the log. A later transition moves the
-    // task, and then what it owes is a report of where it stands now, so it is tried once more.
+    // A report that already failed this state waits an hour: the owner has been told, and a cycle
+    // that keeps asking a broken store only fills the log. It is still tried again, because a
+    // completed task never moves and would otherwise stay without a report for ever. A later
+    // transition makes it owe a report of where it stands now, at once.
     const told = failed.get(id);
-    if (told !== undefined && (moved === null || told >= moved)) return [];
+    if (told !== undefined && (moved === null || told >= moved) && now.getTime() - Date.parse(told) < RETRY_AFTER_MS) return [];
     return [{ id, key: text(row['key']) }];
   });
 }
@@ -774,7 +762,7 @@ function owedTasks(db: DatabaseSync): OwedTask[] {
  */
 export async function writeTaskReports(deps: ReportDeps): Promise<string[]> {
   const written: string[] = [];
-  for (const owed of owedTasks(deps.db)) {
+  for (const owed of owedTasks(deps.db, deps.now?.() ?? new Date())) {
     try {
       const key = await writeTaskReport(deps, owed.key);
       if (key === null) continue;
@@ -796,13 +784,14 @@ export async function writeTaskReports(deps: ReportDeps): Promise<string[]> {
 }
 
 /**
- * Records that one task's report could not be written, once.
+ * Records that one task's report could not be written.
  *
- * The row is the owner's notice and the cycle's memory at the same time: `nova status` lists it,
- * and a restart reads it back instead of trying the same broken write again.
+ * The row is the owner's notice and the cycle's memory at the same time: one row per task, which
+ * `nova status` lists, holding when the last attempt failed so a restart waits like a cycle does.
  */
 function tellFailure(db: DatabaseSync, taskId: string, now: Date): void {
-  db.prepare('INSERT OR IGNORE INTO notices (key, sent_at, created_at) VALUES (?, ?, ?)').run(
+  db.prepare(`INSERT INTO notices (key, sent_at, created_at) VALUES (?, ?, ?)
+     ON CONFLICT (key) DO UPDATE SET sent_at = excluded.sent_at`).run(
     reportFailureKeyOf(taskId),
     now.toISOString(),
     now.toISOString(),

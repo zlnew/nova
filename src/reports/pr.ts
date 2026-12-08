@@ -23,7 +23,7 @@ import { branchReader, type BranchReader, type CommitLine, type PollGitDeps, typ
 import type { PublishDeps } from '../publish/publish.ts';
 import { createBlobStore } from '../store/blobs.ts';
 import { withTx } from '../store/db.ts';
-import { ulid } from '../store/id.ts';
+import { fileReport } from './rows.ts';
 
 /** One requirement the report names: the id and the title the approved spec gives it. */
 export interface ReportRequirement {
@@ -324,10 +324,9 @@ function storeOf(deps: PublishDeps): { put(bytes: Buffer): string } {
 }
 
 /**
- * Writes the report of one pull request, replacing the one a previous verdict left.
+ * Writes the report of one pull request as it stands now.
  *
- * A row per pull request: the report of a change as it stands now, never a pile of them. The
- * bytes are filed by digest, so the row holds the digest of what it says and nothing else.
+ * The bytes are filed by digest, so a row holds the digest of what it says and nothing else.
  */
 export async function writePrReport(deps: PublishDeps, prId: string): Promise<string | null> {
   const report = await prReportOf(deps, prId);
@@ -338,23 +337,7 @@ export async function writePrReport(deps: PublishDeps, prId: string): Promise<st
   const mdBlob = blobs.put(Buffer.from(markdown, 'utf8'));
   const htmlBlob = blobs.put(Buffer.from(html, 'utf8'));
   const now = deps.now?.() ?? new Date();
-  withTx(deps.db, (tx) => {
-    const existing = tx.prepare('SELECT id FROM reports WHERE pr_id = ? AND task_id IS NULL').get(prId) as
-      | Record<string, unknown>
-      | undefined;
-    if (existing === undefined) {
-      tx.prepare(
-        `INSERT INTO reports (id, task_id, pr_id, md_blob, html_blob, created_at) VALUES (?, NULL, ?, ?, ?, ?)`,
-      ).run(ulid(now.getTime()), prId, mdBlob, htmlBlob, now.toISOString());
-      return;
-    }
-    tx.prepare('UPDATE reports SET md_blob = ?, html_blob = ?, created_at = ? WHERE id = ?').run(
-      mdBlob,
-      htmlBlob,
-      now.toISOString(),
-      String(existing['id']),
-    );
-  });
+  withTx(deps.db, (tx) => fileReport(tx, { subject: { prId }, prId, mdBlob, htmlBlob, now }));
   return prId;
 }
 

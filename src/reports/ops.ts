@@ -13,6 +13,7 @@ import { envOf } from '../decisions/ops.ts';
 import { resolveRepo, showProject } from '../registry/store.ts';
 import { coverageFor, type CoverageView } from '../reports/coverage.ts';
 import { REPORT_FAILED } from '../reports/task.ts';
+import { latestReport } from './rows.ts';
 import type { ServiceContext } from '../service/context.ts';
 import type { ServiceHandler, ServiceRequest } from '../service/ops.ts';
 
@@ -67,14 +68,14 @@ function showReport(request: ServiceRequest, context: ServiceContext): ReportAns
     if (taskId === undefined) {
       throw notFoundError(`No task has the key ${subject}.`, 'Run "nova task list" to see the keys in use.');
     }
-    report = context.db.prepare('SELECT * FROM reports WHERE task_id = ?').get(taskId) as Record<string, unknown> | undefined;
+    report = latestReport(context.db, { taskId });
     if (report === undefined) {
       const failed = context.db.prepare('SELECT 1 AS found FROM notices WHERE key = ?').get(`${REPORT_FAILED}${taskId}`);
       throw notFoundError(
         `The task ${subject} has no report yet.`,
         failed === undefined
           ? 'A report is written when a task is COMPLETED or BLOCKED; "nova task show" says where it stands.'
-          : 'Writing its report failed, and "nova status" lists that: it is tried again only if the task moves.',
+          : 'Writing its report failed, and "nova status" lists that: it is tried again within an hour.',
       );
     }
   } else {
@@ -90,9 +91,7 @@ function showReport(request: ServiceRequest, context: ServiceContext): ReportAns
         'Run "nova pr list" to see the pull requests Nova manages there.',
       );
     }
-    report = context.db.prepare('SELECT * FROM reports WHERE pr_id = ? AND task_id IS NULL').get(prId) as
-      | Record<string, unknown>
-      | undefined;
+    report = latestReport(context.db, { prId });
     if (report === undefined) {
       throw notFoundError(
         `Pull request ${String(number)} has no report yet.`,
