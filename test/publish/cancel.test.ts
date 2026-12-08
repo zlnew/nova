@@ -302,6 +302,7 @@ test('FR-202.3 a pull request found while the task is cancelled is still named b
       mergePull: die,
       postStatus: die,
       listStatuses: die,
+      listAllStatuses: die,
     };
     const result = await ensurePull({
       db: box.db,

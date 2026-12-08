@@ -265,6 +265,12 @@ async function handle(
         return;
       }
       if (rest[2] === 'statuses') {
+        // A read that names a page size is answered one page at a time, as GitHub answers it:
+        // newest first, with a Link header naming the page after this one.
+        if (url.searchParams.has('per_page') || url.searchParams.has('page')) {
+          sendPage(send, url, `${root}/commits/${rest[1]}/statuses`, statusListBody(repo, rest[1], root));
+          return;
+        }
         sendResource(statusListBody(repo, rest[1], root));
         return;
       }
@@ -328,6 +334,31 @@ async function handle(
 }
 
 type Send = (status: number, payload?: unknown, extra?: Record<string, string>) => void;
+
+/** How many entries one page holds when the request names no size, as GitHub's default. */
+const DEFAULT_PAGE = 30;
+
+/** The most entries one page holds, whatever the request asks for, as GitHub's ceiling. */
+const MAX_PAGE = 100;
+
+/**
+ * One page of a list, and the header that names the page after it.
+ *
+ * GitHub answers a list with a page at a time and puts the URL of the next one in a `Link`
+ * header, relative to the request's own path. A read that wants everything has to follow it, so
+ * the fake answers a request that names `per_page` or `page` the same way.
+ */
+function sendPage<T>(send: Send, url: URL, address: string, items: readonly T[]): void {
+  const askedPerPage = Number(url.searchParams.get('per_page'));
+  const perPage = Number.isFinite(askedPerPage) && askedPerPage > 0 ? Math.min(MAX_PAGE, Math.floor(askedPerPage)) : DEFAULT_PAGE;
+  const askedPage = Number(url.searchParams.get('page'));
+  const page = Number.isFinite(askedPage) && askedPage > 0 ? Math.floor(askedPage) : 1;
+  const start = (page - 1) * perPage;
+  const slice = items.slice(start, start + perPage);
+  const more = start + perPage < items.length;
+  const next = `<${address}?per_page=${String(perPage)}&page=${String(page + 1)}>; rel="next"`;
+  send(200, slice, more ? { link: next } : {});
+}
 type Fail = (status: number, message: string, errors?: ValidationError[]) => void;
 
 /** The next forced answer for this path, if a test left one. */

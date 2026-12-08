@@ -95,7 +95,15 @@ export interface GitHubFailure {
 }
 
 export type GitHubAnswer<T> =
-  | { readonly ok: true; readonly notModified: false; readonly status: number; readonly body: T; readonly etag: string | null }
+  | {
+      readonly ok: true;
+      readonly notModified: false;
+      readonly status: number;
+      readonly body: T;
+      readonly etag: string | null;
+      /** The page after this one, from GitHub's `Link` header, when it named one. */
+      readonly next?: string | null;
+    }
   /** A conditional read whose answer had not changed: it costs no rate budget. */
   | { readonly ok: true; readonly notModified: true; readonly status: 304; readonly etag: string | null }
   | GitHubFailure;
@@ -144,6 +152,15 @@ export interface GitHubApi {
   patchPull(number: number, input: PatchPullInput): Promise<GitHubAnswer<PullPayload>>;
   postStatus(sha: string, input: PostStatusInput): Promise<GitHubAnswer<StatusPayload>>;
   listStatuses(sha: string, etag?: string | undefined): Promise<GitHubAnswer<StatusPayload[]>>;
+  /**
+   * Every status on one commit, following GitHub's pages to the end.
+   *
+   * One answer holds one page — 30 entries unless the caller asks for more — and the oldest
+   * posting on a long-lived head falls outside the first one. A reader that decides something
+   * about the whole history of a head therefore has to ask for all of it, and an answer it
+   * cannot complete is a failure rather than a shorter list.
+   */
+  listAllStatuses(sha: string): Promise<GitHubAnswer<StatusPayload[]>>;
   /**
    * Merges a pull request, naming the head it must still hold.
    *
@@ -277,6 +294,30 @@ interface Call {
   readonly safeToRepeat?: boolean;
   readonly what: string;
 }
+
+/** The URL one `Link` header names as the next page, or null when it names none. */
+function relNext(link: string | null): string | null {
+  if (link === null) return null;
+  const match = /<([^>]+)>\s*;\s*rel="?next"?/.exec(link);
+  return match?.[1] ?? null;
+}
+
+/**
+ * The path and query of a page GitHub named, relative to the repository prefix this client
+ * sends, or null when the URL leads somewhere this client will not follow.
+ */
+function nextPagePath(url: string, prefix: string): string | null {
+  try {
+    const parsed = new URL(url);
+    if (!parsed.pathname.startsWith(prefix)) return null;
+    return `${parsed.pathname.slice(prefix.length)}${parsed.search}`;
+  } catch {
+    return null;
+  }
+}
+
+/** How many pages one list read may follow before it is reported as unfinished. */
+export const MAX_LIST_PAGES = 50;
 
 export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
   const clock = options.clock ?? systemClock;
@@ -430,7 +471,14 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
         if (read_ === null) {
           return { ok: false, kind: 'refused', status: response.status, cause: `GitHub answered ${String(response.status)} for ${call.what} in a shape this build does not read` };
         }
-        return { ok: true, notModified: false, status: response.status, body: read_, etag: response.headers.get('etag') };
+        return {
+          ok: true,
+          notModified: false,
+          status: response.status,
+          body: read_,
+          etag: response.headers.get('etag'),
+          next: relNext(response.headers.get('link')),
+        };
       }
       return { ok: false, kind: 'unreachable', status: 0, cause: `the call for ${call.what} gave up after ${String(maxAttempts)} attempts` };
     });
@@ -529,5 +577,43 @@ export function createGitHubApi(options: GitHubApiOptions): GitHubApi {
           return read;
         },
       ),
+
+    listAllStatuses: async (sha) => {
+      const statuses: StatusPayload[] = [];
+      let path = `/commits/${encodeURIComponent(sha)}/statuses?per_page=100`;
+      for (let page = 1; page <= MAX_LIST_PAGES; page += 1) {
+        const answer = await request(
+          { method: 'GET', path, creates: false, what: `the statuses of ${sha}` },
+          (value) => {
+            if (!Array.isArray(value)) return null;
+            const read: StatusPayload[] = [];
+            for (const entry of value) {
+              const status = statusOf(entry);
+              if (status === null) return null;
+              read.push(status);
+            }
+            return read;
+          },
+        );
+        if (!answer.ok) return answer;
+        if (answer.notModified) {
+          return { ok: false, kind: 'refused', status: 304, cause: `GitHub answered that the statuses of ${sha} had not changed, and this read asked for no version of them` };
+        }
+        statuses.push(...answer.body);
+        const next = answer.next ?? null;
+        if (next === null) return { ok: true, notModified: false, status: answer.status, body: statuses, etag: null };
+        const following = nextPagePath(next, prefix);
+        if (following === null) {
+          return { ok: false, kind: 'refused', status: answer.status, cause: `GitHub named a page of the statuses of ${sha} this build does not follow: ${next}` };
+        }
+        path = following;
+      }
+      return {
+        ok: false,
+        kind: 'refused',
+        status: 0,
+        cause: `the statuses of ${sha} did not end after ${String(MAX_LIST_PAGES)} pages`,
+      };
+    },
   };
 }
