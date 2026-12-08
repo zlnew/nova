@@ -22,13 +22,13 @@ function hidesTokens(result: AccessResult, tokens: readonly string[]): void {
 
 export const ACCESS_CHECKS: readonly Check[] = [
   {
-    title: 'T-GH-08 the access check refuses a second account without rights and shows both identities',
+    title: 'T-GH-08 the access check shows a read-only account its rights and refuses one with no login, naming both identities',
     run: async (suite: Suite) => {
       const other = suite.config.otherAccount;
       if (other === null) {
         throw new SuiteRefusal(
           'env',
-          'T-GH-08 needs two accounts: set NOVA_GH_ACCOUNT_B to a github.com login with no rights on the throwaway repository (one gh holds no token for, or one the API refuses there)',
+          'T-GH-08 needs two accounts: set NOVA_GH_ACCOUNT_B to a second github.com login that gh holds, with no push right on the throwaway repository',
         );
       }
 
@@ -50,25 +50,30 @@ export const ACCESS_CHECKS: readonly Check[] = [
         assert.equal(own.rights?.admin, true, 'the account this suite uses has the admin right');
         assert.equal(own.rights?.push, true, 'the account this suite uses can push');
 
-        const foreign = await checkAccess({ ...target, account: other }, { env, accounts: suite.accounts });
-        if (foreign.ok) {
-          throw new SuiteRefusal(
-            'env',
-            `the second account ${JSON.stringify(other)} can act on ${suite.owner}/${suite.name} (${describeAccess(foreign)}); T-GH-08 needs an account without rights there`,
-          );
-        }
-        assert.notEqual(foreign.apiCause, null, `the second half is what refuses it: ${describeAccess(foreign)}`);
-
-        const shown = describeAccess(foreign);
-        assert.match(shown, new RegExp(`failed for ${other} `), 'the refusal names the account it refused');
-        assert.match(shown, /git ok \(identity /, 'the refusal names the identity git was greeted with');
-        assert.equal(foreign.rights, null, 'nothing is claimed about rights that could not be read');
-
-        const tokens: string[] = [suite.token];
+        // The repository is public, so a second account reads it. Reading is all the check
+        // requires, and the owner is shown that this account can do no more.
         const second = await suite.accounts.token(other);
-        if (second.ok) tokens.push(second.token);
-        hidesTokens(own, tokens);
-        hidesTokens(foreign, tokens);
+        if (!second.ok) {
+          throw new SuiteRefusal('env', `gh holds no token for the second account ${JSON.stringify(other)}: sign it in with gh auth login`);
+        }
+        const reader = await checkAccess({ ...target, account: other }, { env, accounts: suite.accounts });
+        assert.equal(reader.ok, true, `a public repository is readable by any account: ${describeAccess(reader)}`);
+        assert.equal(reader.rights?.admin, false, 'T-GH-08 needs a second account that is not an admin of the throwaway');
+        assert.equal(reader.rights?.push, false, 'T-GH-08 needs a second account without push right on the throwaway');
+        assert.match(describeAccess(reader), new RegExp(`api ok for ${other} \\(admin no, push no\\)`), 'its rights are shown');
+
+        // An account gh holds no login for cannot read anything, and is refused.
+        const absent = 'nova-ghs-no-such-login';
+        const refused = await checkAccess({ ...target, account: absent }, { env, accounts: suite.accounts });
+        assert.equal(refused.ok, false, 'an account with no login must be refused');
+        assert.notEqual(refused.apiCause, null, `the second half is what refuses it: ${describeAccess(refused)}`);
+        const shown = describeAccess(refused);
+        assert.match(shown, new RegExp(`failed for ${absent} `), 'the refusal names the account it refused');
+        assert.match(shown, /git ok \(identity /, 'the refusal names the identity git was greeted with');
+        assert.equal(refused.rights, null, 'nothing is claimed about rights that could not be read');
+
+        const tokens = [suite.token, second.token];
+        for (const result of [own, reader, refused]) hidesTokens(result, tokens);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

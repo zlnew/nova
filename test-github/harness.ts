@@ -5,7 +5,7 @@
  * Everything here runs against the repository named by `NOVA_GH_REPO` and nowhere else. The
  * rules an owner reads before approving a run are enforced by this module rather than written
  * down beside it: a repository that is not public, whose name does not make its throwaway
- * purpose plain, or that is neither empty nor marked as this suite's throwaway is refused
+ * purpose plain, or whose description does not mark it as this suite's throwaway is refused
  * before any call that writes; every branch, pull request, status and protection rule the
  * suite makes is named with a prefix of its own; and every one of them is restored or removed
  * when the file finishes, whether the tests passed or failed.
@@ -121,9 +121,7 @@ export type RepoJudgement =
  *
  * The three rules are asked in the order that refuses soonest: a private repository is refused
  * before anything about its contents is read, because the contents of a repository that is not
- * public are not this suite's to look at. A repository counts as empty only when GitHub says it
- * holds nothing *and* names no default branch: a repository with commits has a branch whether
- * or not its size has caught up.
+ * public are not this suite's to look at. The last rule is a mark only its owner can set.
  */
 export function judgeRepo(body: unknown): RepoJudgement {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
@@ -141,20 +139,11 @@ export function judgeRepo(body: unknown): RepoJudgement {
   const named = judgeName(name);
   if (!named.ok) return { ok: false, rule: 'name', detail: named.detail };
 
-  const size = typeof fields['size'] === 'number' ? fields['size'] : -1;
-  const defaultBranch = typeof fields['default_branch'] === 'string' ? fields['default_branch'] : '';
-  if (size === 0 && defaultBranch === '') return { ok: true };
-
+  // The description mark is required of an empty repository too: GitHub names a default branch
+  // and reports no size for one, and its size lags behind a push, so neither shows it is empty.
   const description = typeof fields['description'] === 'string' ? fields['description'] : '';
   if (description.includes(SUITE_MARK)) return { ok: true };
-  return {
-    ok: false,
-    rule: 'throwaway',
-    detail:
-      size < 0
-        ? 'the repository answer did not say how large it is, so it cannot be shown to be empty'
-        : `the repository holds content (size ${String(size)}, default branch ${JSON.stringify(defaultBranch)}) and its description does not carry ${JSON.stringify(SUITE_MARK)}`,
-  };
+  return { ok: false, rule: 'throwaway', detail: `its description does not carry ${JSON.stringify(SUITE_MARK)}` };
 }
 
 /** The configuration one run was given, and the first rule it breaks. */
@@ -245,7 +234,8 @@ export function suiteConfig(env: NodeJS.ProcessEnv): SuiteConfig {
     name,
     account: account ?? 'fixture-owner',
     otherAccount: otherAccount ?? 'fixture-other',
-    sshCommand,
+    // A stand-in run never leaves this machine, whatever the shell has set.
+    sshCommand: null,
     base: base.replace(/\/+$/, ''),
     gitRemote,
     loopback: true,
@@ -614,7 +604,8 @@ class Run implements Suite {
 
   async refOf(branch: string): Promise<string | null> {
     const answer = await this.request('GET', `/git/ref/heads/${encodeURIComponent(branch)}`);
-    if (answer.status === 404) return null;
+    // 409 is how GitHub answers for any branch of a repository that holds no commit.
+    if (answer.status === 404 || answer.status === 409) return null;
     if (answer.status !== 200) throw new Error(`reading the branch ${branch} answered ${String(answer.status)}`);
     const object = objectIn(objectIn(answer.body, branch)['object'], `the branch ${branch}`);
     const sha = object['sha'];
@@ -780,7 +771,10 @@ class Run implements Suite {
  */
 export async function openSuite(env: NodeJS.ProcessEnv = process.env): Promise<Suite> {
   const config = suiteConfig(env);
-  const accounts = config.loopback && config.token !== null ? fixtureAccounts(env, config.account ?? 'fixture-owner', config.token) : new Accounts({ env });
+  const accounts =
+    config.loopback && config.token !== null
+      ? fixtureAccounts(env, config.account ?? 'fixture-owner', config.otherAccount ?? 'fixture-other', config.token)
+      : new Accounts({ env });
   const account = config.account ?? (await onlyLogin(accounts));
   const token = config.loopback && config.token !== null ? { ok: true as const, token: config.token } : await accounts.token(account);
   if (!token.ok) throw new SuiteRefusal('account', `no token could be read for ${JSON.stringify(account)}: ${publicMessage(token.cause)}`);
@@ -831,17 +825,19 @@ export async function openSuite(env: NodeJS.ProcessEnv = process.env): Promise<S
 }
 
 /**
- * The `gh` shim a stand-in run uses: the fixture token for the account it named, and a token
- * GitHub refuses for any other login, so a second account can be shown without one.
+ * The `gh` shim a stand-in run uses: the fixture token for the account it named, a read-only one
+ * for the second account, and no login at all for any other name, as `gh` answers.
  */
-function fixtureAccounts(env: NodeJS.ProcessEnv, account: string, token: string): GitHubAccounts {
+function fixtureAccounts(env: NodeJS.ProcessEnv, account: string, other: string, token: string): GitHubAccounts {
   return new Accounts({
     env,
     run: async (args) => {
       const at = args.indexOf('--user');
       const login = at === -1 ? '' : (args[at + 1] ?? '');
-      const value = login === '' || login === account ? token : `${token}-no-rights`;
-      return { command: 'gh', args: [...args], code: 0, stdout: `${value}\n`, stderr: '', failure: null };
+      const value = login === '' || login === account ? token : login === other ? `${token}-read-only` : null;
+      return value === null
+        ? { command: 'gh', args: [...args], code: 1, stdout: '', stderr: `no oauth token found for github.com account ${login}\n`, failure: null }
+        : { command: 'gh', args: [...args], code: 0, stdout: `${value}\n`, stderr: '', failure: null };
     },
   });
 }
@@ -897,13 +893,10 @@ export async function putClassic(
 /** Removes classic protection and puts back what the branch held when the file started. */
 export async function restoreClassic(run: Suite, snapshot: ProtectionSnapshot): Promise<void> {
   requireOwnBranch(snapshot.branch);
-  const path = `/branches/${encodeURIComponent(snapshot.branch)}/protection`;
-  if (snapshot.body === null) {
-    await removeClassic(run, snapshot.branch);
-    return;
-  }
-  const put = await run.request('PUT', path, snapshot.body);
-  if (put.status !== 200) throw new Error(`restoring protection answered ${String(put.status)}: ${messageOf(put.body)}`);
+  // The suite only protects branches it has just made. One that already had protection is not
+  // understood, so it is left alone: GitHub's read shape cannot be written back as it is.
+  if (snapshot.body !== null) throw new Error(`the branch ${snapshot.branch} already had protection, which was left in place`);
+  await removeClassic(run, snapshot.branch);
 }
 
 /** Removes the classic protection of one branch of this suite's own, and says so when it stays. */

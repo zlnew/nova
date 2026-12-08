@@ -114,9 +114,7 @@ test('the real-GitHub suite refuses a repository that is not a public throwaway 
   const rules: Array<{ readonly over: Record<string, unknown>; readonly rule: string }> = [
     { over: { private: true }, rule: 'public' },
     { over: { name: 'nova' }, rule: 'name' },
-    { over: { size: 4_096 }, rule: 'throwaway' },
-    // Empty means GitHub says it holds nothing *and* names no branch: a repository with commits
-    // has a default branch whether or not its size has caught up.
+    // An empty repository as GitHub answers it: no size, and a default branch already named.
     { over: { size: 0, default_branch: 'main' }, rule: 'throwaway' },
   ];
   for (const { over, rule } of rules) {
@@ -125,10 +123,9 @@ test('the real-GitHub suite refuses a repository that is not a public throwaway 
     assert.equal(judgement.ok ? '' : judgement.rule, rule);
   }
 
-  // An empty repository is the one an owner creates for the run, and a marked one was made for it.
-  assert.deepEqual(judgeRepo(repoBody()), { ok: true });
+  // Only the mark in the description says a repository was made for this suite, empty or not.
+  assert.deepEqual(judgeRepo(repoBody({ description: `the ${SUITE_MARK} throwaway` })), { ok: true });
   assert.deepEqual(judgeRepo(repoBody({ size: 4_096, description: `the ${SUITE_MARK} throwaway` })), { ok: true });
-  assert.deepEqual(judgeRepo(repoBody({ default_branch: 'main', description: `the ${SUITE_MARK} throwaway` })), { ok: true });
   // A body that is not a repository at all is not one to write to either.
   assert.equal(judgeRepo('nope').ok, false);
 });

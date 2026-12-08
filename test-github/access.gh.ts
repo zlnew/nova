@@ -1,6 +1,6 @@
 /**
  * The access check, run against GitHub itself with two accounts, one of which has
- * no rights on the throwaway repository.
+ * no push right on the throwaway repository.
  */
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';

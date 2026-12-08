@@ -247,10 +247,12 @@ export async function fakeGitHub(input: {
 
   type Answer = { readonly status: number; readonly body: unknown; readonly etag?: string; readonly empty?: boolean };
 
+  // The repository is public, as GitHub answers it: any signed-in account reads it, and only the
+  // owner's token carries more. An empty one already names a default branch.
   const repoAnswer = (auth: string | undefined): Answer => {
-    if (auth !== `Bearer ${input.token}`) return { status: 404, body: { message: 'Not Found' } };
+    const owner = auth === `Bearer ${input.token}`;
+    if (!owner && auth !== `Bearer ${input.token}-read-only`) return { status: 404, body: { message: 'Not Found' } };
     const made = hasCommits();
-    const tip = refOf(DEFAULT_BRANCH);
     return {
       status: 200,
       body: {
@@ -258,9 +260,9 @@ export async function fakeGitHub(input: {
         full_name: `${input.owner}/${input.name}`,
         private: false,
         size: made ? 422 : 0,
-        default_branch: made && tip !== null ? DEFAULT_BRANCH : '',
-        description: made ? 'the nova-gh-suite throwaway' : null,
-        permissions: { admin: true, push: true },
+        default_branch: DEFAULT_BRANCH,
+        description: 'the nova-gh-suite throwaway',
+        permissions: owner ? { admin: true, push: true, pull: true } : { admin: false, push: false, pull: true },
       },
     };
   };
@@ -283,6 +285,7 @@ export async function fakeGitHub(input: {
 
     if (path.startsWith('/git/ref/heads/') && method === 'GET') {
       const branch = decodeURIComponent(path.slice('/git/ref/heads/'.length));
+      if (!hasCommits()) return { status: 409, body: { message: 'Git Repository is empty.' } };
       const sha = refOf(branch);
       if (sha === null) return { status: 404, body: { message: 'Not Found' } };
       return { status: 200, body: { ref: `refs/heads/${branch}`, object: { sha, type: 'commit' } } };
