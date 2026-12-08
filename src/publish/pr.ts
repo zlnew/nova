@@ -14,6 +14,7 @@
  * not this task's to write at all: the number is recorded and the text stays as it is.
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { faultPoint } from '../core/fault.ts';
 import { replaceNovaSection } from './body.ts';
 import type { GitHubApi, GitHubFailure, PullPayload } from './client.ts';
 import type { ManagedPrRow } from '../runner/queue.ts';
@@ -121,6 +122,10 @@ export async function ensurePull(request: EnsurePullRequest): Promise<EnsurePull
       held = existing.body;
     }
   }
+
+  // GitHub holds a pull request for this branch and the row does not name it yet: a stop here is
+  // row 6 of the recovery table, which adopts what GitHub holds instead of opening a second one.
+  faultPoint('K06');
 
   if (found === null) {
     return { ok: false, kind: 'refused', status: 0, cause: 'the pull request could not be opened or found' };

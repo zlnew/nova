@@ -22,6 +22,7 @@
 import { approvedConfig } from '../config/approved.ts';
 import { matchRule } from '../config/rules.ts';
 import { conflictError, refusedError } from '../core/errors.ts';
+import { faultPoint } from '../core/fault.ts';
 import type { DecisionEnv } from '../decisions/kinds.ts';
 import { ensureBareClone, fetchSubmission, isShallowCopy } from '../runner/clone.ts';
 import { cloneLocks, type CloneLocks } from '../runner/lock.ts';
@@ -185,7 +186,10 @@ function prFor(
  * Records one submission and queues its run.
  *
  * The fetch happens outside the transaction, so a slow owner copy never holds the database; the
- * lease is read again inside it, and everything the submission writes commits together.
+ * lease is read again inside it, and what the submission records commits together. The run is
+ * queued after that commit, not inside it: a submission whose run is missing is a state the next
+ * start settles by queueing the run, and a submission and a run written in one transaction would
+ * be a state a crash could never leave.
  */
 export async function submitTask(db: DatabaseSync, input: SubmitInput): Promise<Submitted> {
   // Read again inside the transaction: the fetch can outlast the lease (see below).
@@ -247,6 +251,11 @@ export async function submitTask(db: DatabaseSync, input: SubmitInput): Promise<
 
   assertBeforeDeadline(input.deadline);
 
+  // The run is queued in a second transaction, after this one commits: a submission that is
+  // recorded and whose run is missing is a state recovery settles, and a record and a run
+  // written together would be a state a crash could never leave.
+  const toQueue: Array<{ readonly prId: string; readonly digest: string; readonly at: Date }> = [];
+
   withTx(db, (tx) => {
     // The fetch is where a release, a fresh claim or the end of the lease slips in, so the
     // holder is proven again inside the transaction that would record the submission, against
@@ -275,8 +284,6 @@ export async function submitTask(db: DatabaseSync, input: SubmitInput): Promise<
       at.toISOString(),
     );
 
-    const run = enqueueRun(tx, { pr_id: pr.id, head: commit, config_digest: approved.version.digest, now: at });
-
     const outcome = transition(tx, {
       key: held.key,
       to: 'SUBMITTED',
@@ -284,9 +291,9 @@ export async function submitTask(db: DatabaseSync, input: SubmitInput): Promise<
       actor: `agent:${held.lease_holder ?? 'agent'}`,
       route: input.route,
       now: at,
-      // The lease id is the holder's proof: the event says which commit was submitted and
-      // which run was queued, never which id it was told.
-      data: { commit, run: run.id, agent: held.lease_holder, summary },
+      // The lease id is the holder's proof: the event says which commit was submitted, never
+      // which id it was told.
+      data: { commit, agent: held.lease_holder, summary },
       apply: (inner, current) => clearLease(inner, current, leaseId),
     });
     if (outcome.task.state !== 'SUBMITTED') {
@@ -295,7 +302,15 @@ export async function submitTask(db: DatabaseSync, input: SubmitInput): Promise<
         'Read it again with "nova task show" and submit once more.',
       );
     }
+    toQueue.push({ prId: pr.id, digest: approved.version.digest, at });
   });
+
+  // The submission is recorded and its task waits for a run that is not queued yet: a stop here
+  // is row 8 of the recovery table, and the next start queues exactly one run for it.
+  faultPoint('K08');
+
+  const next = toQueue[0];
+  if (next !== undefined) enqueueRun(db, { pr_id: next.prId, head: commit, config_digest: next.digest, now: next.at });
 
   return { state: 'SUBMITTED' };
 }

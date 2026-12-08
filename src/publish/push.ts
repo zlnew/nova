@@ -34,6 +34,7 @@
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
+import { faultPoint } from '../core/fault.ts';
 import type { DecisionEnv } from '../decisions/kinds.ts';
 import { branchTaken } from '../tasks/branches.ts';
 import { remoteGitEnv } from '../github/access.ts';
@@ -496,6 +497,9 @@ export async function pushCommit(request: PushRequest): Promise<PushOutcome> {
   const own = tip !== null && pushedBefore(request.db, request.repoId, branch, tip);
   const id = ulid(request.now.getTime());
   record(request.db, { id, repoId: request.repoId, branch, commit, created, now: request.now });
+  // The intent is committed and git has not been asked to send anything: a stop here is row 4 of
+  // the recovery table, settled by what the branch holds at the next start.
+  faultPoint('K04');
 
   const direct = await push({ ...request, branch, commit, lease: null });
   if (direct.ok) {
@@ -664,6 +668,9 @@ export async function pushFastForward(request: FastForwardRequest): Promise<Fast
 
   const id = ulid(request.now.getTime());
   record(request.db, { id, repoId: request.repoId, branch, commit, created: false, now: request.now });
+  // The push of a merge result, stopped between its intent and the send: the same row, from the
+  // other half of what it covers.
+  faultPoint('K04b');
   const pushed = await push({ ...request, branch, commit, lease: null });
   if (!pushed.ok) {
     // Only an answer is a failure. A push nobody answered stays an intent: it counts toward

@@ -10,6 +10,7 @@ import type { Server } from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
 import { refusedError, serviceError, toNovaError } from '../core/errors.ts';
 import { BUILT_IN_DECISION_KINDS, createDecisionKinds, type DecisionKind } from '../decisions/kinds.ts';
+import { expireOpenChallenges } from '../decisions/challenge.ts';
 import { decisionHandlers, decisionListHandlers } from '../decisions/ops.ts';
 import { GitHubAccounts } from '../github/accounts.ts';
 import { sweepAccess } from '../registry/access.ts';
@@ -149,6 +150,11 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       log.write({ level: 'warn', event: 'run.interrupted', run, cause: 'the service stopped during the run' });
     }
     for (const task of recovered.queued) log.write({ level: 'info', event: 'run.queued', task });
+
+    // A challenge an earlier process issued is not usable here: what the owner was shown belongs
+    // to the service that showed it, and the decision it would have committed never did.
+    const expired = expireOpenChallenges(db, readNow());
+    if (expired > 0) log.write({ level: 'info', event: 'decision.challenges_expired', challenges: expired });
 
     const info: ServiceInfo = {
       version: options.version,

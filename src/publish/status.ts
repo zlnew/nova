@@ -27,6 +27,7 @@
  * claim it (FR-609.3).
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { faultPoint } from '../core/fault.ts';
 import type { TrustLevel } from '../github/protection.ts';
 import { VERIFY_CONTEXT } from '../github/protection.ts';
 import { ulid } from '../store/id.ts';
@@ -233,6 +234,9 @@ async function decideAndPost(request: StatusRequest): Promise<StatusResult> {
       return { kind: 'posted', state: word.state, description };
     }
   }
+  // The row that says what this head should carry is committed and nothing has been sent: a stop
+  // here is row 5 of the recovery table, which re-posts the last status per context.
+  faultPoint('K05');
   const posted = await request.api.postStatus(request.sha, { state: word.state, context, description });
   if (!posted.ok) {
     // Nothing answered, so the write may have landed: GitHub holds the status and the answer was

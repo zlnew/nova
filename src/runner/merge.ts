@@ -24,6 +24,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { refetchClone, refetchCloneHere } from './clone.ts';
+import { faultPoint } from '../core/fault.ts';
 import { GIT_HARDENED_ARGS, GIT_TIMEOUT_MS, gitCause, localGitEnv, runGit } from './git.ts';
 import { removeTree } from './cleanup.ts';
 import type { CommandResult } from '../process/command.ts';
@@ -93,6 +94,9 @@ export async function checkoutAndMerge(options: CheckoutOptions): Promise<Checko
 
   const created = await step(options, options.clone, ['worktree', 'add', '--detach', '--quiet', options.worktree, options.head]);
   if (created !== null) return { outcome: null, failure: `the checkout could not be made: ${created}` };
+  // The checkout exists and nothing has cleaned it up: a stop here leaves the folder row 2 of the
+  // recovery table removes at the next start.
+  faultPoint('K02');
 
   const ancestor = await runGit(['merge-base', '--is-ancestor', options.targetTip, options.head], {
     cwd: options.worktree,

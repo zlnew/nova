@@ -25,6 +25,7 @@ import { approvedConfig } from '../config/approved.ts';
 import type { MergeMethod, Merger } from '../config/model.ts';
 import { matchRule } from '../config/rules.ts';
 import { appendEvent } from '../core/events.ts';
+import { faultPoint } from '../core/fault.ts';
 import type { DecisionEnv } from '../decisions/kinds.ts';
 import { githubPaused } from '../github/access.ts';
 import { firstLine } from '../process/command.ts';
@@ -754,9 +755,14 @@ async function mergeReady(
   if (!calling) {
     return { number: row.number, target, kind: 'waiting', cause: 'another step took the entry', sha: null };
   }
+  // The intent is committed and GitHub has not been asked: a stop here is row 3 of the recovery
+  // table with nothing merged.
+  faultPoint('K03');
 
   const answer = await api.api.mergePull(row.number, { sha: verified, merge_method: method });
   if (answer.ok && !answer.notModified) {
+    // The merge landed and this process never recorded it: the same row, with the merge made.
+    faultPoint('K03b');
     deps.log?.write({ level: 'info', event: 'merge.merged', target, number: row.number, sha: answer.body.sha });
     return mergedEntry(deps, row, answer.body.sha, method, now);
   }

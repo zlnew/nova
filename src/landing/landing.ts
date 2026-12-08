@@ -32,6 +32,7 @@
 import { existsSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { appendEvent } from '../core/events.ts';
+import { faultPoint } from '../core/fault.ts';
 import { bareClonePath } from '../runner/paths.ts';
 import { currencyOf, latestDoneRun, runIsPassing } from '../runner/current.ts';
 import type { RunRow } from '../runner/queue.ts';
@@ -336,6 +337,10 @@ interface LandingPlan {
 /** Writes the landing, the merged row, the completed task and the direct push, once. */
 function writeLanding(deps: PublishDeps, plan: LandingPlan, now: Date): LandingOutcome {
   const { pr, task, verdict } = plan;
+  // The merge is read from GitHub and the trees are compared; nothing is written yet: a stop
+  // here is row 10 of the recovery table, and the read that recognises the landing again is the
+  // one that completes the task, once.
+  faultPoint('K10');
   const subject = subjectOf(plan.repo, pr);
   const written = withTx(deps.db, (tx) => {
     const row = tx

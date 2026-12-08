@@ -15,6 +15,7 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rm
 import { dirname, join } from 'node:path';
 import { sha256Hex } from '../core/canonical.ts';
 import { internalError } from '../core/errors.ts';
+import { faultPoint } from '../core/fault.ts';
 
 const DIGEST = /^[0-9a-f]{64}$/;
 
@@ -82,6 +83,9 @@ export function createBlobStore(root: string): BlobStore {
         }
         // The rename is what makes the name exist: before it, only a temporary file does.
         renameSync(temporary, target);
+        // The bytes are filed under their name and no row names them yet: a stop here is row 11
+        // of the recovery table, which leaves the file for the owner to see and redoes the work.
+        faultPoint('K11');
       } catch (error) {
         rmSync(temporary, { force: true });
         throw error;

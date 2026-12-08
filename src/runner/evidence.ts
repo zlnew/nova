@@ -30,6 +30,7 @@
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedVersion } from '../config/approved.ts';
+import { faultPoint } from '../core/fault.ts';
 import { criteriaFor, linkTests, testsJson, testIdsOf, type ScopedCriterion } from '../reports/index.ts';
 import type { BlobStore } from '../store/blobs.ts';
 import { withTx } from '../store/db.ts';
@@ -588,6 +589,11 @@ function settle(db: DatabaseSync, input: FinishInput): FinishResult {
       input.now.toISOString(),
     );
   }
+
+  // The evidence rows are written and the outcome is not: a stop here is row 9 of the recovery
+  // table. Nothing of it is kept — the rows and the outcome are one transaction — so the run is
+  // settled again from a full state rather than from half of one.
+  faultPoint('K09');
 
   db.prepare("UPDATE runs SET state = 'done', outcome = ? WHERE id = ?").run(outcome.word, run.id);
   db.prepare('UPDATE managed_prs SET state = ?, content_head = ? WHERE id = ?').run(outcome.word, content, pr.id);

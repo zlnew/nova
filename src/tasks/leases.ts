@@ -29,6 +29,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
 import { conflictError, internalError, refusedError } from '../core/errors.ts';
 import type { DecisionEnv } from '../decisions/kinds.ts';
+import { faultPoint } from '../core/fault.ts';
 import { withTx } from '../store/db.ts';
 import { ulid } from '../store/id.ts';
 import { contextPackage, storePackage, type ContextPackage } from './package.ts';
@@ -224,7 +225,7 @@ export function claimTask(db: DatabaseSync, input: ClaimInput): Claimed {
   const label = agentLabelOf(input.agent, input.fallback_agent);
   const actor = `agent:${label}`;
 
-  return withTx(db, (tx) => {
+  const claimed = withTx(db, (tx) => {
     const task = loadTask(tx, input.key);
     assertClaimable(task);
     const leaseId = newLeaseId();
@@ -262,6 +263,12 @@ export function claimTask(db: DatabaseSync, input: ClaimInput): Claimed {
       package: contextPackage(tx, input.env, outcome.task, { lease_id: leaseId, expires_at: expires }, now),
     };
   });
+
+  // The lease is live and holds the task, and nothing has used it yet: a stop here is row 7 of
+  // the recovery table, which returns the task to where the claim took it from once the lease
+  // has run out.
+  faultPoint('K07');
+  return claimed;
 }
 
 /** The package of a task the caller holds, renewed by the call. */
