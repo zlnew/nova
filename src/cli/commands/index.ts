@@ -7,6 +7,7 @@
  */
 import { configModule } from './config.ts';
 import { auditModule } from './audit.ts';
+import { coverageModule } from './coverage.ts';
 import { decisionsModule } from './decisions.ts';
 import { initModule } from './init.ts';
 import { mcpModule } from './mcp.ts';
@@ -15,6 +16,7 @@ import { prModule } from './pr.ts';
 import { projectModule } from './project.ts';
 import { repoModule } from './repo.ts';
 import { restoreModule } from './restore.ts';
+import { reportModule } from './report.ts';
 import { serveModule } from './serve.ts';
 import { specModule } from './spec.ts';
 import { statusModule } from './status.ts';
@@ -41,6 +43,8 @@ export const COMMAND_MODULES: readonly CommandModule[] = [
   taskModule,
   outsideModule,
   prModule,
+  reportModule,
+  coverageModule,
   waiverModule,
   restoreModule,
   auditModule,
