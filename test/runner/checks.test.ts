@@ -658,3 +658,45 @@ test('a short declared value inside a longer one does not stretch the cut tail p
     f.dispose();
   }
 });
+
+/** One check run straight, without a repository: what it keeps of its own output. */
+function straight(f: Fixture, command: string, setup: string | null = null): Promise<CheckEvidence> {
+  return runCheck({
+    check: check('unit', command, setup === null ? {} : { setup }),
+    worktree: f.root,
+    outDir: f.root,
+    reportPath: join(f.root, 'report.xml'),
+    env: { PATH: process.env['PATH'] },
+    secrets: [],
+    graceMs: 100,
+    limits: DEFAULT_LIMITS,
+    blobs: f.blobs,
+    now: Date.now,
+  });
+}
+
+test('FR-403.1 the log keeps what a check wrote just before it exited, with many checks at once', async () => {
+  const f = fixture();
+  try {
+    const results = await Promise.all(Array.from({ length: 60 }, () => straight(f, 'echo from-run', 'echo from-setup')));
+    const short = results
+      .map((entry) => artifactOf(f, entry, 'log'))
+      .filter((log) => !log.includes('from-setup') || !log.includes('from-run'));
+    assert.equal(short.length, 0, `${String(short.length)} of 60 logs lost output`);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('FR-403.1 a process that left the group and holds the output does not hold the check open', async () => {
+  const f = fixture();
+  try {
+    const started = Date.now();
+    const evidence = await straight(f, 'setsid sleep 20 & echo from-run');
+    assert.equal(evidence.result, 'PASS');
+    assert.ok(artifactOf(f, evidence, 'log').includes('from-run'));
+    assert.ok(Date.now() - started < 10_000, 'the check ended without waiting for the process that left');
+  } finally {
+    f.dispose();
+  }
+});

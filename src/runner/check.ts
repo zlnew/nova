@@ -37,6 +37,9 @@ export const DEFAULT_OUTPUT_BYTES = 1024 * 1024;
 /** The largest report file a run will read and store as evidence. */
 export const DEFAULT_REPORT_BYTES = 8 * 1024 * 1024;
 
+/** How long an exited command's pipes are read before they are dropped. */
+const DRAIN_MS = 2_000;
+
 /** How much a run keeps of a check: its output, and the report it wrote. */
 export interface CheckLimits {
   readonly outputBytes: number;
@@ -104,6 +107,7 @@ function runStep(command: string, input: CheckInput, deadline: number, log: Outp
     let timer: NodeJS.Timeout | null = null;
     let killTimer: NodeJS.Timeout | null = null;
     let fallback: NodeJS.Timeout | null = null;
+    let drain: NodeJS.Timeout | null = null;
 
     const child = spawn('bash', ['-c', command], {
       cwd: input.worktree,
@@ -147,6 +151,7 @@ function runStep(command: string, input: CheckInput, deadline: number, log: Outp
       if (timer !== null) clearTimeout(timer);
       if (killTimer !== null) clearTimeout(killTimer);
       if (fallback !== null) clearTimeout(fallback);
+      if (drain !== null) clearTimeout(drain);
       input.signal?.removeEventListener('abort', onAbort);
       // Nothing the check started in its group survives it, and nothing it left behind keeps a
       // pipe open. A process that left the group is not reached; the run's folder reports it.
@@ -172,7 +177,15 @@ function runStep(command: string, input: CheckInput, deadline: number, log: Outp
     child.stdout?.on('data', (chunk: Buffer) => log.push(chunk));
     child.stderr?.on('data', (chunk: Buffer) => log.push(chunk));
     child.once('error', (error: Error) => finish({ kind: 'cannot-start', cause: error.message }));
-    child.once('exit', (code) => finish({ kind: 'exit', code }));
+    // The command has exited, but what it wrote last may still be in the pipes. Ending the rest
+    // of its group lets them close; one that left the group is waited on only this long.
+    child.once('exit', (code) => {
+      if (timer !== null) clearTimeout(timer);
+      killGroup('SIGKILL');
+      const ended = (): void => finish({ kind: 'exit', code });
+      drain = setTimeout(ended, DRAIN_MS);
+      child.once('close', ended);
+    });
 
     timer = setTimeout(() => stopFor('timeout'), remaining);
     if (input.signal?.aborted === true) onAbort();
