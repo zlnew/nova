@@ -6,6 +6,7 @@
  * stdout for its whole life.
  */
 import { usageError } from '../../core/errors.ts';
+import { notifySendNotifier } from '../../notify/send.ts';
 import { DEFAULT_SETTINGS } from '../../service/settings.ts';
 import { runService } from '../../service/server.ts';
 import type { CommandModule } from '../types.ts';
@@ -53,6 +54,7 @@ export const serveModule: CommandModule = {
           env: context.env,
           version: VERSION,
           ui: { port: uiPort },
+          notifier: notifySendNotifier({ env: context.env }),
           settings: {
             ui_port: uiPort,
             parallel: context.args.int('parallel') ?? DEFAULT_SETTINGS.parallel,
