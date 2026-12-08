@@ -100,6 +100,26 @@ function ruleTargets(config: Config | undefined, heads: ReadonlyMap<string, stri
 }
 
 /**
+ * True when a repository has a branch the watch could compare: a live task, an open pull request,
+ * or an approved rule that names a target.
+ *
+ * A repository with none of them has nothing to walk, so the cycle that still asks its remote
+ * spends a round trip on every idle minute of every repository the owner ever registered. The
+ * cheap read here is what keeps an idle machine from paying for a repository nobody works in.
+ */
+export function hasLiveBranches(db: DatabaseSync, repoId: string, config: Config | undefined): boolean {
+  if (config !== undefined && config.rules.some((rule) => rule.target.length > 0)) return true;
+  const task = db
+    .prepare(`SELECT 1 AS found FROM tasks WHERE repo_id = ? AND state NOT IN ${LIVE_TASK_STATES} LIMIT 1`)
+    .get(repoId);
+  if (task !== undefined) return true;
+  const pull = db
+    .prepare("SELECT 1 AS found FROM managed_prs WHERE repo_id = ? AND state NOT IN ('closed', 'merged') LIMIT 1")
+    .get(repoId);
+  return pull !== undefined;
+}
+
+/**
  * Every branch this repository is watched at, each with the tip it is compared from.
  *
  * A branch that appears twice is one entry: a task's create-time tip wins, because that is the
