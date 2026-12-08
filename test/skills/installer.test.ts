@@ -268,3 +268,60 @@ test('a file where a skills directory belongs is refused with the path and the n
     home.dispose();
   }
 });
+
+test('an install follows a home whose config and skill directories are links', () => {
+  const home = scratchHome();
+  try {
+    const dotfiles = join(home.root, 'dotfiles');
+    const link = (target: string, at: string): void => {
+      mkdirSync(join(dotfiles, target), { recursive: true });
+      mkdirSync(join(at, '..'), { recursive: true });
+      symlinkSync(join(dotfiles, target), at);
+    };
+    link('claude', join(home.home, '.claude'));
+    link('pi-skills', join(home.home, '.pi', 'agent', 'skills'));
+    link('agent-skills', join(home.canonical, '..'));
+    const install = () => installSkill({ root: resolveSkillRoot(home.env), agent: undefined, version: VERSION, now: NOW });
+
+    assert.deepEqual(install().targets.map((target) => target.state), ['linked', 'linked']);
+    assert.ok(existsSync(join(dotfiles, 'claude', 'skills', 'nova', 'SKILL.md')), 'written through the linked config');
+    assert.ok(existsSync(join(dotfiles, 'pi-skills', 'nova', 'SKILL.md')), 'written through the linked skills directory');
+    assert.equal(install().changed, false, 'a second run changes nothing');
+  } finally {
+    home.dispose();
+  }
+});
+
+test('a harness skills directory that links to the shared one keeps the single copy', () => {
+  const home = scratchHome();
+  try {
+    const shared = join(home.canonical, '..');
+    mkdirSync(shared, { recursive: true });
+    mkdirSync(join(home.home, '.claude'), { recursive: true });
+    symlinkSync(shared, join(home.home, '.claude', 'skills'));
+    const install = (version: string) => installSkill({ root: resolveSkillRoot(home.env), agent: 'claude', version, now: NOW });
+
+    install(VERSION);
+    assert.equal(install(VERSION).changed, false);
+    install(`${VERSION}-next`);
+    assert.ok(!lstatSync(home.canonical).isSymbolicLink(), 'the copy never became a link to itself');
+    assert.ok(readFileSync(join(home.canonical, 'SKILL.md'), 'utf8').length > 0);
+  } finally {
+    home.dispose();
+  }
+});
+
+test('a dangling link where a skills directory belongs is refused', () => {
+  const home = scratchHome();
+  try {
+    mkdirSync(join(home.home, '.claude'), { recursive: true });
+    const skills = join(home.home, '.claude', 'skills');
+    symlinkSync(join(home.root, 'gone'), skills);
+    assert.throws(
+      () => installSkill({ root: resolveSkillRoot(home.env), agent: 'claude', version: VERSION, now: NOW }),
+      (error: unknown) => isRefused(error) && (error as Error).message.includes(skills),
+    );
+  } finally {
+    home.dispose();
+  }
+});

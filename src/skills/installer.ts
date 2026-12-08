@@ -23,6 +23,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -193,11 +194,24 @@ function cannotCreate(subject: string, fallback: string, error: unknown): Error 
   );
 }
 
-/** Creates a directory chain, refusing rather than throwing a raw filesystem error. */
+/** True when `path` is a directory, or a link that leads to one. */
+function leadsToDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Creates a directory chain, refusing rather than throwing a raw filesystem error.
+ *
+ * A link to a directory is a directory here: a home that keeps its config in a dotfiles checkout
+ * is written through. Only the paths Nova owns must not be links.
+ */
 function makeDirectory(dir: string, subject: string): void {
   if (lstatOrNull(dir) !== null) {
-    const stats = lstatOrNull(dir) as Stats;
-    if (!stats.isDirectory()) throw cannotCreate(subject, dir, { path: dir });
+    if (!leadsToDirectory(dir)) throw cannotCreate(subject, dir, { path: dir });
     return;
   }
   const parent = dirname(dir);
