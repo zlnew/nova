@@ -28,12 +28,15 @@ const PLAIN_WORD = /^[A-Za-z0-9_@:,./=+-]+$/;
 /**
  * Quotes one word for `ExecStart=` and `Environment=`.
  *
- * `%` becomes `%%` because systemd expands specifiers even inside quotes, and a quoted word
- * escapes `\` and `"`. A word of plain characters stays as it is, so a unit for a normal
- * home keeps the shape operations documents.
+ * `%` becomes `%%` because systemd expands specifiers even inside quotes, `$` becomes `$$`
+ * because it expands variables there too, and a quoted word escapes `\` and `"`. A word of
+ * plain characters stays as it is, so a unit for a normal home keeps the shape operations
+ * documents.
  */
 export function quoteUnitWord(word: string): string {
-  const escaped = word.replaceAll('%', '%%');
+  // Both replacements double a character, and a doubled dollar sign is a function replacement:
+  // as a replacement string, "$$" means one literal dollar sign.
+  const escaped = word.replaceAll('%', '%%').replaceAll('$', () => '$$');
   if (PLAIN_WORD.test(escaped)) return escaped;
   return `"${escaped.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
 }
