@@ -526,6 +526,55 @@ test('the shipped guide tells agents not to push or merge and names only command
   assert.match(guide, /nova skill install --agent pi/);
 });
 
+test('every command a message tells the owner to run is a command that exists', () => {
+  const modules = new Map(COMMAND_MODULES.map((module) => [module.name, module]));
+  const sources = walk(join(PACKAGE_ROOT, 'src')).filter((file) => file.endsWith('.ts'));
+
+  // A reference is a quoted `nova <word>`, or `nova <word> <word>`. The word after a command
+  // whose module has one verb is a positional, so only a second word of a multi-verb command is
+  // a verb to check.
+  const reference = /["'`]nova ([a-z][a-z0-9-]*)(?: ([a-z][a-z0-9-]*))?/g;
+  const missing: string[] = [];
+  let checked = 0;
+  for (const file of sources) {
+    for (const match of readFileSync(file, 'utf8').matchAll(reference)) {
+      const module = modules.get(match[1] as string);
+      if (module === undefined) continue;
+      const verb = match[2];
+      if (verb === undefined) continue;
+      if (module.verbs.some((candidate) => candidate.verb === null)) continue;
+      checked += 1;
+      if (!module.verbs.some((candidate) => candidate.verb === verb)) {
+        missing.push(`${relative(PACKAGE_ROOT, file)}: nova ${match[1]} ${verb}`);
+      }
+    }
+  }
+  assert.deepEqual(missing, [], 'a message can point at a command that does not exist');
+  assert.ok(checked >= 100, `the scan found ${checked} command references to check`);
+});
+
+test('every argument the contract marks optional may be left out', async () => {
+  const packedHere = await installed();
+  const home = join(packedHere.box, 'optional-home');
+  mkdirSync(home, { recursive: true });
+  const env = isolatedEnv(home, { NOVA_HOME: join(packedHere.box, 'no-service') });
+
+  const optional = [
+    ['repo', 'show'],
+    ['spec', 'list'],
+    ['spec', 'diff'],
+    ['workspace', 'remove'],
+  ];
+  for (const argv of optional) {
+    const ran = await runAsync(packedHere.executable, [...argv, '--json'], { cwd: packedHere.empty, env, timeout: 60_000 });
+    assert.notEqual(ran.code, 2, `${argv.join(' ')} must accept the argument being left out:\n${ran.stderr}`);
+    assert.equal(ran.code, 5, `${argv.join(' ')} then needs the service, as every client does`);
+    const envelope = JSON.parse(ran.stderr) as { ok: boolean; error: { code: string } };
+    assert.equal(envelope.ok, false);
+    assert.equal(envelope.error.code, 'SERVICE');
+  }
+});
+
 test('FR-703.1 every command answers with one JSON envelope and a documented exit code', async () => {
   const packedHere = await installed();
   const home = join(packedHere.box, 'sweep-home');
