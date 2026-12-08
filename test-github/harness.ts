@@ -2,13 +2,18 @@
  * The shared machinery of the real-GitHub suite: what it refuses, what it may touch, and the
  * one place a token is read.
  *
- * Everything here runs against the repository named by `NOVA_GH_REPO` and nothing else. The
+ * Everything here runs against the repository named by `NOVA_GH_REPO` and nowhere else. The
  * rules an owner reads before approving a run are enforced by this module rather than written
  * down beside it: a repository that is not public, whose name does not make its throwaway
  * purpose plain, or that is neither empty nor marked as this suite's throwaway is refused
  * before any call that writes; every branch, pull request, status and protection rule the
  * suite makes is named with a prefix of its own; and every one of them is restored or removed
  * when the file finishes, whether the tests passed or failed.
+ *
+ * The API is `https://api.github.com` and nothing else. A run may be pointed at a stand-in on
+ * this machine only by a test, only with a fixture token that no `gh` login could have issued,
+ * and only when the build is the one that cannot reach GitHub at all: that is how the suite's
+ * own wire is proved without a single call leaving the loopback interface.
  *
  * A token is read through the same shim the product uses, from the `gh` login of the account
  * named for the run, is held only in memory, and never appears in a message: failures carry
@@ -36,7 +41,7 @@ export const BRANCH_PREFIX = 'nova-ghs-';
 /** The longest one call may take before it is reported as unanswered. */
 export const REQUEST_TIMEOUT_MS = 20_000;
 
-/** The API a run talks to unless the environment names another one. */
+/** The one API a run may reach: the public one. */
 export const DEFAULT_API = 'https://api.github.com';
 
 /** The names a repository's own name may carry to make its throwaway purpose plain. */
@@ -53,6 +58,9 @@ const CREDENTIALS: readonly RegExp[] = [
   /\bgh[pousr]_[A-Za-z0-9]{16,}\b/g,
   /\bgithub_pat_[A-Za-z0-9_]{16,}\b/g,
 ];
+
+/** The hosts a stand-in may answer on: this machine and nothing else. */
+const LOOPBACK = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
 
 /**
  * Why the suite will not run, as a rule the owner can check.
@@ -81,7 +89,14 @@ export interface SuiteConfig {
   readonly otherAccount: string | null;
   /** The SSH command a clone of the repository would use, when the owner names one. */
   readonly sshCommand: string | null;
+  /** The API base: the public one, or a stand-in a test named on this machine. */
   readonly base: string;
+  /** Where the clone fetches from: the repository's own URL, or a stand-in's. */
+  readonly gitRemote: string;
+  /** True only for a run against a stand-in on this machine, with a fixture token. */
+  readonly loopback: boolean;
+  /** The fixture token a loopback run uses, and null for a run against GitHub. */
+  readonly token: string | null;
 }
 
 /** True when the name makes a throwaway purpose plain. */
@@ -106,7 +121,9 @@ export type RepoJudgement =
  *
  * The three rules are asked in the order that refuses soonest: a private repository is refused
  * before anything about its contents is read, because the contents of a repository that is not
- * public are not this suite's to look at.
+ * public are not this suite's to look at. A repository counts as empty only when GitHub says it
+ * holds nothing *and* names no default branch: a repository with commits has a branch whether
+ * or not its size has caught up.
  */
 export function judgeRepo(body: unknown): RepoJudgement {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
@@ -125,7 +142,9 @@ export function judgeRepo(body: unknown): RepoJudgement {
   if (!named.ok) return { ok: false, rule: 'name', detail: named.detail };
 
   const size = typeof fields['size'] === 'number' ? fields['size'] : -1;
-  if (size === 0) return { ok: true };
+  const defaultBranch = typeof fields['default_branch'] === 'string' ? fields['default_branch'] : '';
+  if (size === 0 && defaultBranch === '') return { ok: true };
+
   const description = typeof fields['description'] === 'string' ? fields['description'] : '';
   if (description.includes(SUITE_MARK)) return { ok: true };
   return {
@@ -134,18 +153,12 @@ export function judgeRepo(body: unknown): RepoJudgement {
     detail:
       size < 0
         ? 'the repository answer did not say how large it is, so it cannot be shown to be empty'
-        : `the repository holds content (size ${String(size)}) and its description does not carry ${JSON.stringify(SUITE_MARK)}`,
+        : `the repository holds content (size ${String(size)}, default branch ${JSON.stringify(defaultBranch)}) and its description does not carry ${JSON.stringify(SUITE_MARK)}`,
   };
 }
 
 /** The configuration one run was given, and the first rule it breaks. */
 export function suiteConfig(env: NodeJS.ProcessEnv): SuiteConfig {
-  if (env['NOVA_TEST'] === '1') {
-    throw new SuiteRefusal(
-      'env',
-      'NOVA_TEST=1 makes the product refuse every GitHub call, and this suite exists to make them; unset it before running',
-    );
-  }
   const given = (env['NOVA_GH_REPO'] ?? '').trim();
   if (given === '') {
     throw new SuiteRefusal(
@@ -167,10 +180,87 @@ export function suiteConfig(env: NodeJS.ProcessEnv): SuiteConfig {
     );
   }
 
-  const account = optional(env['NOVA_GH_ACCOUNT'], 'NOVA_GH_ACCOUNT');
-  const otherAccount = optional(env['NOVA_GH_ACCOUNT_B'], 'NOVA_GH_ACCOUNT_B');
+  const account = login(env['NOVA_GH_ACCOUNT'], 'NOVA_GH_ACCOUNT');
+  const otherAccount = login(env['NOVA_GH_ACCOUNT_B'], 'NOVA_GH_ACCOUNT_B');
   const sshCommand = text(env['NOVA_GH_SSH_COMMAND']);
-  return { owner, name, account, otherAccount, sshCommand, base: text(env['NOVA_GH_API']) ?? DEFAULT_API };
+  const loopback = env['NOVA_GH_LOOPBACK'] === '1';
+
+  if (!loopback) {
+    // A run against GitHub: the public API, a token from `gh`, and no way to send either
+    // anywhere else. A test build is refused, because it never calls GitHub at all.
+    if (env['NOVA_TEST'] === '1') {
+      throw new SuiteRefusal(
+        'env',
+        'NOVA_TEST=1 makes the product refuse every GitHub call, and this suite exists to make them; unset it before running',
+      );
+    }
+    for (const key of ['NOVA_GH_API', 'NOVA_GITHUB_API', 'NOVA_GH_TOKEN', 'NOVA_GH_GIT_REMOTE']) {
+      if (text(env[key]) !== null) {
+        throw new SuiteRefusal(
+          'env',
+          `${key} is only honoured by a stand-in run on this machine (NOVA_GH_LOOPBACK=1 with a fixture token); a run against GitHub always uses ${DEFAULT_API} and the gh login`,
+        );
+      }
+    }
+    return {
+      owner,
+      name,
+      account,
+      otherAccount,
+      sshCommand,
+      base: DEFAULT_API,
+      gitRemote: `https://github.com/${owner}/${name}.git`,
+      loopback: false,
+      token: null,
+    };
+  }
+
+  // A stand-in run: only a test build may use it, it must be on this machine, and its token
+  // must be one no `gh` login could have issued.
+  if (env['NOVA_TEST'] !== '1') {
+    throw new SuiteRefusal('env', 'a stand-in run is a test build: NOVA_GH_LOOPBACK=1 also needs NOVA_TEST=1');
+  }
+  const base = text(env['NOVA_GH_API']);
+  if (base === null) throw new SuiteRefusal('env', 'a stand-in run needs NOVA_GH_API naming the local server');
+  const host = hostOf(base);
+  if (host === null || !LOOPBACK.has(host)) {
+    throw new SuiteRefusal('env', `a stand-in run must answer on this machine, and ${JSON.stringify(base)} does not`);
+  }
+  const productApi = text(env['NOVA_GITHUB_API']);
+  if (productApi === null || normalised(productApi) !== normalised(base)) {
+    throw new SuiteRefusal('env', 'a stand-in run needs NOVA_GITHUB_API to name the same local server as NOVA_GH_API');
+  }
+  const token = text(env['NOVA_GH_TOKEN']);
+  if (token === null) throw new SuiteRefusal('env', 'a stand-in run needs NOVA_GH_TOKEN holding a fixture token, never one `gh` issued');
+  if (CREDENTIALS.some((pattern) => new RegExp(pattern.source).test(token))) {
+    throw new SuiteRefusal('env', 'a stand-in run takes a fixture token; a token shaped like a gh credential is refused');
+  }
+  const gitRemote = text(env['NOVA_GH_GIT_REMOTE']);
+  if (gitRemote === null) throw new SuiteRefusal('env', 'a stand-in run needs NOVA_GH_GIT_REMOTE naming the clone it fetches from');
+  if (/github\.com/i.test(gitRemote)) {
+    throw new SuiteRefusal('env', 'a stand-in run never fetches from github.com: NOVA_GH_GIT_REMOTE must name a local repository');
+  }
+  return {
+    owner,
+    name,
+    account: account ?? 'fixture-owner',
+    otherAccount: otherAccount ?? 'fixture-other',
+    sshCommand,
+    base: base.replace(/\/+$/, ''),
+    gitRemote,
+    loopback: true,
+    token,
+  };
+}
+
+/** One optional environment value, refused when it is set to something a login cannot be. */
+function login(value: string | undefined, key: string): string | null {
+  const trimmed = text(value);
+  if (trimmed === null) return null;
+  if (!LOGIN.test(trimmed)) {
+    throw new SuiteRefusal('env', `${key} must be a GitHub login, and ${JSON.stringify(trimmed)} is not`);
+  }
+  return trimmed;
 }
 
 /** One optional value, trimmed, or null when the environment is silent about it. */
@@ -179,14 +269,18 @@ function text(value: string | undefined): string | null {
   return trimmed === '' ? null : trimmed;
 }
 
-/** One environment value, refused when it is set to something a login cannot be. */
-function optional(value: string | undefined, key: string): string | null {
-  const trimmed = (value ?? '').trim();
-  if (trimmed === '') return null;
-  if (!LOGIN.test(trimmed)) {
-    throw new SuiteRefusal('env', `${key} must be a GitHub login, and ${JSON.stringify(trimmed)} is not`);
+/** The host of a URL, or null when it is not one. */
+function hostOf(value: string): string | null {
+  try {
+    return new URL(value).hostname;
+  } catch {
+    return null;
   }
-  return trimmed;
+}
+
+/** A URL without its trailing slashes, for comparing two names of one server. */
+function normalised(value: string): string {
+  return value.trim().replace(/\/+$/, '');
 }
 
 /** The text with anything credential-shaped in it replaced, so a message is safe to print. */
@@ -308,6 +402,23 @@ export class Cleanup {
   }
 }
 
+/**
+ * A refusal that answered "it is not there" is only that when the thing really is not there.
+ *
+ * A 404 for a URL that no resource lives at would otherwise hide a wrong call behind a passing
+ * clean-up: the delete is asked about the resource it meant, and a resource still there is a
+ * failure with the status that claimed otherwise.
+ */
+export async function goneOrThrow(input: {
+  readonly what: string;
+  readonly status: number;
+  readonly stillThere: () => Promise<boolean>;
+}): Promise<void> {
+  if (await input.stillThere()) {
+    throw new Error(`${input.what} answered ${String(input.status)} and it is still there`);
+  }
+}
+
 /** What one file works with: the repository, the client, the clone it reads trees from. */
 export interface Suite {
   readonly config: SuiteConfig;
@@ -327,13 +438,19 @@ export interface Suite {
   /** The branch GitHub calls the default one, which this suite never deletes. */
   readonly defaultBranch: string;
   /** The commit every branch this suite makes starts from. */
+  readonly seed: string;
+  /** A call below `/repos/{owner}/{name}`, which is where everything this suite does lives. */
   request(method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<ApiAnswer>;
+  /** A call outside the repository prefix: only the rate-limit read is one. */
+  requestRoot(method: 'GET', path: string): Promise<ApiAnswer>;
   /** Brings every head of the repository into the clone, so a commit GitHub names can be read. */
   refetch(): Promise<void>;
   /** The commit one branch holds, or null when the branch is absent. */
   refOf(branch: string): Promise<string | null>;
   /** Creates one branch of this suite's own, from the seed commit, and registers its removal. */
   createBranch(label: string): Promise<string>;
+  /** Makes a branch of this suite's own at a commit, so a commit it just wrote can be read. */
+  createRef(label: string, sha: string): Promise<string>;
   /** Adds one commit on top of a branch of this suite's own. */
   commit(branch: string, files: Record<string, string>, message: string): Promise<string>;
   /** A branch of this suite's own, holding one commit on top of the seed. */
@@ -360,6 +477,11 @@ export function requireOwnBranch(branch: string): void {
   }
 }
 
+/** The prefix every repository-scoped call of this suite carries. */
+export function repoPrefix(run: { readonly owner: string; readonly name: string }): string {
+  return `/repos/${encodeURIComponent(run.owner)}/${encodeURIComponent(run.name)}`;
+}
+
 /** The git one read runs with: no prompt, no terminal, and a limit on every call. */
 function gitDeps(env: NodeJS.ProcessEnv): PollGitDeps {
   return { env: { ...env, GIT_TERMINAL_PROMPT: '0' }, timeoutMs: 120_000 };
@@ -367,11 +489,6 @@ function gitDeps(env: NodeJS.ProcessEnv): PollGitDeps {
 
 /** Runs one git command, and reports a failure as a cause rather than an exit code. */
 export async function gitCommand(args: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<void> {
-  return git(args, env);
-}
-
-/** Runs one git command, and reports a failure as a cause rather than an exit code. */
-async function git(args: readonly string[], env: NodeJS.ProcessEnv): Promise<void> {
   const result = await runCommand('git', args, { env: { ...env, GIT_TERMINAL_PROMPT: '0' }, timeoutMs: 120_000 });
   if (result.failure !== null) throw new Error(`git could not run: ${result.failure}`);
   if (result.code !== 0) {
@@ -406,7 +523,7 @@ function numberIn(body: unknown, field: string, what: string): number | null {
   return typeof value === 'number' && Number.isInteger(value) ? value : null;
 }
 
-/** One run of the suite: the checks above, and the calls the files make through them. */
+/** One run of the suite: the checks above, and the calls the checks make through them. */
 class Run implements Suite {
   readonly config: SuiteConfig;
   readonly owner: string;
@@ -421,11 +538,11 @@ class Run implements Suite {
   readonly env: NodeJS.ProcessEnv;
   readonly git: PollRepoGit;
   readonly reader: BranchReader;
-  readonly defaultBranch: string;
   readonly #root: string;
   readonly #runId: string;
-  #seed: string | null = null;
   readonly #pulls = new Set<number>();
+  #default: string;
+  #seed: string | null = null;
 
   constructor(input: {
     readonly config: SuiteConfig;
@@ -454,9 +571,13 @@ class Run implements Suite {
     this.env = input.env;
     this.git = input.git;
     this.reader = input.reader;
-    this.defaultBranch = input.defaultBranch;
     this.#root = input.root;
+    this.#default = input.defaultBranch;
     this.#runId = randomBytes(3).toString('hex');
+  }
+
+  get defaultBranch(): string {
+    return this.#default;
   }
 
   get seed(): string {
@@ -464,17 +585,26 @@ class Run implements Suite {
     return this.#seed;
   }
 
+  /** The token is asked for on every call, from the login the run named. */
+  async #target(): Promise<ApiTarget> {
+    if (this.config.loopback) return { base: this.api, token: this.token, owner: this.owner, name: this.name };
+    const token = await this.accounts.token(this.account);
+    if (!token.ok) {
+      throw new SuiteRefusal('account', `no token could be read for ${JSON.stringify(this.account)}: ${publicMessage(token.cause)}`);
+    }
+    return { base: this.api, token: token.token, owner: this.owner, name: this.name };
+  }
+
   async request(
     method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
     path: string,
     body?: unknown,
   ): Promise<ApiAnswer> {
-    // The token is asked for on every call, from the login the run named: no file holds it and
-    // no account is switched to obtain it.
-    const token = await this.accounts.token(this.account);
-    if (!token.ok) throw new SuiteRefusal('account', `no token could be read for ${JSON.stringify(this.account)}: ${publicMessage(token.cause)}`);
-    const target: ApiTarget = { base: this.api, token: token.token, owner: this.owner, name: this.name };
-    return apiRequest(target, method, path, body);
+    return apiRequest(await this.#target(), method, `${repoPrefix(this)}${path}`, body);
+  }
+
+  async requestRoot(method: 'GET', path: string): Promise<ApiAnswer> {
+    return apiRequest(await this.#target(), method, path);
   }
 
   async refetch(): Promise<void> {
@@ -503,6 +633,17 @@ class Run implements Suite {
     return branch;
   }
 
+  async createRef(label: string, sha: string): Promise<string> {
+    const branch = `${BRANCH_PREFIX}${this.#runId}-${label}`;
+    requireOwnBranch(branch);
+    const created = await this.request('POST', '/git/refs', { ref: `refs/heads/${branch}`, sha });
+    if (created.status !== 201) {
+      throw new Error(`creating the branch ${branch} answered ${String(created.status)}: ${messageOf(created.body)}`);
+    }
+    this.cleanup.add(`the branch ${branch}`, () => this.deleteBranch(branch));
+    return branch;
+  }
+
   async commit(branch: string, files: Record<string, string>, message: string): Promise<string> {
     requireOwnBranch(branch);
     const tip = await this.refOf(branch);
@@ -518,11 +659,7 @@ class Run implements Suite {
     }
     const treeSha = shaIn(tree.body, 'the new tree');
 
-    const made = await this.request('POST', '/git/commits', {
-      message,
-      tree: treeSha,
-      parents: [tip],
-    });
+    const made = await this.request('POST', '/git/commits', { message, tree: treeSha, parents: [tip] });
     if (made.status !== 201) throw new Error(`creating a commit answered ${String(made.status)}: ${messageOf(made.body)}`);
     const sha = shaIn(made.body, 'the new commit');
 
@@ -557,49 +694,74 @@ class Run implements Suite {
       throw new SuiteRefusal('name', `this suite only closes pull requests it opened itself, and ${String(number)} is not one of them`);
     }
     const closed = await this.client.patchPull(number, { state: 'closed' });
-    // A merged pull request cannot be closed again, and one already closed is where it belongs.
     if (closed.ok) return;
-    if (closed.status === 422 || closed.status === 404) return;
-    throw new Error(`closing pull request ${String(number)} failed: ${publicMessage(closed.cause)}`);
+    if (closed.status !== 422 && closed.status !== 404) {
+      throw new Error(`closing pull request ${String(number)} failed: ${publicMessage(closed.cause)}`);
+    }
+    await goneOrThrow({
+      what: `closing pull request ${String(number)}`,
+      status: closed.status,
+      stillThere: async () => {
+        const read = await this.client.getPull(number);
+        return read.ok && !read.notModified && read.body.state === 'open' && !read.body.merged;
+      },
+    });
   }
 
   async deleteBranch(branch: string): Promise<void> {
     requireOwnBranch(branch);
     const deleted = await this.request('DELETE', `/git/refs/heads/${encodeURIComponent(branch)}`);
-    if (deleted.status === 204 || deleted.status === 422 || deleted.status === 404) return;
+    if (deleted.status === 204) return;
+    if (deleted.status === 404 || deleted.status === 422) {
+      await goneOrThrow({
+        what: `deleting the branch ${branch}`,
+        status: deleted.status,
+        stillThere: async () => (await this.refOf(branch)) !== null,
+      });
+      return;
+    }
     throw new Error(`deleting the branch ${branch} answered ${String(deleted.status)}: ${messageOf(deleted.body)}`);
   }
 
   async rateUsed(): Promise<number> {
     // The rate-limit read itself costs nothing, which is what makes a difference measurable.
-    const answer = await this.request('GET', '/rate_limit');
+    const answer = await this.requestRoot('GET', '/rate_limit');
     if (answer.status !== 200) throw new Error(`the rate limit read answered ${String(answer.status)}`);
     const used = numberIn(objectIn(objectIn(answer.body, 'the rate limit')['resources'], 'the rate limit resources')['core'], 'used', 'the core limit');
     if (used === null) throw new Error('the rate limit answer named no used count');
     return used;
   }
 
-  /** The one commit every branch starts from, made once even when the repository was empty. */
+  /**
+   * The one commit every branch starts from.
+   *
+   * A repository with no commit refuses every write of the Git Data API, so the first one comes
+   * from the contents API, which is the call GitHub makes an empty repository for. The default
+   * branch is read back afterwards, because GitHub names it only once it exists.
+   */
   async prepare(): Promise<void> {
-    const tip = await this.refOf(this.defaultBranch);
-    if (tip !== null) {
-      this.#seed = tip;
-      return;
+    if (this.#default !== '') {
+      const tip = await this.refOf(this.#default);
+      if (tip !== null) {
+        this.#seed = tip;
+        return;
+      }
     }
-    const tree = await this.request('POST', '/git/trees', {
-      tree: [blobEntry('README.md', `${SUITE_MARK}: a throwaway repository for the real-GitHub suite.\n`)],
-    });
-    if (tree.status !== 201) throw new Error(`creating the seed tree answered ${String(tree.status)}: ${messageOf(tree.body)}`);
-    const made = await this.request('POST', '/git/commits', {
+    const seeded = await this.request('PUT', '/contents/README.md', {
       message: `${SUITE_MARK}: seed`,
-      tree: shaIn(tree.body, 'the seed tree'),
-      parents: [],
+      content: Buffer.from(`${SUITE_MARK}: a throwaway repository for the real-GitHub suite.\n`, 'utf8').toString('base64'),
     });
-    if (made.status !== 201) throw new Error(`creating the seed commit answered ${String(made.status)}: ${messageOf(made.body)}`);
-    const sha = shaIn(made.body, 'the seed commit');
-    const ref = await this.request('POST', '/git/refs', { ref: `refs/heads/${this.defaultBranch}`, sha });
-    if (ref.status !== 201) throw new Error(`creating the default branch answered ${String(ref.status)}: ${messageOf(ref.body)}`);
-    this.#seed = sha;
+    if (seeded.status !== 201 && seeded.status !== 200) {
+      throw new Error(`seeding the repository answered ${String(seeded.status)}: ${messageOf(seeded.body)}`);
+    }
+    this.#seed = shaIn(objectIn(objectIn(seeded.body, 'the seed')['commit'], 'the seed commit'), 'the seed commit');
+
+    const repo = await this.requestRoot('GET', `${repoPrefix(this)}`);
+    const branch = objectIn(repo.body, 'the repository')['default_branch'];
+    if (typeof branch !== 'string' || branch === '') {
+      throw new SuiteRefusal('env', `the seeded repository ${this.owner}/${this.name} named no default branch`);
+    }
+    this.#default = branch;
   }
 
   async close(): Promise<string[]> {
@@ -610,21 +772,21 @@ class Run implements Suite {
 }
 
 /**
- * Opens one run: reads the configuration, resolves the account through `gh`, refuses a
- * repository the rules do not allow, and prepares a bare clone to read commits from.
+ * Opens one run: reads the configuration, resolves the account, refuses a repository the rules
+ * do not allow, and prepares a bare clone to read commits from.
  *
  * Every refusal is thrown before a single call that writes, so an owner who mistyped the
  * repository name or approved the wrong one loses nothing.
  */
 export async function openSuite(env: NodeJS.ProcessEnv = process.env): Promise<Suite> {
   const config = suiteConfig(env);
-  const accounts = new Accounts({ env });
+  const accounts = config.loopback && config.token !== null ? fixtureAccounts(env, config.account ?? 'fixture-owner', config.token) : new Accounts({ env });
   const account = config.account ?? (await onlyLogin(accounts));
-  const token = await accounts.token(account);
+  const token = config.loopback && config.token !== null ? { ok: true as const, token: config.token } : await accounts.token(account);
   if (!token.ok) throw new SuiteRefusal('account', `no token could be read for ${JSON.stringify(account)}: ${publicMessage(token.cause)}`);
 
   const target: ApiTarget = { base: config.base, token: token.token, owner: config.owner, name: config.name };
-  const answer = await apiRequest(target, 'GET', `/repos/${encodeURIComponent(config.owner)}/${encodeURIComponent(config.name)}`);
+  const answer = await apiRequest(target, 'GET', `${repoPrefix(config)}`);
   if (answer.status !== 200) {
     throw new SuiteRefusal(
       'env',
@@ -637,26 +799,17 @@ export async function openSuite(env: NodeJS.ProcessEnv = process.env): Promise<S
   if (rights['admin'] !== true) {
     throw new SuiteRefusal('admin', `the account ${JSON.stringify(account)} has no admin right on ${config.owner}/${config.name}, so no protection could be set`);
   }
-
-  const defaultBranch = objectIn(answer.body, 'the repository')['default_branch'];
-  if (typeof defaultBranch !== 'string' || defaultBranch === '') {
-    throw new SuiteRefusal('env', `the repository ${config.owner}/${config.name} named no default branch`);
-  }
+  const named = objectIn(answer.body, 'the repository')['default_branch'];
+  const defaultBranch = typeof named === 'string' ? named : '';
 
   const limiter = createLimiter();
-  const client = createGitHubApi({
-    env,
-    accounts,
-    account,
-    repo: { owner: config.owner, name: config.name },
-    limiter,
-  });
+  const client = createGitHubApi({ env, accounts, account, repo: { owner: config.owner, name: config.name }, limiter });
 
   const root = mkdtempSync(join(tmpdir(), 'nova-ghs-'));
   const cleanup = new Cleanup();
   const clone = join(root, 'repo.git');
-  await git(['init', '--bare', '--quiet', clone], env);
-  await git(['-C', clone, 'remote', 'add', 'origin', `https://github.com/${config.owner}/${config.name}.git`], env);
+  await gitCommand(['init', '--bare', '--quiet', clone], env);
+  await gitCommand(['-C', clone, 'remote', 'add', 'origin', config.gitRemote], env);
   const repoGit: PollRepoGit = { clone, localPath: clone };
   const run = new Run({
     config,
@@ -675,6 +828,22 @@ export async function openSuite(env: NodeJS.ProcessEnv = process.env): Promise<S
   await run.prepare();
   await run.refetch();
   return run;
+}
+
+/**
+ * The `gh` shim a stand-in run uses: the fixture token for the account it named, and a token
+ * GitHub refuses for any other login, so a second account can be shown without one.
+ */
+function fixtureAccounts(env: NodeJS.ProcessEnv, account: string, token: string): GitHubAccounts {
+  return new Accounts({
+    env,
+    run: async (args) => {
+      const at = args.indexOf('--user');
+      const login = at === -1 ? '' : (args[at + 1] ?? '');
+      const value = login === '' || login === account ? token : `${token}-no-rights`;
+      return { command: 'gh', args: [...args], code: 0, stdout: `${value}\n`, stderr: '', failure: null };
+    },
+  });
 }
 
 /** The one login `gh` holds, or a refusal naming the setting that decides it. */
@@ -703,21 +872,20 @@ export interface ProtectionSnapshot {
 
 /** Reads the classic protection of one branch, without deciding anything about it. */
 export async function classicProtection(run: Suite, branch: string): Promise<ProtectionSnapshot> {
-  const answer = await run.request('GET', `/repos/${run.owner}/${run.name}/branches/${encodeURIComponent(branch)}/protection`);
+  const answer = await run.request('GET', `/branches/${encodeURIComponent(branch)}/protection`);
   if (answer.status === 404) return { branch, body: null };
   if (answer.status !== 200) throw new Error(`reading the protection of ${branch} answered ${String(answer.status)}`);
   return { branch, body: objectIn(answer.body, 'the protection') };
 }
 
-/** Sets classic protection, and registers what the branch held before. */
+/** Sets classic protection. */
 export async function putClassic(
   run: Suite,
   branch: string,
   input: { readonly contexts: readonly string[]; readonly strict: boolean; readonly enforceAdmins: boolean },
 ): Promise<void> {
   requireOwnBranch(branch);
-  const path = `/repos/${run.owner}/${run.name}/branches/${encodeURIComponent(branch)}/protection`;
-  const answer = await run.request('PUT', path, {
+  const answer = await run.request('PUT', `/branches/${encodeURIComponent(branch)}/protection`, {
     required_status_checks: { strict: input.strict, contexts: [...input.contexts] },
     enforce_admins: input.enforceAdmins,
     required_pull_request_reviews: null,
@@ -729,16 +897,29 @@ export async function putClassic(
 /** Removes classic protection and puts back what the branch held when the file started. */
 export async function restoreClassic(run: Suite, snapshot: ProtectionSnapshot): Promise<void> {
   requireOwnBranch(snapshot.branch);
-  const path = `/repos/${run.owner}/${run.name}/branches/${encodeURIComponent(snapshot.branch)}/protection`;
+  const path = `/branches/${encodeURIComponent(snapshot.branch)}/protection`;
   if (snapshot.body === null) {
-    const removed = await run.request('DELETE', path);
-    if (removed.status !== 204 && removed.status !== 404) {
-      throw new Error(`removing protection answered ${String(removed.status)}: ${messageOf(removed.body)}`);
-    }
+    await removeClassic(run, snapshot.branch);
     return;
   }
   const put = await run.request('PUT', path, snapshot.body);
   if (put.status !== 200) throw new Error(`restoring protection answered ${String(put.status)}: ${messageOf(put.body)}`);
+}
+
+/** Removes the classic protection of one branch of this suite's own, and says so when it stays. */
+async function removeClassic(run: Suite, branch: string): Promise<void> {
+  const path = `/branches/${encodeURIComponent(branch)}/protection`;
+  const removed = await run.request('DELETE', path);
+  if (removed.status === 204) return;
+  if (removed.status === 404) {
+    await goneOrThrow({
+      what: `removing the protection of ${branch}`,
+      status: removed.status,
+      stillThere: async () => (await run.request('GET', path)).status === 200,
+    });
+    return;
+  }
+  throw new Error(`removing protection answered ${String(removed.status)}: ${messageOf(removed.body)}`);
 }
 
 /**
@@ -752,7 +933,7 @@ export async function createRuleset(
   input: { readonly branch: string; readonly context: string; readonly strict: boolean; readonly bypass: boolean },
 ): Promise<number> {
   requireOwnBranch(input.branch);
-  const answer = await run.request('POST', `/repos/${run.owner}/${run.name}/rulesets`, {
+  const answer = await run.request('POST', '/rulesets', {
     name: `${SUITE_MARK} ${input.branch}`,
     target: 'branch',
     enforcement: 'active',
@@ -774,12 +955,16 @@ export async function createRuleset(
   if (answer.status !== 201 || id === null) {
     throw new Error(`creating a ruleset answered ${String(answer.status)}: ${messageOf(answer.body)}`);
   }
-  const path = `/repos/${run.owner}/${run.name}/rulesets/${String(id)}`;
+  const path = `/rulesets/${String(id)}`;
   run.cleanup.add(`the ruleset ${String(id)}`, async () => {
     const removed = await run.request('DELETE', path);
-    if (removed.status !== 204 && removed.status !== 404) {
-      throw new Error(`deleting a ruleset answered ${String(removed.status)}: ${messageOf(removed.body)}`);
-    }
+    if (removed.status === 204) return;
+    if (removed.status !== 404) throw new Error(`deleting a ruleset answered ${String(removed.status)}: ${messageOf(removed.body)}`);
+    await goneOrThrow({
+      what: `deleting the ruleset ${String(id)}`,
+      status: removed.status,
+      stillThere: async () => (await run.request('GET', path)).status === 200,
+    });
   });
   return id;
 }

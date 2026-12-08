@@ -220,7 +220,7 @@ const MAX_WALK = 500;
  * would hold. Recognising that shape is what keeps an update nobody in Nova made from reading as
  * outside work — it changes what the branch holds, not what the pull request is about.
  */
-async function cleanUpdateOf(
+export async function cleanUpdateOf(
   reader: ReturnType<typeof branchReader>,
   watch: Watch,
   head: string,

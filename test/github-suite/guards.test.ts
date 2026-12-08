@@ -4,23 +4,26 @@
  * The suite writes to a repository an owner has to approve, so the code that decides what it may
  * touch is covered by tests that need no host: a missing or private repository is refused rather
  * than skipped, only prefixed branches may be changed, what a file changed is put back whatever
- * happens to the test, a credential never reaches a message, and every call has a time limit.
- * The last test here proves the suite cannot run by accident in the ordinary run: the file
- * patterns the test runner finds on its own match no `.gh.ts` file at all.
+ * happens to the test, a delete that answered "not there" is only accepted when it really is not
+ * there, a credential never reaches a message, and every call has a time limit. The last test
+ * here proves the suite cannot run by accident in the ordinary run: the file patterns the test
+ * runner finds on its own match no `.gh.ts` file at all.
  */
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import { globSync, readFileSync, readdirSync } from 'node:fs';
+import type { AddressInfo } from 'node:net';
 import { join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import {
   BRANCH_PREFIX,
   Cleanup,
+  DEFAULT_API,
   REQUEST_TIMEOUT_MS,
   SUITE_MARK,
   SuiteRefusal,
   apiRequest,
+  goneOrThrow,
   judgeRepo,
   publicMessage,
   requireOwnBranch,
@@ -29,25 +32,41 @@ import {
 
 const ROOT = process.cwd();
 
-/** One body GitHub answers a repository read with, before a test changes a field of it. */
+/** One body the API answers a repository read with, before a test changes a field of it. */
 function repoBody(over: Record<string, unknown> = {}): Record<string, unknown> {
-  return { name: `${SUITE_MARK}-repo`, private: false, size: 0, description: null, ...over };
+  return { name: `${SUITE_MARK}-repo`, private: false, size: 0, description: null, default_branch: '', ...over };
+}
+
+/** The environment of a stand-in run: every value it needs, and nothing that reaches GitHub. */
+function standInEnv(over: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  return {
+    NOVA_TEST: '1',
+    NOVA_GH_LOOPBACK: '1',
+    NOVA_GH_REPO: 'owner/gh-suite-wire',
+    NOVA_GH_API: 'http://127.0.0.1:9/',
+    NOVA_GITHUB_API: 'http://127.0.0.1:9',
+    NOVA_GH_TOKEN: 'fixture-token-a',
+    NOVA_GH_GIT_REMOTE: '/tmp/stand-in/repo.git',
+    ...over,
+  };
+}
+
+/** The rule a refusal carries, when it is one. */
+function refused(rule: string): (error: unknown) => boolean {
+  return (error: unknown) => error instanceof SuiteRefusal && error.rule === rule;
 }
 
 test('the real-GitHub suite refuses a run it cannot prove anything under, and never skips one', () => {
   // Nothing named: a refusal, not a quiet pass with no tests.
   assert.throws(
     () => suiteConfig({}),
-    (error: unknown) => error instanceof SuiteRefusal && error.rule === 'env' && /NOVA_GH_REPO/.test(error.message),
+    (error: unknown) => refused('env')(error) && /NOVA_GH_REPO/.test((error as Error).message),
   );
-  assert.throws(
-    () => suiteConfig({ NOVA_GH_REPO: 'not a repository' }),
-    (error: unknown) => error instanceof SuiteRefusal && error.rule === 'env',
-  );
-  // A test build cannot reach GitHub at all, so a run under one would prove nothing.
+  assert.throws(() => suiteConfig({ NOVA_GH_REPO: 'not a repository' }), refused('env'));
+  // A test build refuses every GitHub call, so a run under one would prove nothing.
   assert.throws(
     () => suiteConfig({ NOVA_GH_REPO: 'owner/gh-suite-repo', NOVA_TEST: '1' }),
-    (error: unknown) => error instanceof SuiteRefusal && error.rule === 'env' && /NOVA_TEST/.test(error.message),
+    (error: unknown) => refused('env')(error) && /NOVA_TEST/.test((error as Error).message),
   );
 
   const config = suiteConfig({ NOVA_GH_REPO: 'owner/gh-suite-repo', NOVA_GH_ACCOUNT: 'one' });
@@ -55,7 +74,40 @@ test('the real-GitHub suite refuses a run it cannot prove anything under, and ne
   assert.equal(config.name, 'gh-suite-repo');
   assert.equal(config.account, 'one');
   assert.equal(config.otherAccount, null);
+  assert.equal(config.base, DEFAULT_API, 'a run against GitHub reaches the public API and nothing else');
+  assert.equal(config.gitRemote, 'https://github.com/owner/gh-suite-repo.git');
+  assert.equal(config.loopback, false);
+  assert.equal(config.token, null, 'a token never comes from the environment');
   assert.equal(suiteConfig({ NOVA_GH_REPO: 'owner/throwaway-2' }).name, 'throwaway-2');
+});
+
+test('the real-GitHub suite sends a run against GitHub nowhere else, and a stand-in only with a fixture token', () => {
+  // Nothing may point the real run, or its token, at another host.
+  for (const key of ['NOVA_GH_API', 'NOVA_GITHUB_API', 'NOVA_GH_TOKEN', 'NOVA_GH_GIT_REMOTE']) {
+    assert.throws(
+      () => suiteConfig({ NOVA_GH_REPO: 'owner/gh-suite-repo', [key]: 'http://elsewhere.example' }),
+      refused('env'),
+      `${key} must not be usable on a run against GitHub`,
+    );
+  }
+
+  // A stand-in run is a test build, on this machine, with a fixture token and a local clone.
+  assert.throws(() => suiteConfig(standInEnv({ NOVA_TEST: '' })), refused('env'));
+  assert.throws(() => suiteConfig(standInEnv({ NOVA_GH_API: 'https://api.github.com' })), refused('env'));
+  assert.throws(() => suiteConfig(standInEnv({ NOVA_GH_API: 'http://192.0.2.10:9/' })), refused('env'));
+  assert.throws(() => suiteConfig(standInEnv({ NOVA_GITHUB_API: 'http://127.0.0.1:10' })), refused('env'));
+  assert.throws(() => suiteConfig(standInEnv({ NOVA_GH_TOKEN: '' })), refused('env'));
+  assert.throws(() => suiteConfig(standInEnv({ NOVA_GH_TOKEN: `ghp_${'a'.repeat(30)}` })), refused('env'));
+  assert.throws(() => suiteConfig(standInEnv({ NOVA_GH_GIT_REMOTE: '' })), refused('env'));
+  assert.throws(() => suiteConfig(standInEnv({ NOVA_GH_GIT_REMOTE: 'https://github.com/owner/gh-suite-wire.git' })), refused('env'));
+
+  const config = suiteConfig(standInEnv());
+  assert.equal(config.loopback, true);
+  assert.equal(config.base, 'http://127.0.0.1:9', 'the stand-in is where the run goes, and nowhere else');
+  assert.equal(config.gitRemote, '/tmp/stand-in/repo.git');
+  assert.equal(config.token, 'fixture-token-a');
+  assert.equal(config.account, 'fixture-owner');
+  assert.equal(config.otherAccount, 'fixture-other');
 });
 
 test('the real-GitHub suite refuses a repository that is not a public throwaway of its own', () => {
@@ -63,6 +115,9 @@ test('the real-GitHub suite refuses a repository that is not a public throwaway 
     { over: { private: true }, rule: 'public' },
     { over: { name: 'nova' }, rule: 'name' },
     { over: { size: 4_096 }, rule: 'throwaway' },
+    // Empty means GitHub says it holds nothing *and* names no branch: a repository with commits
+    // has a default branch whether or not its size has caught up.
+    { over: { size: 0, default_branch: 'main' }, rule: 'throwaway' },
   ];
   for (const { over, rule } of rules) {
     const judgement = judgeRepo(repoBody(over));
@@ -73,6 +128,7 @@ test('the real-GitHub suite refuses a repository that is not a public throwaway 
   // An empty repository is the one an owner creates for the run, and a marked one was made for it.
   assert.deepEqual(judgeRepo(repoBody()), { ok: true });
   assert.deepEqual(judgeRepo(repoBody({ size: 4_096, description: `the ${SUITE_MARK} throwaway` })), { ok: true });
+  assert.deepEqual(judgeRepo(repoBody({ default_branch: 'main', description: `the ${SUITE_MARK} throwaway` })), { ok: true });
   // A body that is not a repository at all is not one to write to either.
   assert.equal(judgeRepo('nope').ok, false);
 });
@@ -81,7 +137,7 @@ test('the real-GitHub suite changes only branches whose name carries its prefix'
   for (const branch of ['main', 'develop', 'feature/one', 'refs/heads/nova-ghs-one', '']) {
     assert.throws(
       () => requireOwnBranch(branch),
-      (error: unknown) => error instanceof SuiteRefusal && error.rule === 'name',
+      (error: unknown) => refused('name')(error),
       `${branch} is not a branch this suite made`,
     );
   }
@@ -107,6 +163,16 @@ test('the real-GitHub suite puts back what it changed even when a test failed', 
   assert.match(publicMessage('ghp_abcdefghijklmnopqrst'), /^\*\*\*$/);
   assert.equal(publicMessage('a4100b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a'), 'a4100b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a');
   assert.equal(cleanup.size, 0, 'nothing is restored twice');
+});
+
+test('a delete that answered "not there" is accepted only when the thing really is not there', async () => {
+  // What a wrong URL looks like: the call answers 404, and the thing it meant is still there.
+  await assert.rejects(
+    goneOrThrow({ what: 'deleting the branch nova-ghs-x', status: 404, stillThere: async () => true }),
+    /answered 404 and it is still there/,
+  );
+  // What an already-gone branch looks like: the call answers 404 and nothing is left behind it.
+  assert.equal(await goneOrThrow({ what: 'deleting the branch nova-ghs-x', status: 404, stillThere: async () => false }), undefined);
 });
 
 test('the real-GitHub suite gives every call a time limit', async () => {
