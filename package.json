@@ -14,6 +14,13 @@
     "test": "node --test",
     "build": "tsc -p tsconfig.build.json"
   },
+  "files": [
+    "bin",
+    "dist",
+    "skills",
+    "README.md",
+    "LICENSE"
+  ],
   "devDependencies": {
     "@types/node": "^24.0.0",
     "typescript": "^5.9.0"
