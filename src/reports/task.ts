@@ -500,6 +500,13 @@ export async function taskReportOf(deps: ReportDeps, key: string): Promise<TaskR
   };
 }
 
+/** The landing that judged one requirement, said beside its state, or nothing when none has. */
+function judgedText(requirement: CoverageRequirement): string {
+  if (requirement.judged === null) return ', no landing has judged it';
+  const judge = requirement.judged;
+  return `, judged by ${plain(judge.task)} landing ${plain(judge.landing.slice(0, 12))} on ${plain(judge.target)} at ${plain(judge.at)}`;
+}
+
 /** The landing line: whether it verified, by which method, or that nothing has landed. */
 function landingLine(report: TaskReport): string {
   if (report.landing === null) return 'landing: none recognised';
@@ -528,7 +535,10 @@ export function renderTaskReport(report: TaskReport): string {
   if (report.requirements.length === 0) lines.push('- none cited');
   for (const requirement of report.requirements) {
     const flag = requirement.not_reverified ? ', not re-verified' : '';
-    lines.push('', `### ${plain(requirement.id)} ${plain(requirement.title)} — ${requirement.state}${flag}`);
+    lines.push(
+      '',
+      `### ${plain(requirement.id)} ${plain(requirement.title)} — ${requirement.state}${flag}${judgedText(requirement)}`,
+    );
     for (const ac of requirement.acs) {
       const proves = ac.proves.length === 0 ? '' : ` (${ac.proves.map((line) => plain(line)).join('; ')})`;
       lines.push(`- ${plain(ac.id)} ${ac.state}${proves}`);
@@ -606,7 +616,7 @@ function section(title: string, items: readonly string[]): string {
 /** The report as HTML, with the same content the Markdown carries. */
 export function renderTaskReportHtml(report: TaskReport): string {
   const requirementItems = report.requirements.flatMap((requirement) => [
-    `${requirement.id} ${requirement.title} — ${requirement.state}${requirement.not_reverified ? ', not re-verified' : ''}`,
+    `${requirement.id} ${requirement.title} — ${requirement.state}${requirement.not_reverified ? ', not re-verified' : ''}${judgedText(requirement)}`,
     ...requirement.acs.map(
       (ac) => `${ac.id} ${ac.state}${ac.proves.length === 0 ? '' : ` (${ac.proves.join('; ')})`}`,
     ),

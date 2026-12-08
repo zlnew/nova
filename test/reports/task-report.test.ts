@@ -6,6 +6,7 @@ import { loadTask } from '../../src/tasks/store.ts';
 import {
   baseline,
   landedVerified,
+  recordLanding,
   reportBox,
   reportDeps,
   approveChecks,
@@ -265,6 +266,48 @@ test('FR-501.1 the waivers section states each waiver of the task with its ratio
       /^- config-change \(live\): rationale "the config edit was reviewed by hand", risk "a config nobody approved for a day", expires 2026-12-19T00:00:00.000Z$/m,
     );
     assert.match(markdown, /^- config-change \(expired\)/m);
+  } finally {
+    box.close();
+  }
+});
+
+test('FR-501.1 the requirements section names the landing that judged a cited requirement beside its state', async () => {
+  const box = reportBox();
+  try {
+    const own = await landedVerified(box, { tests: [{ name: 'FR-101.1 reads a heading', outcome: 'passed' }] });
+    // A later landing of another task cites the same requirement, on another branch, and its run
+    // is the judgement the coverage of that requirement now stands on.
+    const other = loadTask(box.db, box.insertTask('COMPLETED', { key: 'APP-2', reqIds: ['FR-101'] }));
+    recordLanding(box, {
+      task: other,
+      target: 'develop',
+      number: 77,
+      at: new Date(Date.now() + 60_000),
+      runs: [
+        {
+          head: 'a'.repeat(40),
+          merge_tree: '1'.repeat(40),
+          outcome: 'verified',
+          at: new Date(Date.now() + 60_000),
+          tests: [{ name: 'the reader > FR-101.1 reads a heading', outcome: 'failed', acs: ['FR-101.1'] }],
+        },
+      ],
+      verified_tree: '1'.repeat(40),
+    });
+
+    const report = await taskReportOf(reportDeps(box), own.task.key);
+    assert.ok(report !== null);
+    const requirement = report.requirements[0];
+    assert.ok(requirement !== undefined);
+    assert.equal(requirement.state, 'failed');
+    assert.deepEqual(
+      requirement.judged === null ? null : [requirement.judged.task, requirement.judged.target],
+      ['APP-2', 'develop'],
+      'the report says which landing judged the requirement',
+    );
+    const markdown = renderTaskReport(report);
+    assert.match(markdown, /^### FR-101 .+ — failed, judged by APP-2 landing c+\S{0,12} on develop at .+$/m);
+    assert.match(renderTaskReportHtml(report), /judged by APP-2 landing/);
   } finally {
     box.close();
   }
