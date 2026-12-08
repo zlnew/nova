@@ -8,7 +8,7 @@
  */
 import { execFileSync, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { openSync, closeSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, futimesSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { cpus, freemem, tmpdir, totalmem } from 'node:os';
 import { join } from 'node:path';
@@ -155,14 +155,27 @@ export async function acquireBenchLock(label: string): Promise<BenchGate> {
   for (;;) {
     try {
       const handle = openSync(path, 'wx');
-      writeSync(handle, `${String(process.pid)} ${label}\n`);
+      const mine = `${String(process.pid)} ${label}\n`;
+      writeSync(handle, mine);
+      // Touched while held, so only a lock whose holder is gone ever looks stale.
+      const beat = setInterval(() => {
+        const now = new Date();
+        try {
+          futimesSync(handle, now, now);
+        } catch {
+          // The release closed it between two beats.
+        }
+      }, 30_000);
+      beat.unref();
       return {
         release: () => {
+          clearInterval(beat);
           try {
             closeSync(handle);
           } finally {
             try {
-              unlinkSync(path);
+              // A lock taken over from us belongs to its new holder and stays.
+              if (readFileSync(path, 'utf8') === mine) unlinkSync(path);
             } catch {
               // Already gone: a takeover of a lock thought stale freed it.
             }

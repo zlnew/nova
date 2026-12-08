@@ -345,6 +345,11 @@ if (benchEnabled()) {
         submit.p95 <= SUBMIT_BUDGET_MS,
         `submit: p95 ${String(Math.round(submit.p95))} ms over ${String(submit.samples)} samples, budget ${String(SUBMIT_BUDGET_MS)} ms`,
       );
+      // The submit limit is on every call, not a percentile: one slow submit is a miss.
+      assert.ok(
+        submit.max <= SUBMIT_BUDGET_MS,
+        `submit: slowest of ${String(submit.samples)} samples ${String(Math.round(submit.max))} ms, budget ${String(SUBMIT_BUDGET_MS)} ms`,
+      );
       assert.ok(
         overhead.p95 <= OVERHEAD_BUDGET_MS,
         `taken run to first check: p95 ${String(Math.round(overhead.p95))} ms over ${String(overhead.samples)} samples, budget ${String(OVERHEAD_BUDGET_MS)} ms`,

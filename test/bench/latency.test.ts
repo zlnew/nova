@@ -174,6 +174,11 @@ if (benchEnabled()) {
         { name: 'nova status --json', args: ['status'] },
         { name: 'nova task list --json (1,000 tasks)', args: ['task', 'list'] },
         { name: 'nova task show --json (one task)', args: ['task', 'show', fixture.store.reportedTaskKey] },
+        { name: 'nova decisions --json', args: ['decisions'] },
+        { name: 'nova outside list --json', args: ['outside', 'list', '--repo', fixture.store.claimableRepo.id] },
+        { name: 'nova coverage --json', args: ['coverage', '--project', fixture.store.projectSlug] },
+        { name: 'nova report --json (one task)', args: ['report', fixture.store.reportedTaskKey] },
+        { name: 'nova pr list --json', args: ['pr', 'list', '--repo', fixture.store.claimableRepo.id] },
       ];
       const samples = new Map<ReadCommand, number[]>(commands.map((command) => [command, []]));
 
