@@ -54,6 +54,14 @@ export interface StatusRequest {
   readonly reason?: string | undefined;
   readonly context?: string | undefined;
   /**
+   * The text the line must carry before its anchor, instead of the word the state stands for.
+   *
+   * A line posted again carries what Nova's own record says about the change, which includes a
+   * detail the state alone does not hold: the number of waived gates a verified run passed on
+   * (FR-409.2, FR-609.3).
+   */
+  readonly start?: string | undefined;
+  /**
    * Post the line even when the store holds the same one as posted, and read nothing back.
    *
    * A head somebody else claimed needs its own status again whatever the store says, and the line
@@ -62,14 +70,8 @@ export interface StatusRequest {
   readonly force?: boolean | undefined;
 }
 
-/**
- * The newest status this repository posted on one commit, or undefined when it posted none.
- *
- * The table holds Nova's own `nova/verify` posts and nothing else, so one commit's row is the
- * whole story of what a person saw there. Only a row GitHub accepted is a posting: an attempt
- * that failed, or one a crash cut short, said nothing on the pull request.
- */
-function lastPosted(
+/** The newest status of one commit that GitHub accepted, or undefined when none is recorded. */
+export function postedStatusOn(
   db: DatabaseSync,
   repoId: string,
   sha: string,
@@ -93,7 +95,7 @@ function lastPosted(
  * re-verification turned pending again is not one a merge may act on.
  */
 export function verdictPostedOn(db: DatabaseSync, repoId: string, sha: string): boolean {
-  const posted = lastPosted(db, repoId, sha);
+  const posted = postedStatusOn(db, repoId, sha);
   return posted !== undefined && posted.state === 'success';
 }
 
@@ -198,11 +200,11 @@ async function decideAndPost(request: StatusRequest): Promise<StatusResult> {
   const head = chainHead(request.db);
   if (head === null) return { kind: 'skipped', cause: 'the event chain is empty, so nothing can be anchored' };
 
-  const description = descriptionOf({ trust: request.trust, start: word.start, seq: head.seq, hash: head.hash });
+  const description = descriptionOf({ trust: request.trust, start: request.start ?? word.start, seq: head.seq, hash: head.hash });
   const context = request.context ?? VERIFY_CONTEXT;
 
   const text = textBeforeAnchor(description);
-  const previous = lastPosted(request.db, request.repoId, request.sha);
+  const previous = postedStatusOn(request.db, request.repoId, request.sha);
   if (
     request.force !== true &&
     previous !== undefined &&
@@ -236,7 +238,10 @@ async function decideAndPost(request: StatusRequest): Promise<StatusResult> {
     // Nothing answered, so the write may have landed: GitHub holds the status and the answer was
     // lost on the way back. Posting it again would put the same line on the pull request twice,
     // so what GitHub already carries is what decides it.
-    if (posted.status === 0) {
+    //
+    // A line posted by force is the exception: it is sent precisely because GitHub carries another
+    // line where this one belongs, and a read-back would claim that one as a posting of Nova's.
+    if (posted.status === 0 && request.force !== true) {
       const held = await heldByGitHub(request.api, request.sha, { context, state: word.state, description });
       if (held !== null) {
         request.db.prepare("UPDATE statuses SET outcome = 'posted', github_id = ? WHERE id = ?").run(held, id);

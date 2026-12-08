@@ -50,6 +50,8 @@ export interface StatusPayload {
   readonly state: string;
   readonly context: string;
   readonly description: string;
+  /** The login that posted it, when GitHub names one: who a foreign status came from. */
+  readonly creator?: string | undefined;
 }
 
 /** What GitHub answers when it merges a pull request: the commit it made. */
@@ -235,11 +237,13 @@ function mergeResultOf(value: unknown): MergeResultPayload | null {
 
 function statusOf(value: unknown): StatusPayload | null {
   if (!isObject(value) || typeof value['id'] !== 'number') return null;
+  const creator: unknown = value['creator'];
   return {
     id: value['id'],
     state: typeof value['state'] === 'string' ? value['state'] : '',
     context: typeof value['context'] === 'string' ? value['context'] : '',
     description: typeof value['description'] === 'string' ? value['description'] : '',
+    creator: isObject(creator) && typeof creator['login'] === 'string' ? creator['login'] : '',
   };
 }
 
