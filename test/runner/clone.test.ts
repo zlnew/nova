@@ -1,11 +1,38 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ensureBareClone, refreshClone, restoreClone } from '../../src/runner/clone.ts';
+import { bareClones, cloneTempPath, ensureBareClone, refreshClone, restoreClone } from '../../src/runner/clone.ts';
 import { runPaths } from '../../src/runner/paths.ts';
 import { fixture } from './helpers.ts';
+
+/** The URL a clone's config names as `origin`, or null when there is no config to read yet. */
+function originOf(config: string): string | null {
+  let text: string;
+  try {
+    text = readFileSync(config, 'utf8');
+  } catch {
+    return null;
+  }
+  const section = /\[remote "origin"\]([^[]*)/.exec(text);
+  if (section === null) return null;
+  const url = /^\s*url\s*=\s*(.*)$/m.exec(section[1] ?? '');
+  return url === null ? null : (url[1] ?? '').trim();
+}
+
+/** A git that takes its time over the call naming the remote as the clone's origin. */
+function slowOriginGit(root: string): string {
+  const bin = join(root, 'bin-slow-origin');
+  mkdirSync(bin, { recursive: true });
+  const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  writeFileSync(
+    join(bin, 'git'),
+    `#!/bin/sh\ncase "$*" in *remote.origin.url*) sleep 0.5 ;; esac\nexec '${real}' "$@"\n`,
+    { mode: 0o755 },
+  );
+  return bin;
+}
 
 test('the bare clone is made once, with the clone URL as origin and the owner clone as local', async () => {
   const f = fixture();
@@ -241,6 +268,129 @@ test('a file where the clone belongs is cleared away and the clone made', async 
     assert.equal(made, clone);
     assert.equal(f.git(clone, ['rev-parse', '--is-bare-repository']).trim(), 'true');
     assert.equal(f.git(clone, ['rev-parse', 'refs/heads/main']).trim(), f.rev('main'));
+  } finally {
+    f.dispose();
+  }
+});
+
+test('a clone is never readable under its name before its origin is the remote', async () => {
+  const f = fixture();
+  try {
+    const clone = join(f.layout.clones, `${f.repo.id}.git`);
+    const config = join(clone, 'config');
+    // The window this test looks for is the one between git writing the clone and nova naming
+    // the remote as its origin, so that call is made slow enough to be seen.
+    const bin = slowOriginGit(f.root);
+
+    const seen: Array<string | null> = [];
+    let watching = true;
+    const watcher = (async (): Promise<void> => {
+      while (watching) {
+        if (existsSync(clone)) seen.push(originOf(config));
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    })();
+
+    try {
+      const made = await ensureBareClone({
+        clonesDir: f.layout.clones,
+        repoId: f.repo.id,
+        remoteUrl: f.repo.remote_url,
+        localPath: f.repo.clone_path,
+        seed: 'local',
+        env: { ...f.env, PATH: `${bin}:${f.env['PATH'] ?? ''}` },
+      });
+      assert.equal(made, clone);
+    } finally {
+      watching = false;
+      await watcher;
+    }
+
+    assert.deepEqual(
+      seen.filter((origin) => origin !== null && origin !== f.repo.remote_url),
+      [],
+      'the folder under the clone name was never one whose origin is anything but the remote',
+    );
+    assert.equal(originOf(config), f.repo.remote_url, 'the clone is under its name with the remote as origin');
+  } finally {
+    f.dispose();
+  }
+});
+
+test('two callers that make the same clone at once both end with the one clone', async () => {
+  const f = fixture();
+  try {
+    const clone = join(f.layout.clones, `${f.repo.id}.git`);
+    const options = {
+      clonesDir: f.layout.clones,
+      repoId: f.repo.id,
+      remoteUrl: f.repo.remote_url,
+      localPath: f.repo.clone_path,
+      env: f.env,
+    };
+
+    const [first, second] = await Promise.all([ensureBareClone(options), ensureBareClone(options)]);
+
+    assert.equal(first, clone);
+    assert.equal(second, clone);
+    assert.equal(f.git(clone, ['rev-parse', '--is-bare-repository']).trim(), 'true');
+    assert.equal(f.git(clone, ['remote', 'get-url', 'origin']).trim(), f.repo.remote_url);
+    assert.equal(f.git(clone, ['remote', 'get-url', 'local']).trim(), f.repo.clone_path);
+    assert.equal(f.git(clone, ['rev-parse', 'refs/heads/main']).trim(), f.rev('main'));
+    assert.deepEqual(readdirSync(f.layout.clones), [`${f.repo.id}.git`], 'nothing a caller built beside it stays');
+  } finally {
+    f.dispose();
+  }
+});
+
+test('a clone that fails leaves nothing behind under the clones folder', async () => {
+  const f = fixture();
+  try {
+    await assert.rejects(
+      ensureBareClone({
+        clonesDir: f.layout.clones,
+        repoId: f.repo.id,
+        remoteUrl: f.repo.remote_url,
+        localPath: join(f.root, 'not-a-working-copy'),
+        seed: 'local',
+        env: f.env,
+      }),
+      /could not clone/,
+    );
+
+    assert.equal(existsSync(join(f.layout.clones, `${f.repo.id}.git`)), false);
+    assert.deepEqual(existsSync(f.layout.clones) ? readdirSync(f.layout.clones) : [], []);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('a half-built folder a dead process left is cleared away, and a live one is left alone', async () => {
+  const f = fixture();
+  try {
+    mkdirSync(f.layout.clones, { recursive: true });
+    // One folder a process that is gone was building the clone in, and one a live process is
+    // building it in right now, which is what two callers making the same clone look like.
+    const abandoned = cloneTempPath(f.layout.clones, f.repo.id, 9_999_999);
+    const building = cloneTempPath(f.layout.clones, f.repo.id);
+    for (const folder of [abandoned, building]) {
+      mkdirSync(join(folder, 'objects'), { recursive: true });
+      writeFileSync(join(folder, 'config'), '[core]\n\tbare = true\n');
+    }
+
+    assert.deepEqual(bareClones(f.layout.clones), [], 'a folder a clone is built in is not one of the clones');
+
+    const clone = await ensureBareClone({
+      clonesDir: f.layout.clones,
+      repoId: f.repo.id,
+      remoteUrl: f.repo.remote_url,
+      localPath: f.repo.clone_path,
+      env: f.env,
+    });
+
+    assert.equal(clone, join(f.layout.clones, `${f.repo.id}.git`));
+    assert.equal(existsSync(abandoned), false, 'the folder the dead process left is gone');
+    assert.equal(existsSync(building), true, 'the folder a live process is building in stays');
   } finally {
     f.dispose();
   }

@@ -12,6 +12,7 @@
  * `origin` put the target tip there, and a commit that is in neither is reported rather than
  * looked for somewhere else.
  */
+import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { internalError } from '../core/errors.ts';
@@ -19,7 +20,7 @@ import { remoteGitEnv } from '../github/access.ts';
 import { runCommand, type CommandResult } from '../process/command.ts';
 import { removeTree } from './cleanup.ts';
 import { gitCause, GIT_HARDENED_ARGS, GIT_NO_SUBSTITUTES, GIT_TIMEOUT_MS, localGitEnv, runGit } from './git.ts';
-import { bareClonePath, commitId } from './paths.ts';
+import { bareClonePath, commitId, pathId } from './paths.ts';
 
 interface CloneCall {
   readonly env: NodeJS.ProcessEnv;
@@ -54,6 +55,23 @@ export function bareClones(clonesDir: string): readonly string[] {
   return entries
     .filter((entry) => entry.isDirectory() && entry.name.endsWith('.git'))
     .map((entry) => join(clonesDir, entry.name));
+}
+
+/** The prefix every folder a clone is built in carries, under `clones/`. */
+const TEMP_PREFIX = '.nova-clone-';
+
+/**
+ * The folder a clone is built in before it is moved under the name it is read by.
+ *
+ * It sits beside that name, in the same folder, so moving it into place is one rename that
+ * cannot be seen half done. Its name holds a dot, which a repository id cannot, and it ends in
+ * neither `.git` nor an id, so nothing that lists `clones/` for clones takes it for one; the
+ * process id and a random tail say who is building it, so a sweep can tell a build a crash left
+ * from one still running.
+ */
+export function cloneTempPath(clonesDir: string, repoId: string, owner: number = process.pid): string {
+  const id = pathId(repoId, 'repo id');
+  return join(clonesDir, `${TEMP_PREFIX}${id}.${owner}-${randomBytes(4).toString('hex')}`);
 }
 
 /** A clone as nova knows it: what nova itself writes into it, and nothing else. */
@@ -337,63 +355,177 @@ async function remoteEnv(options: CloneCall & { readonly localPath: string }): P
  * is there is a bare repository. Only a definite "no" is answered by clearing the folder away
  * and cloning again, because that is the remains of a clone a crash cut in half. A probe that
  * was stopped or timed out answers nothing, so the folder stays as it is and the run fails.
+ *
+ * A clone is never made under the name it is read by. It is made in a folder of its own and
+ * moved into place by one rename once its config names the remote, so no caller, and no watch
+ * reading beside it, ever finds a clone whose `origin` is the owner's working copy: what a
+ * submission fetched there would be read back as a branch the remote has.
  */
 export async function ensureBareClone(options: BareCloneOptions): Promise<string> {
   const path = bareClonePath(options.clonesDir, options.repoId);
-  const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
+  // Two passes, because a pass that loses the race to name the clone leaves the winner's clone
+  // there to be read, and nothing else does: a second pass reads it and returns it.
+  for (let pass = 0; pass < 2; pass += 1) {
+    if (await reuseClone(path, options)) return path;
+    if (await makeClone(path, options)) return path;
+  }
+  throw internalError(
+    `nova could not make the clone ${path} in two attempts.`,
+    'Another caller keeps taking the name; the next run tries again.',
+  );
+}
 
-  if (existsSync(path) && !isFolder(path)) {
+/**
+ * Whether the clone under `path` can be used, putting it back to what nova writes into one first.
+ *
+ * A folder under the name is put back to what nova writes into a clone and then probed; only a
+ * definite "no" is answered by clearing it away — the remains of a clone a crash cut in half —
+ * and by saying there is nothing here to use.
+ */
+async function reuseClone(path: string, options: BareCloneOptions): Promise<boolean> {
+  if (!existsSync(path)) return false;
+  if (!isFolder(path)) {
     // A clone is a folder. A file or a link under its name is not one of ours, and nothing in
     // it is worth keeping; the link is removed, never followed.
     removeTree(path);
-  } else if (existsSync(path)) {
-    await restoreClone({
-      clone: path,
-      remoteUrl: options.remoteUrl,
-      localPath: options.localPath,
-      env: options.env,
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
-      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
-    });
-    const probe = await probeClone(path, options);
-    if (probe.state === 'unknown') {
-      throw internalError(
-        `nova could not check the clone ${path}: ${probe.cause}`,
-        'Nothing was removed; the next run checks it again.',
-      );
-    }
-    if (probe.state === 'bare') {
-      await configureClone(path, options);
-      return path;
-    }
-    // Half a clone, left by a crash: nothing in it is worth keeping, so it is made again.
-    removeTree(path);
+    return false;
   }
 
+  await restoreClone({
+    clone: path,
+    remoteUrl: options.remoteUrl,
+    localPath: options.localPath,
+    env: options.env,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+  });
+  const probe = await probeClone(path, options);
+  if (probe.state === 'unknown') {
+    throw internalError(
+      `nova could not check the clone ${path}: ${probe.cause}`,
+      'Nothing was removed; the next run checks it again.',
+    );
+  }
+  if (probe.state === 'bare') {
+    await configureClone(path, options);
+    return true;
+  }
+  // Half a clone, left by a crash: nothing in it is worth keeping, so it is made again.
+  removeTree(path);
+  return false;
+}
+
+/**
+ * Builds a clone beside its name and moves it into place, and says whether this call is the one
+ * that did.
+ *
+ * The clone is made where nothing reads it, configured there, and moved onto the name by one
+ * rename: the folder under that name is always a clone whose config is the one nova wrote, and
+ * one that failed is cleared away rather than left half made for the next caller to find. A
+ * caller that finds the name taken — the same clone, made at the same time by another caller —
+ * answers false and leaves the winner's clone alone.
+ */
+async function makeClone(path: string, options: BareCloneOptions): Promise<boolean> {
+  const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
+
   mkdirSync(options.clonesDir, { recursive: true, mode: 0o700 });
+  sweepCloneTemps(options.clonesDir, options.repoId);
+  const temp = cloneTempPath(options.clonesDir, options.repoId);
+
   // A clone that must not reach the remote is seeded from the owner's working copy; everything
   // afterwards is the same, including the `origin` URL it records for later fetches.
   const seedFromLocal = options.seed === 'local';
   const source = seedFromLocal ? options.localPath : options.remoteUrl;
   const env = seedFromLocal ? localGitEnv(options.env) : await remoteEnv(options);
-  const cloned = await runCommand('git', [...GIT_HARDENED_ARGS, 'clone', '--bare', '--quiet', source, path], {
-    // A clone seeded over the network runs with the owner's own environment, so what no file may
-    // substitute is said again here.
-    env: { ...env, ...GIT_NO_SUBSTITUTES },
-    timeoutMs,
-    ...(options.signal === undefined ? {} : { signal: options.signal }),
-  });
-  if (cloned.failure !== null || cloned.code !== 0) {
-    throw internalError(
-      `nova could not clone ${source}: ${gitCause(cloned)}`,
-      seedFromLocal
-        ? "Check that the owner's working copy is still there; the submission is not fetched."
-        : 'Check the repository access; the next run tries again.',
-    );
+  try {
+    const cloned = await runCommand('git', [...GIT_HARDENED_ARGS, 'clone', '--bare', '--quiet', source, temp], {
+      // A clone seeded over the network runs with the owner's own environment, so what no file
+      // may substitute is said again here.
+      env: { ...env, ...GIT_NO_SUBSTITUTES },
+      timeoutMs,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+    if (cloned.failure !== null || cloned.code !== 0) {
+      throw internalError(
+        `nova could not clone ${source}: ${gitCause(cloned)}`,
+        seedFromLocal
+          ? "Check that the owner's working copy is still there; the submission is not fetched."
+          : 'Check the repository access; the next run tries again.',
+      );
+    }
+
+    await configureClone(temp, options);
+    if (moveIntoPlace(temp, path)) return true;
+  } catch (error) {
+    // Whatever went wrong, nothing is left under the name and nothing is left beside it.
+    removeTree(temp);
+    throw error;
   }
 
-  await configureClone(path, options);
-  return path;
+  // Another caller's clone reached the name first, so this copy is not needed.
+  removeTree(temp);
+  return false;
+}
+
+/**
+ * Moves a finished clone onto the name it is read by, and says whether this call is the one that
+ * put it there.
+ *
+ * One rename, of a folder in the same parent, so the name never holds a clone that is half made
+ * or one whose `origin` is not yet the remote. A rename refuses a folder that has anything in
+ * it, so a caller that finds another caller's clone under the name is told by that refusal
+ * rather than by a check it would have had to trust.
+ */
+function moveIntoPlace(temp: string, path: string): boolean {
+  try {
+    renameSync(temp, path);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOTEMPTY' || code === 'EEXIST') return false;
+    throw error;
+  }
+}
+
+/** The prefix a folder a clone is built in carries, under `clones/`, for one repository. */
+function cloneTempPrefix(repoId: string): string {
+  return `${TEMP_PREFIX}${repoId}.`;
+}
+
+/**
+ * Clears away the folders a clone was being built in by processes that are gone.
+ *
+ * A clone is built beside its name and moved into place, so a process killed in between leaves
+ * a folder nobody will move. Each such folder is named for the process that was building it: one
+ * whose process still runs is a clone being made right now — two callers can make the same clone
+ * at the same time — and is left alone. What is removed holds no refs anything reads, since
+ * nothing ever reads these folders for a clone; they are debris.
+ */
+function sweepCloneTemps(clonesDir: string, repoId: string): void {
+  let entries;
+  try {
+    entries = readdirSync(clonesDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const prefix = cloneTempPrefix(repoId);
+  for (const entry of entries) {
+    if (!entry.name.startsWith(prefix)) continue;
+    if (isRunning(Number.parseInt(entry.name.slice(prefix.length), 10))) continue;
+    removeTree(join(clonesDir, entry.name));
+  }
+}
+
+/** Whether a process id names a process this machine is still running. */
+function isRunning(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // A process this user may not signal is running all the same.
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }
 
 /** The refspec a fetch of `origin` updates the clone's own branch heads with. */
