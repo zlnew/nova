@@ -18,6 +18,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { internalError } from '../core/errors.ts';
 import type { BlobStore } from '../store/blobs.ts';
 import { isOpName } from '../service/ops.ts';
+import { restoreRecordKind } from '../audit/restore.ts';
 import { configApproveKind } from '../config/kind.ts';
 import { outsideAckKind } from '../poller/kind.ts';
 import { targetPauseKind, targetResumeKind } from '../registry/decision.ts';
@@ -137,6 +138,7 @@ export function createDecisionKinds(initial: readonly DecisionKind[] = []): Deci
  */
 export const BUILT_IN_DECISION_KINDS: readonly DecisionKind[] = [
   configApproveKind,
+  restoreRecordKind,
   outsideAckKind,
   passphraseResetKind,
   prOpenKind,

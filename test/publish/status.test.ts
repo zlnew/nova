@@ -268,6 +268,7 @@ test('FR-603.1 a row a crash left as an intent is posted again and reused, not d
       patchPull: () => Promise.reject(new Error('the process died')),
       mergePull: () => Promise.reject(new Error('the process died')),
       listStatuses: () => Promise.reject(new Error('the process died')),
+      listAllStatuses: () => Promise.reject(new Error('the process died')),
       postStatus: () => Promise.reject(new Error('the process died')),
     };
     await assert.rejects(
@@ -334,6 +335,10 @@ function lostAnswer(options: { readonly land: boolean }): {
       return Promise.resolve({ ok: false, kind: 'unreachable', status: 0, cause: `nothing answered for the status of ${sha}` });
     },
     listStatuses: () => {
+      counted.reads += 1;
+      return Promise.resolve({ ok: true, notModified: false, status: 200, body: [...held], etag: null });
+    },
+    listAllStatuses: () => {
       counted.reads += 1;
       return Promise.resolve({ ok: true, notModified: false, status: 200, body: [...held], etag: null });
     },
@@ -444,6 +449,10 @@ test('FR-603.1 a retry of a status whose answer was lost and whose read-back fai
         return Promise.resolve({ ok: true, notModified: false, status: 201, body: { id: 8, state: input.state, context: input.context, description: input.description }, etag: null });
       },
       listStatuses: () =>
+        flaky.reads
+          ? Promise.resolve({ ok: true, notModified: false, status: 200, body: [...held], etag: null })
+          : Promise.resolve({ ok: false, kind: 'unreachable', status: 0, cause: 'still flapping' }),
+      listAllStatuses: () =>
         flaky.reads
           ? Promise.resolve({ ok: true, notModified: false, status: 200, body: [...held], etag: null })
           : Promise.resolve({ ok: false, kind: 'unreachable', status: 0, cause: 'still flapping' }),

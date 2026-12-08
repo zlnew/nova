@@ -19,6 +19,13 @@ export interface CommandResult {
    * envelope and no rendering for it.
    */
   readonly silent?: boolean;
+  /**
+   * The exit code the invocation finishes with; 0 when absent.
+   *
+   * A report that found something to report is not a failed command: its outcome is a code a
+   * script gates on, and its payload is still the answer the caller asked for.
+   */
+  readonly exitCode?: number;
 }
 
 /** Global options every command receives. */
