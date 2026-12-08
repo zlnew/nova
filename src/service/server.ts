@@ -23,7 +23,7 @@ import { resolveStateLayout, type StateLayout } from './home.ts';
 import { createApiServer } from './http.ts';
 import { alreadyRunningError, claimInstance, inspectSocket, type InstanceGuard } from './instance.ts';
 import { createServiceLogger, type ServiceLogger } from './log.ts';
-import { auditOpHandlers } from '../audit/ops.ts';
+import { auditOpHandlers, restoreOpHandlers } from '../audit/ops.ts';
 import { createOpRegistry, type ServiceHandler } from './ops.ts';
 import { startUiListener, type UiListener } from '../ui/listener.ts';
 import { ensureStateDirectory, formatMode, secureSocket, SOCKET_MODE } from './permissions.ts';
@@ -211,6 +211,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       ...waiverOpHandlers(),
       ...outsideOpHandlers,
       ...auditOpHandlers,
+      ...restoreOpHandlers,
       ...nonTaskOpHandlers(),
     });
     for (const [op, handler] of Object.entries(options.handlers ?? {})) ops.register(op, handler);

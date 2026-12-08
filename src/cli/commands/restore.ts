@@ -12,7 +12,8 @@
  * that start is not part of the copy.
  */
 import { decisionRefusedError } from '../../core/errors.ts';
-import { RESTORE_RECORD_KIND } from '../../audit/names.ts';
+import { RESTORE_PREVIEW, RESTORE_RECORD_KIND } from '../../audit/names.ts';
+import type { RestorePointPreview } from '../../audit/restore.ts';
 import { callService } from '../client.ts';
 import { decideInTerminal } from '../terminal-decision.ts';
 import type { CliContext, CommandModule } from '../types.ts';
@@ -61,11 +62,19 @@ export const restoreModule: CommandModule = {
           cwd: context.cwd,
         });
         const seq = context.args.int('seq');
+        const where = seq === undefined ? { before: status.service.started_at } : { seq };
+
+        // The position the document counts to is read now and carried into the decision, so the
+        // count the owner confirms is the same one the commit rebuilds.
+        const preview = await callService<RestorePointPreview>(RESTORE_PREVIEW, where, {
+          env: context.env,
+          cwd: context.cwd,
+        });
 
         const committed = await decideInTerminal({
           kind: RESTORE_RECORD_KIND,
           subject: status.service.home,
-          input: seq === undefined ? { before: status.service.started_at } : { seq },
+          input: { ...where, head: preview.head },
           env: context.env,
           cwd: context.cwd,
         });

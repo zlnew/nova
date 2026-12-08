@@ -14,7 +14,7 @@
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { refusedError } from '../core/errors.ts';
-import { appendEvent } from '../core/events.ts';
+import { appendEvent, readChainHead } from '../core/events.ts';
 import type { DecisionKind, DecisionValues } from '../decisions/kinds.ts';
 import { ulid } from '../store/id.ts';
 import { RESTORE_RECORD_KIND } from './names.ts';
@@ -39,25 +39,55 @@ interface EventPoint {
   readonly subject: string;
 }
 
-/** The newest restore point, or null when the owner never recorded one. */
-export function restorePointOf(db: DatabaseSync): RestorePoint | null {
-  const row = db
-    .prepare(
-      `SELECT r.id AS id, r.last_seq AS last_seq, r.last_hash AS last_hash, COALESCE(d.created_at, r.created_at) AS decided_at
-         FROM restores r LEFT JOIN decisions d ON d.id = r.decision_id
-        ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1`,
-    )
-    .get() as Record<string, unknown> | undefined;
-  if (row === undefined) return null;
+/**
+ * The decisions whose `restore.recorded` event is in the chain.
+ *
+ * A restore point is a decision: the row alone says nothing, because a row somebody wrote into
+ * the file is not something the owner decided. What the chain holds is what says a decision
+ * happened, so both have to be there before an anchor is explained by the point.
+ */
+function recordedDecisions(db: DatabaseSync): Set<string> {
+  const decisions = new Set<string>();
+  for (const row of db.prepare("SELECT data_json FROM events WHERE type = 'restore.recorded'").iterate()) {
+    try {
+      const data: unknown = JSON.parse(String(row['data_json']));
+      const id = typeof data === 'object' && data !== null ? (data as Record<string, unknown>)['decision_id'] : undefined;
+      if (typeof id === 'string' && id !== '') decisions.add(id);
+    } catch {
+      // An event detail this build cannot read records no decision.
+    }
+  }
+  return decisions;
+}
 
-  const event = eventAt(db, Number(row['last_seq']));
-  return {
-    id: String(row['id']),
-    seq: Number(row['last_seq']),
-    hash: String(row['last_hash']),
-    at: event?.at ?? '',
-    decided_at: String(row['decided_at']),
-  };
+/**
+ * The newest restore point the owner really recorded, or null when there is none.
+ *
+ * The row and the decision it names must both be there: a `restores` row without its decision is
+ * a row somebody wrote, and it explains nothing (FR-411.3).
+ */
+export function restorePointOf(db: DatabaseSync): RestorePoint | null {
+  const recorded = recordedDecisions(db);
+  const rows = db
+    .prepare(
+      `SELECT r.id AS id, r.last_seq AS last_seq, r.last_hash AS last_hash, r.decision_id AS decision_id, d.created_at AS decided_at
+         FROM restores r JOIN decisions d ON d.id = r.decision_id
+        ORDER BY r.created_at DESC, r.rowid DESC`,
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  for (const row of rows) {
+    if (!recorded.has(String(row['decision_id']))) continue;
+    const event = eventAt(db, Number(row['last_seq']));
+    return {
+      id: String(row['id']),
+      seq: Number(row['last_seq']),
+      hash: String(row['last_hash']),
+      at: event?.at ?? '',
+      decided_at: String(row['decided_at']),
+    };
+  }
+  return null;
 }
 
 /** One event by position, or null when the chain does not hold it. */
@@ -123,30 +153,110 @@ function pointOf(db: DatabaseSync, input: DecisionValues): EventPoint {
   return event;
 }
 
+/** The most events one document counts; a chain longer than this is not a restore to confirm. */
+function eventsBetween(db: DatabaseSync, point: number, head: number): number {
+  const row = db
+    .prepare('SELECT COUNT(*) AS total FROM events WHERE seq > ? AND seq <= ?')
+    .get(point, head) as Record<string, unknown>;
+  return Number(row['total'] ?? 0);
+}
+
 /**
- * The restore record as an owner decision.
+ * How far the document counts, as the caller fixed it when it was prepared.
  *
- * The facts name the point and the event it lands on, which is what makes the document worth a
- * digest: the same command run over another chain would show another point, so the owner cannot
- * confirm one document and record another. How much of the chain lies after the point is not a
- * fact, because it moves whenever the service writes an event, and a document that changes while
- * the owner is reading it can never be confirmed.
+ * The upper bound travels in the decision's input, because the commit rebuilds the facts and
+ * anything read live would have moved by then: the service writes events while the owner reads.
+ * It may not end before the point it counts from, and it may not run past the chain the store
+ * still holds, because either one would count something that is not there.
  */
+function boundOf(db: DatabaseSync, input: DecisionValues, point: EventPoint): number {
+  const head = input['head'];
+  if (head === undefined) {
+    throw refusedError(
+      'A restore record counts the events after the point up to a fixed position, and none was given.',
+      'Read the preview first: it answers the point and the "head" to count from, and a document that read the chain live would change while it is being confirmed.',
+    );
+  }
+  if (typeof head !== 'number' || !Number.isSafeInteger(head) || head < 1) {
+    throw refusedError('The position a restore record counts to is a whole number from 1 up.');
+  }
+  if (head < point.seq) {
+    throw refusedError(
+      `A restore record cannot count to ${String(head)}, which is before the point it records at ${String(point.seq)}.`,
+    );
+  }
+  const chain = readChainHead(db);
+  if (chain === null || head > chain.seq) {
+    throw refusedError(
+      `The chain ends at ${chain === null ? 'no event' : String(chain.seq)}, so a restore record cannot count to ${String(head)}.`,
+    );
+  }
+  return head;
+}
+
+/**
+ * What the owner is shown, and what the preview answers: the point, and the chain after it.
+ *
+ * The document names the point and the event it lands on, which is what makes it worth a digest —
+ * the same command run over another chain would show another point — and how much of the chain
+ * lies after it, counted to the position the caller fixed. That count is what tells the owner how
+ * much work the copy does not hold (FR-411.3).
+ */
+export function restoreFacts(db: DatabaseSync, subject: string, input: DecisionValues): DecisionValues {
+  const event = pointOf(db, input);
+  const head = boundOf(db, input, event);
+  return {
+    subject,
+    seq: event.seq,
+    hash: event.hash,
+    at: event.at,
+    type: event.type,
+    event_subject: event.subject,
+    head,
+    events_after: eventsBetween(db, event.seq, head),
+    rule: 'an unmatched anchor beyond this point, dated before this decision, is reported as lost in restore',
+  };
+}
+
+/** What a preview answers: the same document, narrowed to the numbers a caller needs. */
+export interface RestorePointPreview {
+  readonly seq: number;
+  readonly hash: string;
+  readonly at: string;
+  /** The position the document counts to: the chain's head when the preview was read. */
+  readonly head: number;
+  readonly events_after: number;
+}
+
+/**
+ * The point a record would name now, and the position it would count to.
+ *
+ * A caller that prepares a restore record asks for this first, so the document it confirms and
+ * the one the commit rebuilds are counted over the same part of the chain.
+ */
+export function previewRestorePoint(db: DatabaseSync, input: DecisionValues): RestorePointPreview {
+  const chain = readChainHead(db);
+  if (chain === null) {
+    throw refusedError(
+      'The chain holds no event, so there is no restore point.',
+      'A restore records where a backup left the chain; an empty chain has nothing to record.',
+    );
+  }
+  const facts = restoreFacts(db, '', { ...input, head: chain.seq });
+  return {
+    seq: Number(facts['seq']),
+    hash: String(facts['hash']),
+    at: String(facts['at']),
+    head: Number(facts['head']),
+    events_after: Number(facts['events_after']),
+  };
+}
+
+/** The restore record as an owner decision. */
 export const restoreRecordKind: DecisionKind = {
   name: RESTORE_RECORD_KIND,
 
-  facts: (db, subject, input) => {
-    const event = pointOf(db, input);
-    return {
-      subject,
-      seq: event.seq,
-      hash: event.hash,
-      at: event.at,
-      type: event.type,
-      event_subject: event.subject,
-      rule: 'an unmatched anchor beyond this point, dated before this decision, is reported as lost in restore',
-    };
-  },
+  facts: (db, subject, input) => restoreFacts(db, subject, input),
 
   effect: (db, decision) => {
     const seq = decision.facts['seq'];

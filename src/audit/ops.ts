@@ -16,10 +16,13 @@ import type { GitHubAccounts } from '../github/accounts.ts';
 import { RETRY_DEADLINE_MS } from '../publish/publish.ts';
 import { createGitHubApi, type StatusPayload } from '../publish/client.ts';
 import { systemClock, type GitHubLimiter } from '../publish/limiter.ts';
+import { usageError } from '../core/errors.ts';
+import type { DecisionValues } from '../decisions/kinds.ts';
 import type { ServiceHandler } from '../service/ops.ts';
 import type { AuditHead, AuditRead, AuditReader } from './audit.ts';
 import { runAudit } from './audit.ts';
-import { AUDIT_OP } from './names.ts';
+import { AUDIT_OP, RESTORE_PREVIEW } from './names.ts';
+import { previewRestorePoint } from './restore.ts';
 
 /** What the audit needs from the service that a database does not hold. */
 export interface AuditGitHubDeps {
@@ -53,11 +56,13 @@ function repoOf(db: DatabaseSync, repoId: string): RepoRef | null {
   };
 }
 
+/** One status as the audit reads it: the anchor, who posted it, and when GitHub dated it. */
 function statusOf(status: StatusPayload): {
   id: string;
   state: string;
   context: string;
   description: string;
+  creator: string;
   createdAt: string;
 } {
   return {
@@ -65,8 +70,9 @@ function statusOf(status: StatusPayload): {
     state: status.state,
     context: status.context,
     description: status.description,
-    // The statuses endpoint orders by creation and does not date each entry in this build's
-    // payload; an instant that cannot be read is treated as unknown by every comparison.
+    creator: status.creator ?? '',
+    // A restore point is compared with the date GitHub gives the status. An answer that carries
+    // none leaves the date unknown, and every comparison treats it as such.
     createdAt: status.created_at ?? '',
   };
 }
@@ -94,7 +100,9 @@ export function auditReader(deps: AuditGitHubDeps, db: DatabaseSync): AuditReade
       ...(deps.signal === undefined ? {} : { signal: deps.signal }),
     });
 
-    const answer = await api.listStatuses(head.sha);
+    // Every page: the oldest anchor on a long-lived head is not on the first one, and a read that
+    // stopped at the first page would report a status Nova recorded as one GitHub lost.
+    const answer = await api.listAllStatuses(head.sha);
     if (!answer.ok) return { ok: false, cause: answer.cause };
     if (answer.notModified) {
       // A read with no etag is never answered conditionally; if it were, nothing was read.
@@ -128,4 +136,30 @@ export const auditOpHandlers: Record<string, ServiceHandler> = {
           );
     return runAudit({ db: context.db, blobsRoot: join(context.info.home, 'blobs'), read });
   },
+};
+
+/** The members of a preview request this build reads. */
+function previewInput(body: unknown): DecisionValues {
+  if (body === undefined || body === null) return {};
+  if (typeof body !== 'object' || Array.isArray(body)) {
+    throw usageError(
+      `${RESTORE_PREVIEW} expects one JSON object.`,
+      `Send {"seq": <n>} to name the event a backup ends at, or {"before": "<instant>"} to take the last one before it.`,
+    );
+  }
+  const given = body as Record<string, unknown>;
+  const input: DecisionValues = {};
+  if (given['seq'] !== undefined) input['seq'] = given['seq'];
+  if (given['before'] !== undefined) input['before'] = given['before'];
+  return input;
+}
+
+/**
+ * The read a restore record is prepared from: the point, and the position it counts to.
+ *
+ * It answers any client, because it changes nothing; what it is for is to fix the document a
+ * decision is confirmed against before the service writes another event.
+ */
+export const restoreOpHandlers: Record<string, ServiceHandler> = {
+  [RESTORE_PREVIEW]: (request, context) => previewRestorePoint(context.db, previewInput(request.body)),
 };
