@@ -104,7 +104,7 @@ a { color: var(--accent); text-underline-offset: 0.18em; }
   display: flex;
   flex: 1;
   flex-direction: column;
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   font-weight: 600;
   gap: 0.15rem;
   justify-content: center;

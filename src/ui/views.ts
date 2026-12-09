@@ -190,7 +190,9 @@ function pullUrls(db: DatabaseSync): ReadonlyMap<string, string> {
 
 /** One item of the decision list, as the owner reads it. */
 function decisionRow(item: NeededDecision): string {
-  const lines = [`<span class="head">${text(item.subject)}</span>`, `<span class="sub">${text(item.cause)}</span>`];
+  // A decision about a task is named by the task, so its heading is the way into the task page.
+  const heading = item.task !== undefined && item.task === item.subject ? link(`/tasks/${encodeURIComponent(item.task)}`, text(item.subject)) : text(item.subject);
+  const lines = [`<span class="head">${heading}</span>`, `<span class="sub">${text(item.cause)}</span>`];
   const where: string[] = [];
   if (item.repo !== '') where.push(`<code>${text(item.repo)}</code>`);
   if (item.task !== undefined) {

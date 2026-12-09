@@ -118,9 +118,11 @@ test('FR-804.7 the UI serves a web app manifest and its icons, and every page li
     for (const wanted of [['192x192', 'any'], ['512x512', 'any'], ['512x512', 'maskable']] as const) {
       assert.ok(icons.some((icon) => icon.sizes === wanted[0] && icon.purpose === wanted[1] && icon.type === 'image/png'), `an ${wanted[1]} icon of ${wanted[0]}`);
     }
-    for (const icon of icons) {
-      const file = await send(site.port, icon.src, { headers: { host: `127.0.0.1:${site.port}` } });
-      assert.equal(file.status, 200, `${icon.src} is served`);
+    for (const src of [...icons.map((icon) => icon.src), '/icons/apple-touch-icon.png']) {
+      const file = await send(site.port, src, { headers: { host: `127.0.0.1:${site.port}` } });
+      assert.equal(file.status, 200, `${src} is served`);
+      assert.equal(file.headers['content-type'], 'image/png', `${src} is an image`);
+      assert.match(String(file.headers['cache-control']), /max-age=/, `${src} may be cached`);
     }
 
     for (const page of site.pages) {
@@ -179,6 +181,16 @@ test('FR-804.7 the UI registers no service worker and answers only for its own h
     for (const page of site.pages) assert.doesNotMatch(page.html, /serviceWorker|navigator\./, `${page.name} registers nothing`);
     const stranger = await send(site.port, MANIFEST_PATH, { headers: { host: 'example.test' } });
     assert.equal(stranger.status, 403, 'the manifest is not served to a host that was not allowed');
+  } finally {
+    await site.dispose();
+  }
+});
+
+test('a decision about a task names the task as a link to its page', async () => {
+  const site = await everyPage();
+  try {
+    const decisions = site.pages.find((page) => page.path === '/decisions')?.html ?? '';
+    assert.match(decisions, /<span class="head"><a href="\/tasks\/APP-1">APP-1<\/a><\/span>/, 'the heading of a task decision is the way into the task');
   } finally {
     await site.dispose();
   }
