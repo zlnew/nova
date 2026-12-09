@@ -143,13 +143,16 @@ test('NFR-13.2 every view stays under 100 KB, asks for nothing outside itself an
 
       assert.doesNotMatch(answer.text, /<script/i, 'no script');
       assert.doesNotMatch(answer.text, /\ssrc\s*=/i, 'no source to fetch');
-      assert.doesNotMatch(answer.text, /<link\b/i, 'no stylesheet to fetch');
+      assert.doesNotMatch(answer.text, /<link\b(?![^>]*\brel="(?:manifest|apple-touch-icon|icon)")/i, 'no stylesheet to fetch: the manifest and the icons are the only links the head carries (FR-804.7)');
       assert.doesNotMatch(answer.text, /@import|url\(/i, 'and the inline sheet fetches nothing');
       assert.doesNotMatch(answer.text, /<iframe|<object|<embed/i, 'nothing is embedded from elsewhere');
       // A link the reader may follow is the only place a URL appears; the page itself asks
       // for no file, so nothing remains once the links are taken out.
       const withoutLinks = answer.text.replace(/href="[^"]*"/g, '');
       assert.doesNotMatch(withoutLinks, /https?:\/\//i, `${view.name} names a URL outside its links`);
+      for (const head of answer.text.matchAll(/<link\b[^>]*>/gi)) {
+        assert.match(head[0], /\bhref="\/(?!\/)/, `${view.name}: a link in the head points at this listener, not elsewhere`);
+      }
 
       assert.match(String(answer.headers['content-security-policy']), /default-src 'none'/, 'the page is served with no way to load anything');
     }
