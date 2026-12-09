@@ -49,7 +49,9 @@ after(async () => {
   await stand.close();
 });
 
-for (const check of ALL_CHECKS) test(check.title, () => check.run(suite));
+// The real suite names each check by its row id. Here the same bodies run against the stand-in, so
+// the title says so and carries no id: a test that cites an id claims to prove that requirement.
+for (const check of ALL_CHECKS) test(`the stand-in answers the check: ${check.title.replace(/^T-GH-\d+ /, '')}`, () => check.run(suite));
 
 test('a second run against the same repository starts from the commit it already holds', async () => {
   const again = await openSuite(env);
