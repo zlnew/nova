@@ -131,6 +131,19 @@ function value(input: string | null | undefined): string {
   return input === null || input === undefined || input === '' ? '—' : text(input);
 }
 
+/** How a task state reads at a glance: a word, never a colour alone. */
+function stateChip(state: string): string {
+  const kind =
+    state === 'COMPLETED' || state === 'VERIFIED'
+      ? 'ok'
+      : state === 'NEEDS_APPROVAL' || state === 'BLOCKED' || state === 'CHANGES_REQUESTED'
+        ? 'bad'
+        : state === 'VERIFYING' || state === 'SUBMITTED' || state === 'IN_PROGRESS' || state === 'REVIEW'
+          ? 'info'
+          : 'neutral';
+  return `<span class="chip ${kind}">${text(state)}</span>`;
+}
+
 /** The link to one record, or a dash when the record itself is missing. */
 function optionalLink(href: string | null, name: string): string {
   return href === null ? value(null) : link(href, text(name));
@@ -177,14 +190,16 @@ function pullUrls(db: DatabaseSync): ReadonlyMap<string, string> {
 
 /** One item of the decision list, as the owner reads it. */
 function decisionRow(item: NeededDecision): string {
-  const parts = [`<span class="label">${escapeHtml(item.kind)}</span>`, text(item.subject), ' — ', text(item.cause)];
-  if (item.repo !== '') parts.push(` <code>${text(item.repo)}</code>`);
+  const lines = [`<span class="head">${text(item.subject)}</span>`, `<span class="sub">${text(item.cause)}</span>`];
+  const where: string[] = [];
+  if (item.repo !== '') where.push(`<code>${text(item.repo)}</code>`);
   if (item.task !== undefined) {
-    parts.push(' ', link(`/tasks/${encodeURIComponent(item.task)}`, text(item.task)));
-    if (item.state !== undefined) parts.push(` (${text(item.state)})`);
+    if (item.task !== item.subject) where.push(link(`/tasks/${encodeURIComponent(item.task)}`, text(item.task)));
+    if (item.state !== undefined) where.push(stateChip(item.state));
   }
-  if (item.pr !== undefined) parts.push(' ', link(item.pr, 'pull request'));
-  return `<p class="row">${parts.join('')}</p>`;
+  if (item.pr !== undefined) where.push(link(item.pr, 'pull request'));
+  if (where.length > 0) lines.push(`<span class="sub">${where.join(' ')}</span>`);
+  return `<p class="row item"><span class="label">${escapeHtml(item.kind)}</span>${lines.join('')}</p>`;
 }
 
 /**
@@ -252,7 +267,7 @@ export function decisionsPage(input: ViewInput): string {
     'Nothing was recorded.',
   );
 
-  return page('Needs your decision', target.finish());
+  return page('Needs your decision', target.finish(), 'decisions');
 }
 
 /**
@@ -289,7 +304,7 @@ export function workspacesPage(input: ViewInput): string {
     }
   }
   rows(target, rendered, 'No workspace is registered yet.');
-  return page('Workspaces', target.finish());
+  return page('Workspaces', target.finish(), 'workspaces');
 }
 
 /** Every config version a repo has had, newest first. */
@@ -407,7 +422,7 @@ export function projectPage(input: ViewInput, slug: string): string {
     rows(target, coverageRows(input, [repo.id], shown.project.slug), 'No requirement was judged on this repo yet.');
   }
 
-  return page(shown.project.slug, target.finish());
+  return page(shown.project.slug, target.finish(), 'workspaces');
 }
 
 /** The URL of one pull request in a repo named `owner/name`. */
@@ -479,14 +494,15 @@ export function tasksPage(input: ViewInput, filter: { readonly state?: string | 
 
   target.add('<h1>Tasks</h1>');
   target.add(
-    `<form method="get" action="/tasks"><label for="state">State</label>` +
+    `<details${filter.state !== undefined || filter.project !== undefined ? ' open' : ''}><summary>Filter</summary>` +
+      `<form method="get" action="/tasks"><label for="state">State</label>` +
       `<select id="state" name="state"><option value="">any state</option>` +
       TASK_STATES.map(
         (state) => `<option value="${state}"${filter.state === state ? ' selected' : ''}>${state}</option>`,
       ).join('') +
       `</select><label for="project">Project</label>` +
       `<input id="project" name="project" type="text" value="${filter.project === undefined ? '' : escapeHtml(filter.project)}">` +
-      `<button type="submit">Show these tasks</button></form>`,
+      `<button type="submit">Show these tasks</button></form></details>`,
   );
 
   if (tasks.length === 0) {
@@ -501,16 +517,17 @@ export function tasksPage(input: ViewInput, filter: { readonly state?: string | 
       matching.map((task) => {
         const pull = urls.get(task.key);
         return (
-          `<p class="row">${link(`/tasks/${encodeURIComponent(task.key)}`, text(task.key))} ` +
-          `${text(task.objective)} — ${text(task.repo)}, ${text(task.source)} → ${text(task.target)}` +
-          `${pull === undefined ? '' : `, ${link(pull, 'pull request')}`}</p>`
+          `<p class="row item"><span class="head">${link(`/tasks/${encodeURIComponent(task.key)}`, text(task.key))}</span>` +
+          `${text(task.objective)}` +
+          `<span class="sub">${text(task.repo)} · ${text(task.source)} → ${text(task.target)}` +
+          `${pull === undefined ? '' : ` · ${link(pull, 'pull request')}`}</span></p>`
         );
       }),
       'No task answers this filter.',
     );
   }
 
-  return page('Tasks', target.finish());
+  return page('Tasks', target.finish(), 'tasks');
 }
 
 /** One task: what it is, where it stands, how it got there, and what its last run found. */
@@ -520,7 +537,7 @@ export function taskPage(input: ViewInput, key: string): string {
   target.add(`<h1>${text(task.key)}</h1>`);
   target.add(`<p class="subject">${text(task.objective)}</p>`);
 
-  target.add(row('state', `${text(task.state)}${task.failures === 0 ? '' : `, ${String(task.failures)} failed verification(s)`}`));
+  target.add(row('state', `${stateChip(task.state)}${task.failures === 0 ? '' : ` ${String(task.failures)} failed verification(s)`}`));
   target.add(row('repo', text(task.repo)));
   target.add(row('branches', `${text(task.source)} → ${text(task.target)}${task.source_base === null ? '' : `, from ${text(task.source_base)}`}`));
   target.add(row('project', text(task.project)));
@@ -552,7 +569,7 @@ export function taskPage(input: ViewInput, key: string): string {
   target.add('<h2>Report</h2>');
   rows(target, reportRows(input, id), 'No report is filed for this task yet.');
 
-  return page(task.key, target.finish());
+  return page(task.key, target.finish(), 'tasks');
 }
 
 /** The evidence of the run that last judged a task, one row per gate. */
@@ -630,7 +647,7 @@ export function reportsPage(input: ViewInput): string {
     ),
     'No report is filed yet. One is written when a task completes or is blocked.',
   );
-  return page('Reports', target.finish());
+  return page('Reports', target.finish(), 'reports');
 }
 
 /** The one report row a page shows, with what it is about. */
@@ -687,5 +704,5 @@ export function reportPage(input: ViewInput, id: string): string {
   if (shown.left > 0) {
     target.add(`<p class="meta">${String(shown.left)} more character${shown.left === 1 ? '' : 's'} of this report not shown: the page holds the first ${String(REPORT_BUDGET)} bytes. The whole text is in "nova report show".</p>`);
   }
-  return page(report.name, target.finish());
+  return page(report.name, target.finish(), 'reports');
 }

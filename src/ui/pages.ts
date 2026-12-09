@@ -7,6 +7,8 @@
  */
 import type { ShownDecision } from '../decisions/kinds.ts';
 import { renderFacts } from '../decisions/render.ts';
+import { MANIFEST_PATH } from './pwa.ts';
+import { STYLE, THEME_DARK, THEME_LIGHT } from './style.ts';
 
 /** The characters that would end an attribute or open a tag. */
 export function escapeHtml(text: string): string {
@@ -59,51 +61,53 @@ export function text(value: string): string {
   return escapeHtml(flat.length > MAX_TEXT ? `${flat.slice(0, MAX_TEXT)}…` : flat);
 }
 
-const STYLE = `
-  :root { color-scheme: light dark; }
-  body { font: 16px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 52rem; padding: 2rem 1rem 4rem; }
-  nav { border-bottom: 1px solid #8884; font-size: 0.9rem; margin: 0 0 1.5rem; padding-bottom: 0.75rem; }
-  nav a { margin-right: 1rem; }
-  h1 { font-size: 1.4rem; margin: 0 0 0.25rem; }
-  h2 { font-size: 1.1rem; margin: 1.5rem 0 0.25rem; }
-  .subject { font-family: ui-monospace, monospace; margin: 0 0 1rem; }
-  .meta { color: #666; font-size: 0.9rem; margin: 0 0 1rem; }
-  .row { margin: 0.15rem 0; overflow-wrap: anywhere; }
-  .label { font-weight: 600; margin-right: 0.5rem; }
-  code, pre { font-family: ui-monospace, monospace; }
-  pre { background: #00000010; border-radius: 6px; overflow-x: auto; padding: 1rem; white-space: pre-wrap; word-break: break-word; }
-  form { border-top: 1px solid #8884; margin-top: 1.5rem; padding-top: 1.5rem; }
-  label { display: block; font-weight: 600; margin: 0.75rem 0 0.25rem; }
-  input, select { box-sizing: border-box; font: inherit; padding: 0.4rem; width: 100%; }
-  button { font: inherit; margin-top: 1.25rem; padding: 0.5rem 1rem; }
-  .notice { border-left: 4px solid currentColor; padding-left: 1rem; }
-`;
-
 /** The views every page links to, so a reader is never stuck on one of them. */
 const NAV = [
-  ['/decisions', 'Needs your decision'],
-  ['/workspaces', 'Workspaces'],
-  ['/tasks', 'Tasks'],
-  ['/reports', 'Reports'],
+  ['decisions', '/decisions', 'Decisions', 'M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0'],
+  ['workspaces', '/workspaces', 'Workspaces', 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'],
+  ['tasks', '/tasks', 'Tasks', 'M9 6h11M9 12h11M9 18h11M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2'],
+  ['reports', '/reports', 'Reports', 'M7 3h8l4 4v14H7zM14 3v5h5M10 13h6M10 17h6'],
 ] as const;
 
-function nav(): string {
-  return `<nav>${NAV.map(([path, name]) => `<a href="${path}">${name}</a>`).join('')}</nav>`;
+/** The view a page belongs to, so its tab can say where the reader is. */
+export type ViewName = (typeof NAV)[number][0];
+
+function nav(active: ViewName | undefined): string {
+  const tabs = NAV.map(
+    ([name, path, label, icon]) =>
+      `<a href="${path}"${name === active ? ' aria-current="page"' : ''}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="${icon}"/></svg><span>${label}</span></a>`,
+  ).join('');
+  return `<div class="rail"><header class="top"><a class="brand" href="/decisions">nova</a></header><nav class="tabs" aria-label="Views">${tabs}</nav></div>`;
 }
 
-/** One whole page: the head, the one inline stylesheet and the views above the body. */
-export function page(title: string, body: string): string {
+/**
+ * One whole page: the head, the one inline stylesheet, the navigation and the views above the body.
+ *
+ * The head makes the page a web app: the manifest, the theme colour of the browser bar in the
+ * light and the dark scheme, and the touch icon (FR-804.7). No script is ever added.
+ */
+export function page(title: string, body: string, active?: ViewName): string {
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="${THEME_LIGHT}" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="${THEME_DARK}" media="(prefers-color-scheme: dark)">
+<meta name="color-scheme" content="light dark">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="manifest" href="${MANIFEST_PATH}">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
 <title>${escapeHtml(title)} · nova</title>
 <style>${STYLE}</style>
 </head>
 <body>
-${nav()}
+${nav(active)}
+<main>
 ${body}
+</main>
 </body>
 </html>
 `;
@@ -136,6 +140,7 @@ export function decisionPage(input: DecisionPageInput): string {
       `<button type="submit">Record this decision</button>`,
       `</form>`,
     ].join('\n'),
+    'decisions',
   );
 }
 
@@ -154,6 +159,7 @@ export function donePage(input: DonePageInput): string {
       `<h1>Decision recorded</h1>`,
       `<p class="notice">${escapeHtml(input.kind)} on <code>${escapeHtml(input.subject)}</code>, digest <code>${escapeHtml(input.digest)}</code>, at ${escapeHtml(input.at)}.</p>`,
     ].join('\n'),
+    'decisions',
   );
 }
 

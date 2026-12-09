@@ -19,6 +19,7 @@ import type { DecisionKinds } from '../decisions/kinds.ts';
 import { envOf } from '../decisions/ops.ts';
 import type { ServiceContext } from '../service/context.ts';
 import { submitUiDecision } from './decide.ts';
+import { iconAt, manifestJson, MANIFEST_PATH } from './pwa.ts';
 import { assertOwnHost, assertSameOriginDecision, NO_ALLOWANCE, parseAllowedOrigins, UI_HOST, uiOrigin, type UiAllowance } from './origin.ts';
 import { decisionPage, donePage, noticePage } from './pages.ts';
 import { decisionsPage, projectPage, reportPage, reportsPage, taskPage, tasksPage, workspacesPage } from './views.ts';
@@ -53,7 +54,7 @@ const HTML_HEADERS: Readonly<Record<string, string>> = {
   'cache-control': 'no-store',
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'no-referrer',
-  'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; manifest-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
 };
 
 export interface UiListenerOptions {
@@ -157,6 +158,16 @@ async function handle(
     if (match === null) {
       if (request.method !== 'GET' && request.method !== 'HEAD') {
         sendHtml(response, 405, noticePage({ title: 'Method not allowed', message: `${request.method ?? 'That method'} is not served here.` }));
+        return;
+      }
+      // The manifest and its icons carry no state, so they are the one thing served without a view.
+      if (path === MANIFEST_PATH) {
+        sendAsset(response, Buffer.from(manifestJson(), 'utf8'), 'application/manifest+json; charset=utf-8');
+        return;
+      }
+      const icon = iconAt(path);
+      if (icon !== undefined) {
+        sendAsset(response, icon, 'image/png');
         return;
       }
       if (path === HOME_PATH) {
@@ -377,6 +388,18 @@ function titleOf(status: number): string {
   if (status === 405) return 'Method not allowed';
   if (status === 503) return 'The service is not ready';
   return 'Something went wrong';
+}
+
+/** A file that never changes between releases: the manifest or an icon. */
+function sendAsset(response: ServerResponse, body: Buffer, type: string): void {
+  if (response.writableEnded) return;
+  response.writeHead(200, {
+    'cache-control': 'public, max-age=3600',
+    'x-content-type-options': 'nosniff',
+    'content-type': type,
+    'content-length': body.length,
+  });
+  response.end(body);
 }
 
 function sendHtml(response: ServerResponse, status: number, html: string, extra: Readonly<Record<string, string>> = {}): void {
