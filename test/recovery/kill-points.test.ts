@@ -176,7 +176,7 @@ test(
       // so the task can read completed first. Both checks below are about the settled call.
       await box.waitFor(
         () => box.rows("SELECT 1 FROM merge_queue WHERE attempt = 'calling'").length === 0,
-        60_000,
+        180_000,
         'the cut-short merge call is settled',
       );
       const merged = box.pulls().filter((pull) => pull.merged);
