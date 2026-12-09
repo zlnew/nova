@@ -4,7 +4,7 @@ description: Work a Nova task from claim to submission. Pick ready work, claim i
 license: MIT
 compatibility: "Requires the nova CLI on PATH and a running `nova serve`"
 metadata:
-  version: "0.0.0"
+  version: "1.0.0"
   author: "zlnew"
 ---
 
