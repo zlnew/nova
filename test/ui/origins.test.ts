@@ -67,6 +67,10 @@ test('FR-804.5 a value that is not a bare http or https origin is refused, namin
   assert.deepEqual([...parseAllowedOrigins([TAILNET, 'http://100.64.0.7:7477']).hosts].sort(), ['100.64.0.7:7477', 'nova.example.ts.net:7477']);
   for (const value of [
     'https://*.ts.net',
+    'https://%2A.ts.net',
+    'https://nova.example.ts.net:7477?',
+    'https://nova.example.ts.net:7477#',
+    'https://@nova.example.ts.net:7477',
     'https://nova.example.ts.net:7477/ui',
     'https://nova.example.ts.net:7477?x=1',
     'https://nova.example.ts.net:7477#top',
@@ -95,6 +99,10 @@ test('FR-804.5 nova serve takes --allow-origin once per origin and stops at star
     command: 'serve',
   } as unknown as Parameters<typeof run>[0];
   await assert.rejects(async () => run(context), /--allow-origin "https:\/\/nova\.example\.ts\.net:7477\/x"/);
+});
+
+test('FR-804.5 an origin is stored in the form that is enforced', () => {
+  assert.deepEqual([...parseAllowedOrigins(['HTTPS://Nova.Example.TS.net:443']).origins], ['https://nova.example.ts.net']);
 });
 
 test('FR-804.5 nova status lists the allowed origins', () => {

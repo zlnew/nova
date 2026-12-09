@@ -54,7 +54,8 @@ export function parseAllowedOrigins(values: readonly string[]): UiAllowance {
         'Pass a bare origin such as https://nova.example.ts.net:7477, with its scheme and no path.',
       );
     };
-    if (value.includes('*')) bad('a wildcard is not allowed');
+    if (value.includes('*') || value.includes('%')) bad('a wildcard or an encoded character is not allowed');
+    if (/[?#@]/.test(value)) bad('it must not carry a user name, a query or a fragment');
     let url: URL;
     try {
       url = new URL(value);

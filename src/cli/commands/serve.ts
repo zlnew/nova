@@ -26,8 +26,8 @@ export const serveModule: CommandModule = {
         }
 
         // A value that is not a bare origin stops the start here, before anything is bound.
-        const allowedOrigins = context.args.getAll('allow-origin');
-        parseAllowedOrigins(allowedOrigins);
+        // What is stored is the normalised form, so `nova status` shows what is enforced.
+        const allowedOrigins = [...parseAllowedOrigins(context.args.getAll('allow-origin')).origins];
 
         await runService({
           env: context.env,
