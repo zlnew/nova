@@ -31,7 +31,7 @@ export function renderStatus(status: StatusPayload): string {
     ['log', service.log],
     [
       'settings',
-      `ui_port ${service.settings.ui_port}, parallel ${service.settings.parallel}, notify ${yesNo(service.settings.notify)}`,
+      `ui_port ${service.settings.ui_port}, parallel ${service.settings.parallel}, notify ${yesNo(service.settings.notify)}, allowed origins ${(service.settings.allowed_origins ?? []).length === 0 ? 'none' : (service.settings.allowed_origins ?? []).join(' ')}`,
     ],
     [
       'counts',

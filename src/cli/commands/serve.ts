@@ -9,6 +9,7 @@ import { usageError } from '../../core/errors.ts';
 import { notifySendNotifier } from '../../notify/send.ts';
 import { DEFAULT_SETTINGS } from '../../service/settings.ts';
 import { MAX_PORT, SERVE_COMMAND, SERVE_VERB } from './serve-verb.ts';
+import { parseAllowedOrigins } from '../../ui/origin.ts';
 import { runService } from '../../service/server.ts';
 import type { CommandModule } from '../types.ts';
 import { VERSION } from '../version.ts';
@@ -24,6 +25,10 @@ export const serveModule: CommandModule = {
           throw usageError(`--ui-port must be at most ${MAX_PORT}, got ${uiPort}.`, 'Pass a free TCP port.');
         }
 
+        // A value that is not a bare origin stops the start here, before anything is bound.
+        // What is stored is the normalised form, so `nova status` shows what is enforced.
+        const allowedOrigins = [...parseAllowedOrigins(context.args.getAll('allow-origin')).origins];
+
         await runService({
           env: context.env,
           version: VERSION,
@@ -33,6 +38,7 @@ export const serveModule: CommandModule = {
             ui_port: uiPort,
             parallel: context.args.int('parallel') ?? DEFAULT_SETTINGS.parallel,
             notify: !context.args.has('no-notify'),
+            ...(allowedOrigins.length === 0 ? {} : { allowed_origins: allowedOrigins }),
           },
           onStart: (service) => {
             if (context.options.json) return;

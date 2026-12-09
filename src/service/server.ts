@@ -237,7 +237,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     // The UI is bound after the socket and before the service says it is up, so a refused UI
     // port leaves no start behind.
     if (options.ui !== undefined) {
-      ui = await startUiListener({ context, kinds, port: options.ui.port });
+      ui = await startUiListener({ context, kinds, port: options.ui.port, allowedOrigins: settings.allowed_origins ?? [] });
     }
 
     log.write({

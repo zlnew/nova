@@ -24,7 +24,7 @@ export const SERVE_VERB: Omit<VerbSpec, 'run'> = {
   verb: null,
   command: 'serve',
   summary: 'Run the service: it holds the database, the API socket and, later, the UI',
-  usage: 'nova serve [--ui-port 7477] [--parallel 2] [--no-notify]',
+  usage: 'nova serve [--ui-port 7477] [--parallel 2] [--no-notify] [--allow-origin <origin>]...',
   positionals: [],
   flags: [
     {
@@ -44,6 +44,13 @@ export const SERVE_VERB: Omit<VerbSpec, 'run'> = {
       description: 'Verification runs side by side (default 2)',
     },
     { name: 'no-notify', kind: 'boolean', description: 'Do not send desktop notifications' },
+    {
+      name: 'allow-origin',
+      kind: 'string',
+      placeholder: '<origin>',
+      repeatable: true,
+      description: 'Also answer, and take decisions from, this origin, e.g. https://nova.example.ts.net:7477; the UI still binds 127.0.0.1 only',
+    },
   ],
-  examples: ['nova serve', 'nova serve --parallel 4 --no-notify'],
+  examples: ['nova serve', 'nova serve --parallel 4 --no-notify', 'nova serve --allow-origin https://nova.example.ts.net:7477'],
 };

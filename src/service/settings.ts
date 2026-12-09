@@ -11,6 +11,8 @@ export interface ServiceSettings {
   readonly parallel: number;
   /** Whether desktop notifications are enabled. */
   readonly notify: boolean;
+  /** Origins the owner allowed for the UI besides its own address (FR-804.5). */
+  readonly allowed_origins?: readonly string[];
 }
 
 /** Defaults of `nova serve`. */

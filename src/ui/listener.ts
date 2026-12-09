@@ -19,7 +19,7 @@ import type { DecisionKinds } from '../decisions/kinds.ts';
 import { envOf } from '../decisions/ops.ts';
 import type { ServiceContext } from '../service/context.ts';
 import { submitUiDecision } from './decide.ts';
-import { assertOwnHost, assertSameOriginDecision, UI_HOST, uiOrigin } from './origin.ts';
+import { assertOwnHost, assertSameOriginDecision, NO_ALLOWANCE, parseAllowedOrigins, UI_HOST, uiOrigin, type UiAllowance } from './origin.ts';
 import { decisionPage, donePage, noticePage } from './pages.ts';
 import { decisionsPage, projectPage, reportPage, reportsPage, taskPage, tasksPage, workspacesPage } from './views.ts';
 
@@ -61,6 +61,8 @@ export interface UiListenerOptions {
   readonly kinds: DecisionKinds;
   /** Port to ask for; 0 asks the system for a free one. */
   readonly port: number;
+  /** Origins the owner allowed besides the UI's own (`--allow-origin`, FR-804.5). */
+  readonly allowedOrigins?: readonly string[] | undefined;
   /** Clock; defaults to now. Tests pass a controllable one. */
   readonly now?: (() => Date) | undefined;
 }
@@ -81,9 +83,10 @@ export interface UiListener {
 export async function startUiListener(options: UiListenerOptions): Promise<UiListener> {
   const readClock = options.now ?? ((): Date => new Date());
   let port = options.port;
+  const allowed = options.allowedOrigins === undefined ? NO_ALLOWANCE : parseAllowedOrigins(options.allowedOrigins);
 
   const server = createServer((request, response) => {
-    void handle(options, readClock, port, request, response);
+    void handle(options, readClock, port, allowed, request, response);
   });
   server.headersTimeout = 30_000;
   server.requestTimeout = 60_000;
@@ -142,11 +145,12 @@ async function handle(
   options: UiListenerOptions,
   readClock: () => Date,
   port: number,
+  allowed: UiAllowance,
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
   try {
-    assertOwnHost(request.headers, port);
+    assertOwnHost(request.headers, port, allowed);
 
     const path = pathOf(request);
     const match = DECIDE_PATH.exec(path);
@@ -218,7 +222,7 @@ async function handle(
     }
 
     if (request.method === 'POST') {
-      assertSameOriginDecision(request.headers, port);
+      assertSameOriginDecision(request.headers, port, allowed);
       const form = await readForm(request);
       const posted = form.get('challenge_id') ?? '';
       if (posted !== token) {
