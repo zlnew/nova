@@ -172,6 +172,13 @@ test(
 
       await box.start();
       await box.waitState(after.key, 'COMPLETED', 180_000);
+      // The landing is recognised early in a cycle and the cut-short call is settled later in it,
+      // so the task can read completed first. Both checks below are about the settled call.
+      await box.waitFor(
+        () => box.rows("SELECT 1 FROM merge_queue WHERE attempt = 'calling'").length === 0,
+        180_000,
+        'the cut-short merge call is settled',
+      );
       const merged = box.pulls().filter((pull) => pull.merged);
       assert.equal(merged.length, 2, 'no pull request was merged a second time');
       const second = box.row(

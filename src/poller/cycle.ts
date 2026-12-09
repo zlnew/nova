@@ -40,7 +40,7 @@ import { recordOutsideWork, reportedOutsideCommits, requirementsTouchedBy, type 
 import { readOpenPullRequests, type PullObserver, type PullRead } from './reads.ts';
 import { reposOf, type PollRepo } from './repos.ts';
 import { statusObserver } from './statuses.ts';
-import { watchList, type Watch } from './watched.ts';
+import { hasLiveBranches, watchList, type Watch } from './watched.ts';
 
 /** The landing recognition the landing work owns; the watch only asks it. */
 export interface LandingSeam {
@@ -408,6 +408,12 @@ async function watchRepo(
   if (repo.access === 'git_failed') {
     return { outside, problems: [repo.access_cause ?? 'the repo cannot reach its remote'] };
   }
+  // Nothing to compare: no live task, no open pull request, and no approved rule naming a target.
+  // Asking the remote anyway is a round trip per idle repository per cycle, and nothing to show
+  // for it.
+  const config = configOf(deps, repo.id);
+  if (!hasLiveBranches(deps.db, repo.id, config)) return { outside, problems };
+
   const made = await serviceCloneOf(deps, repo);
   // A repository whose clone cannot be made is not read anywhere else and says so, the way a
   // remote that cannot be reached does: nothing of its branches is judged this cycle.
@@ -430,7 +436,6 @@ async function watchRepo(
   // against those is better than none: the problem is reported and the walk goes on.
   if (!fetched.ok) problems.push(fetched.cause);
 
-  const config = configOf(deps, repo.id);
   const watches = watchList({ db: deps.db, repoId: repo.id, heads: remote.heads, ...(config === undefined ? {} : { config }) });
   const reader = branchReader(git, {
     env: deps.env,
