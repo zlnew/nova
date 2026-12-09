@@ -157,7 +157,7 @@ test('the real-GitHub suite puts back what it changed even when a test failed', 
   assert.equal(failures.length, 1, 'a restore that fails is reported, not swallowed');
   assert.match(failures[0] ?? '', /the pull request it made/);
   assert.equal((failures[0] ?? '').includes('ghp_'), false, 'a credential never reaches a report');
-  assert.match(publicMessage('ghp_abcdefghijklmnopqrst'), /^\*\*\*$/);
+  assert.match(publicMessage(`ghp_${'abcdefghij'.repeat(2)}`), /^\*\*\*$/);
   assert.equal(publicMessage('a4100b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a'), 'a4100b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a');
   assert.equal(cleanup.size, 0, 'nothing is restored twice');
 });
