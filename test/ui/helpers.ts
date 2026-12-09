@@ -92,6 +92,8 @@ export interface SandboxOptions {
   readonly home?: string | undefined;
   /** The clock the sandbox starts at. */
   readonly now?: Date | undefined;
+  /** Origins allowed besides the UI's own, as `--allow-origin` gives them (FR-804.5). */
+  readonly allowedOrigins?: readonly string[] | undefined;
 }
 
 /**
@@ -110,7 +112,7 @@ export async function uiSandbox(options: SandboxOptions = {}): Promise<UiSandbox
 
   setPassphrase(db, { next: PASSPHRASE, now: clock.now });
 
-  const listener = await startUiListener({ context, kinds, port: 0, now: () => clock.now });
+  const listener = await startUiListener({ context, kinds, port: 0, now: () => clock.now, allowedOrigins: options.allowedOrigins });
 
   return {
     db,

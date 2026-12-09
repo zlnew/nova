@@ -43,6 +43,22 @@ The service runs in the foreground. Every command is a client: it calls the serv
 socket and prints one JSON envelope under `--json`, or a table. With no service running,
 every command exits 5 and writes nothing.
 
+### The web UI from another device
+
+The UI listens on `127.0.0.1` only, and answers a request only when its `Host` is that address.
+To reach it from a phone or another machine, put a proxy on the same machine in front of it and
+tell Nova which address you use, once per origin:
+
+```sh
+tailscale serve --bg --https=7477 http://127.0.0.1:7477     # the proxy, on your tailnet only
+nova serve --allow-origin https://<machine>.<tailnet>.ts.net:7477
+```
+
+`--allow-origin` takes a bare `http` or `https` origin (no path, no wildcard) and can be given
+more than once. Nova then answers that host and takes a decision whose `Origin` is that origin,
+with the same token and passphrase as at the machine itself (`nova passphrase` sets it first).
+Nothing else is widened: the bind stays `127.0.0.1`, and `nova status` lists the origins.
+
 Exit codes: `0` ok, `1` internal error, `2` usage, `3` not found, `4` refused, `5` service
 not running or already running, `6` owner decision refused.
 
