@@ -1,0 +1,20 @@
+version: 1
+specs: [.nova/specs/*.md]
+default_profile: standard
+checks:
+  unit:
+    setup: npm ci --no-audit --no-fund
+    run: 'npm run typecheck && node --test --test-reporter=junit --test-reporter-destination="$NOVA_REPORT"'
+    report: junit
+    timeout_seconds: 1800
+    proves: It type-checks and the test suite passes
+    files: [package.json, package-lock.json]
+profiles:
+  standard:
+    checks: [unit]
+    owner_review: false
+rules:
+  - { source: "feature/*", target: "develop", merger: nova, profile: standard, method: squash }
+  - { source: "fix/*", target: "develop", merger: nova, profile: standard, method: squash }
+  - { source: "hotfix/*", target: "main", merger: owner, profile: standard }
+  - { source: "develop", target: "main", merger: owner, profile: standard }
