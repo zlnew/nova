@@ -15,8 +15,9 @@ Nova, not by an agent's chat.
 - **A record that holds.** Evidence is write-once, and the event chain can be audited against
   GitHub.
 
-It runs on your machine, for one owner. There is no hosted service and no telemetry: Nova talks
-to GitHub with your own credentials and to nothing else.
+It runs on your machine, for one owner. There is no hosted service and no telemetry: Nova itself
+talks only to GitHub, with your own credentials. The checks you configure reach whatever their
+commands reach.
 
 ## Requirements
 
@@ -93,7 +94,9 @@ nova task create --objective "parse the config file" --req FR-101 \
   --source feature/config --target develop
 ```
 
-The agent claims it, reads the package, commits and submits. It does not push or merge.
+The agent claims it, reads the package, commits and submits. It does not push or merge. The
+target branch must already exist on GitHub; add `--create-target` to make it from the default
+branch.
 
 **7. Watch, and decide what is yours.**
 
@@ -150,9 +153,11 @@ An unknown key or an unusable value refuses the whole file and names the line.
 4. The profile's checks run. A timeout or a command that cannot start is never a pass.
 5. The result is recorded as evidence and posted on the pull request as `nova/verify`.
 
-A failed change goes back to the agent with the reason; the third failure blocks the task until
-you unblock it. You can waive the config-change and test-integrity gates, with a written reason
-and an expiry (`nova waiver grant`).
+A change that fails a check, an allowed path or the merge goes back to the agent with the reason,
+and the third such failure blocks the task until you unblock it (`nova task unblock`). A change
+that fails only the config-change or test-integrity gate waits for you instead: approve the
+config, grant a waiver with a written reason and an expiry (`nova waiver grant`), or ask for
+changes (`nova task review --request-changes`).
 
 ### What GitHub enforces
 
@@ -163,9 +168,14 @@ that as unverified or outside work. Nova never changes your branch protection.
 
 ## Web UI
 
-`nova serve` also serves a UI at `http://127.0.0.1:7477`: what is waiting for you, tasks,
-projects and reports. It works on a phone and a desktop, follows your light or dark setting,
-and can be added to the home screen as an app. To take decisions there, set a passphrase first:
+`nova serve` also serves a UI at `http://127.0.0.1:7477`: what is waiting for you, workspaces,
+projects, tasks and reports. It works on a phone and a desktop, follows your light or dark
+setting, and can be added to the home screen as an app.
+
+The UI is for reading; **a decision starts in your terminal.** While a command such as
+`nova task approve` waits for the digest, its form is also open in the UI under "needs your
+decision" for ten minutes, and you can finish it there with your passphrase instead. The UI has
+no way to start a decision, and no merge button. Set the passphrase first:
 
 ```sh
 nova passphrase set
@@ -182,16 +192,19 @@ nova serve --allow-origin https://<machine>.<tailnet>.ts.net:7477
 ```
 
 `--allow-origin` takes a bare `http` or `https` origin, no path and no wildcard, and can be
-repeated. A decision from there needs the same passphrase. Anyone who can reach the proxy can
-read the UI, so keep it on a private network and never expose it to the public internet.
+repeated. A decision started in a terminal can be finished from there with the same passphrase;
+to start one remotely, run the command over SSH. Reading the UI needs no passphrase, so anyone
+who can reach the proxy can read it: keep it on a private network and never expose it to the
+public internet.
 
 ## Run it as a service
 
 ```sh
+mkdir -p ~/.config/systemd/user
 nova service unit > ~/.config/systemd/user/nova.service
 ```
 
-Open the file and uncomment the `SSH_AUTH_SOCK` line that matches your SSH agent, add
+Stop a `nova serve` you started by hand first; only one can run. Open the file and uncomment the `SSH_AUTH_SOCK` line that matches your SSH agent, add
 `--allow-origin` to `ExecStart` if you use it, then:
 
 ```sh
@@ -220,17 +233,19 @@ running or already running, `6` owner decision refused.
 
 Read this before you register a repo.
 
-- **Checks are not sandboxed.** They run as your user, on code an agent wrote. A check gets only
-  its declared environment variables, but it can read what your user can read.
-- **Owner decisions need your terminal** (you type a digest) or the web UI with your passphrase.
-  MCP offers no owner decision. This stops an agent taking a shortcut; it is not a boundary
-  against a hostile process running as your user.
+- **Checks are not sandboxed.** They run as your user, on code an agent wrote. From the
+  service's environment a check gets only `PATH`, `HOME`, `LANG`, `TMPDIR`, Nova's own `NOVA_*`
+  variables and the names it lists in `env`, but it can read whatever your user can read.
+- **Owner decisions start in your terminal.** You type a digest back there, or finish on that
+  decision's form in the web UI with your passphrase. MCP offers no owner decision. This stops
+  an agent taking a shortcut; it is not a boundary against a hostile process running as your
+  user.
 - **Credentials stay where they are.** Nova reads tokens through `gh` when it needs them and
   never writes them to its database or logs.
 
 ## Data, backup and upgrade
 
-State lives in `$NOVA_HOME`, by default `~/.local/share/nova`.
+State lives in `$NOVA_HOME`, by default `$XDG_DATA_HOME/nova` (usually `~/.local/share/nova`).
 
 - **Back up:** stop the service and copy that folder.
 - **Restore:** copy it back, start the service, run `nova restore record`, then `nova audit`.
@@ -250,7 +265,8 @@ npm run build
 
 TypeScript runs directly through Node's type stripping, so imports name the `.ts` file and only
 erasable syntax is allowed. `node bin/nova.js` works without a build. Branches:
-`feature/*` → `develop` → `main`. `docs/internals.md` describes the behaviour in detail.
+`feature/*` → `develop` → `main`. [docs/internals.md](docs/internals.md) describes the behaviour
+in detail.
 
 ## License
 

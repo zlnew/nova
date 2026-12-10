@@ -36,6 +36,10 @@
     "type": "git",
     "url": "git+https://github.com/zlnew/nova.git"
   },
+  "homepage": "https://github.com/zlnew/nova#readme",
+  "bugs": {
+    "url": "https://github.com/zlnew/nova/issues"
+  },
   "publishConfig": {
     "access": "public"
   }
