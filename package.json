@@ -1,7 +1,6 @@
 {
-  "name": "nova",
-  "version": "0.0.0",
-  "private": true,
+  "name": "@zlnew/nova",
+  "version": "1.0.1",
   "description": "Local control plane and system of record for coding agents.",
   "type": "module",
   "license": "MIT",
@@ -9,6 +8,39 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "test": "node --test"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test",
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && npm run build"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "skills",
+    "README.md",
+    "LICENSE"
+  ],
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  },
+  "bin": {
+    "nova": "bin/nova.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "yaml": "^2.9.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zlnew/nova.git"
+  },
+  "homepage": "https://github.com/zlnew/nova#readme",
+  "bugs": {
+    "url": "https://github.com/zlnew/nova/issues"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }
