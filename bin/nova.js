@@ -19,7 +19,7 @@ if (existsSync(built)) {
 } else {
   process.stderr.write(
     'nova: this install has no build output and no sources; the package was packed without a build.\n' +
-      'nova: hint: reinstall it with "npm install -g ./nova-<version>.tgz", and pack a release with "npm run build && npm pack".\n',
+      'nova: hint: reinstall it with "npm install -g @zlnew/nova", and pack a release with "npm run build && npm pack".\n',
   );
   process.exitCode = 1;
 }

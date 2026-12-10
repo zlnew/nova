@@ -90,7 +90,7 @@ export function resolveNovaExecutable(env: NodeJS.ProcessEnv, scriptPath: string
   }
   throw internalError(
     'Cannot tell which "nova" executable the unit should run: no runnable "nova" is on PATH.',
-    'Install Nova with "npm install -g ./nova-<version>.tgz", then print the unit again.',
+    'Install Nova with "npm install -g @zlnew/nova", then print the unit again.',
   );
 }
 
