@@ -246,7 +246,7 @@ test('NFR-12.1 the two runtime dependencies carry no native addon', () => {
 test('NFR-12.1 the packed tarball installs into an empty prefix and runs', async () => {
   const packedHere = await installed();
   assert.ok(
-    existsSync(join(packedHere.prefix, 'lib', 'node_modules', 'nova', 'dist', 'cli', 'index.js')),
+    existsSync(join(packedHere.prefix, 'lib', 'node_modules', '@zlnew', 'nova', 'dist', 'cli', 'index.js')),
     'the built CLI ships in the tarball',
   );
 
