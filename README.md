@@ -156,8 +156,9 @@ An unknown key or an unusable value refuses the whole file and names the line.
 A change that fails a check, an allowed path or the merge goes back to the agent with the reason,
 and the third such failure blocks the task until you unblock it (`nova task unblock`). A change
 that fails only the config-change or test-integrity gate waits for you instead: approve the
-config, grant a waiver with a written reason and an expiry (`nova waiver grant`), or ask for
-changes (`nova task review --request-changes`).
+config if the config changed (`nova config approve --task <key>`), or grant a waiver with a
+written reason and an expiry (`nova waiver grant`). To drop the change, cancel the task
+(`nova task cancel`).
 
 ### What GitHub enforces
 
