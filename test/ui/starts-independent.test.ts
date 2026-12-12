@@ -469,6 +469,55 @@ test('[NFR-02.4] no secret reaches a page, an event, a log line or a challenge o
   }
 });
 
+test('[NFR-02.4] an undeclared passphrase posted to a start is ignored, not stored or echoed', async () => {
+  const box = await pageBox();
+  try {
+    const { ui } = box;
+    // A sentinel that cannot occur by accident: it is not the real passphrase, its hash or salt,
+    // and none of the form's declared values contain it.
+    const sentinel = 'LEAK-SENTINEL-9f3c2a7e-4d18b6-undeclared-passphrase';
+
+    // One declared field (`decision`), one declared text field (`note`), and an extra `passphrase`
+    // the form does not carry. The start still prepares, from the declared fields alone.
+    const answer = await ui.post('/decide/start', {
+      kind: 'task.review',
+      subject: KEYS.review,
+      decision: 'accept',
+      note: 'checked by hand',
+      passphrase: sentinel,
+    });
+    assert.equal(answer.status, 200, answer.text.slice(-400));
+    assert.equal(countRows(ui.db, 'challenges'), 1, 'the start prepared its challenge');
+
+    const challenges = rowsOf(ui.db, 'SELECT * FROM challenges');
+    assert.equal(challenges.length, 1);
+    const row = challenges[0] as Record<string, unknown>;
+    assert.equal(row['kind'], 'task.review');
+    assert.equal(row['subject'], KEYS.review);
+
+    const stored = JSON.parse(String(row['shown_blob'])) as {
+      shown: { facts: { decision: string; note: string } };
+      input: Record<string, unknown>;
+    };
+    assert.equal(stored.shown.facts.decision, 'accept', 'the declared field reached the challenge');
+    assert.equal(stored.shown.facts.note, 'checked by hand', 'the declared text field reached the challenge');
+    assert.equal('passphrase' in stored.input, false, 'the undeclared field is not stored in the input');
+
+    const rendered = await box.page(`/decide/${String(row['id'])}`);
+    const surfaces: ReadonlyArray<readonly [string, string]> = [
+      ['the challenge row, including every blob column', JSON.stringify(challenges)],
+      ['the events', JSON.stringify(rowsOf(ui.db, 'SELECT * FROM events'))],
+      ['the answer the start rendered', answer.text],
+      ['the rendered answer', rendered],
+    ];
+    for (const [what, text] of surfaces) {
+      assert.equal(text.includes(sentinel), false, `${what} carries no undeclared passphrase`);
+    }
+  } finally {
+    await box.dispose();
+  }
+});
+
 test('[FR-804.7] no page the start path serves carries a script', async () => {
   const box = await pageBox({ branches: true });
   try {

@@ -317,10 +317,21 @@ async function startDecision(
     );
   }
 
+  // A posted field is input only when the form declares it: the visible field names and the
+  // hidden fixed names. Anything else a client posts is neither stored in the challenge nor
+  // refused — it is simply not part of the decision (NFR-02.4).
+  const declared = new Set<string>([...entry.fields.map((field) => field.name), ...entry.fixed]);
+  // A waiver names its target from the page that shows it: a task's key or a pull request's
+  // number and repo. Those three are part of the kind's own subject derivation, so they stay
+  // input even though the page renders only the task as a fixed field.
+  if (kind === 'waiver.grant') {
+    declared.add('pr');
+    declared.add('repo');
+  }
   const numbers = new Set(entry.fields.filter((field) => field.type === 'number').map((field) => field.name));
   const input: DecisionValues = {};
   for (const [name, value] of form) {
-    if (name === 'kind' || name === 'subject') continue;
+    if (!declared.has(name)) continue;
     if (numbers.has(name)) {
       const trimmed = value.trim();
       if (trimmed === '') continue;
