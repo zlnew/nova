@@ -31,7 +31,7 @@ import {
 import { PR_ADOPT_OP, PR_OPEN_KIND, PR_OPEN_OP } from './names.ts';
 import { GitHubAccounts } from '../github/accounts.ts';
 import { refusedError, usageError } from '../core/errors.ts';
-import type { GitHubApi } from '../publish/client.ts';
+import type { GitHubApi, PullPayload } from '../publish/client.ts';
 import { createLimiter } from '../publish/limiter.ts';
 import type { PublishDeps } from '../publish/publish.ts';
 import { findManagedPr } from '../runner/queue.ts';
@@ -97,6 +97,69 @@ function depsOf(context: ServiceContext): PublishDeps {
     blobs: createBlobStore(join(context.info.home, 'blobs')),
     log: context.log,
   };
+}
+
+/**
+ * The pull request a decision may adopt, with the branches GitHub reports for it.
+ *
+ * The terminal route and the page that starts the same decision both reach this read, so their
+ * refusals cannot drift: a merged or closed pull request, or one from a fork, is not one Nova can
+ * manage. The branches are what GitHub says, never what a form typed.
+ */
+export async function adoptablePull(
+  context: ServiceContext,
+  repoId: string,
+  number: number,
+): Promise<{ readonly pull: PullPayload; readonly source: string; readonly target: string }> {
+  const deps = depsOf(context);
+  const repo = repoOrRefuse(deps.db, repoId);
+  const api = apiOrRefuse(deps, repoId);
+  const pull = await readPull(api, number);
+
+  if (pull.merged) {
+    throw refusedError(
+      `Pull request #${String(number)} is merged, so there is nothing left to manage.`,
+      'Nova recognises a landing from the pull request it already has; a new one is a new ask.',
+    );
+  }
+  if (pull.state !== 'open') {
+    throw refusedError(
+      `Pull request #${String(number)} is closed on GitHub.`,
+      'Reopen it on GitHub first, or open a new pull request between the branches.',
+    );
+  }
+  if (fromFork(pull, repo)) {
+    throw refusedError(
+      `Pull request #${String(number)} comes from a fork, not from a branch of ${repoNameOf(repo)}.`,
+      'Nova verifies the commits of its own repository; a branch it does not hold is not one it can manage.',
+    );
+  }
+  const source = pull.head.ref;
+  const target = pull.base.ref;
+  if (source === '' || target === '') {
+    throw usageError(
+      `GitHub names no branches for pull request #${String(number)}.`,
+      'Check the pull request on GitHub, then try again.',
+    );
+  }
+  return { pull, source, target };
+}
+
+/**
+ * The branches a page may open between, checked the way `pr.open` checks them.
+ *
+ * Both entry points call `existingBranches`, so a start cannot prepare a decision for a branch the
+ * repository does not have.
+ */
+export async function openBranchesFor(
+  context: ServiceContext,
+  repoId: string,
+  source: string,
+  target: string,
+): Promise<{ readonly source: string; readonly target: string }> {
+  const deps = depsOf(context);
+  const repo = repoOrRefuse(deps.db, repoId);
+  return existingBranches(repo, source, target, deps);
 }
 
 /** The service's account for one repo, with the pause named rather than called. */
@@ -221,36 +284,7 @@ async function adopt(request: ServiceRequest, context: ServiceContext): Promise<
   }).repo.id;
   const number = numberArg(body);
   const deps = depsOf(context);
-  const repo = repoOrRefuse(context.db, repoId);
-  const api = apiOrRefuse(deps, repoId);
-  const pull = await readPull(api, number);
-
-  if (pull.merged) {
-    throw refusedError(
-      `Pull request #${String(number)} is merged, so there is nothing left to manage.`,
-      'Nova recognises a landing from the pull request it already has; a new one is a new ask.',
-    );
-  }
-  if (pull.state !== 'open') {
-    throw refusedError(
-      `Pull request #${String(number)} is closed on GitHub.`,
-      'Reopen it on GitHub first, or open a new pull request between the branches.',
-    );
-  }
-  if (fromFork(pull, repo)) {
-    throw refusedError(
-      `Pull request #${String(number)} comes from a fork, not from a branch of ${repoNameOf(repo)}.`,
-      'Nova verifies the commits of its own repository; a branch it does not hold is not one it can manage.',
-    );
-  }
-  const source = pull.head.ref;
-  const target = pull.base.ref;
-  if (source === '' || target === '') {
-    throw usageError(
-      `GitHub names no branches for pull request #${String(number)}.`,
-      'Check the pull request on GitHub, then try again.',
-    );
-  }
+  const { pull, source, target } = await adoptablePull(context, repoId, number);
   const approved = approvedFor(deps, repoId);
   const rule = ruleFor(approved.config, source, target);
   const now = deps.now?.() ?? new Date();

@@ -413,6 +413,7 @@ test('FR-103.2 a spec file that moved since its approval is listed as draft chan
     assert.deepEqual(specDraftChanges(box.db, box.env, box.repoId), [
       {
         kind: 'draft changes',
+        repo_id: box.repoId,
         repo: 'acme/app',
         path: SPEC_PATH,
         approved_digest: sha256Hex(V1),

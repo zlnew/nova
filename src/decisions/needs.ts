@@ -32,6 +32,7 @@ import { mergeRuleOf } from '../merge/queue.ts';
 import type { RepoRow } from '../registry/types.ts';
 import { listOutsideWork, notReverifiedRequirements } from '../poller/outside.ts';
 import { lastFailureOf } from '../runner/evidence.ts';
+import { specDraftChanges, type DraftChange } from '../specs/approved.ts';
 import { prUrlOf } from '../tasks/read.ts';
 import { loadTask } from '../tasks/store.ts';
 
@@ -89,6 +90,7 @@ export function needsDecisions(db: DatabaseSync, env: DecisionEnv = {}, options:
   const limit = options.limit === undefined ? LIMIT : options.limit;
   const items: NeededDecision[] = [];
   collectTasks(db, items, limit);
+  collectSpecDrafts(db, env, items, limit);
   collectOutside(db, items, limit);
   collectMerges(db, env, items, limit);
   collectPullRequests(db, items, limit);
@@ -346,6 +348,48 @@ function collectTasks(db: DatabaseSync, items: NeededDecision[], limit: number |
       state,
       ...(pr === null ? {} : { pr }),
     });
+  }
+}
+
+/**
+ * The spec files whose working copy is not what the repo approved (FR-103.2).
+ *
+ * A repo whose config cannot be read has nothing to compare: `specDraftChanges` refuses it the
+ * same way the project page's rules refuse it, so the refusal is taken per repo and the rest of
+ * the list still answers. A skipped repo contributes no item and leaves no trace in this list.
+ * The item's subject is the repo id, which is what starting a spec approval needs; the file's
+ * path travels in the cause, never in `path`, which names the local clone.
+ */
+function collectSpecDrafts(db: DatabaseSync, env: DecisionEnv, items: NeededDecision[], limit: number | null): void {
+  const repos = db
+    .prepare('SELECT id, local_path FROM repos ORDER BY created_at, id')
+    .all() as Array<Record<string, unknown>>;
+
+  for (const row of repos) {
+    if (full(items, limit)) return;
+    let drafts: readonly DraftChange[];
+    try {
+      drafts = specDraftChanges(db, env, textOf(row['id']));
+    } catch {
+      // No approved config, or a clone that cannot be read: the project page says why.
+      continue;
+    }
+    for (const draft of drafts) {
+      if (full(items, limit)) return;
+      const approved = draft.approved_digest === null ? 'none' : draft.approved_digest.slice(0, 8);
+      const working = draft.working_digest === null ? 'unreadable' : draft.working_digest.slice(0, 8);
+      items.push({
+        kind: 'draft changes',
+        subject: draft.repo_id,
+        repo: draft.repo,
+        path: textOf(row['local_path']),
+        account: '',
+        access: 'ok',
+        cause: bounded(
+          `${draft.path} differs from its approved version (approved ${approved}, working ${working}); approve the working copy from the project page, or run "nova spec approve ${draft.path}"`,
+        ),
+      });
+    }
   }
 }
 

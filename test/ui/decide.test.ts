@@ -196,3 +196,71 @@ test('FR-804.3 a decision taken in the UI reaches the blob store, as one taken i
     await ui.dispose();
   }
 });
+
+test('FR-804.3 every refused UI verdict writes an event and a log line, including unset and locked', async () => {
+  const ui = await uiSandbox();
+  try {
+    const log = ui.context.log as unknown as { readonly entries: ReadonlyArray<Record<string, unknown>> };
+    const challenge = ui.prepare('test.probe', 'probe-subject');
+    const path = `/decide/${challenge.challenge_id}`;
+
+    // An unset passphrase writes a record, still with no strike.
+    const unsetDb = ui.db;
+    unsetDb.prepare('DELETE FROM owner_secret').run();
+    const unset = await ui.post(path, { challenge_id: challenge.challenge_id, passphrase: PASSPHRASE });
+    assert.equal(unset.status, 403);
+    assert.match(theText(unset.text), /no passphrase/i);
+    assert.equal(readSecret(ui.db)?.failedAttempts.length ?? 0, 0, 'an unset refusal records no strike');
+    const unsetEvents = ui.db
+      .prepare("SELECT data_json FROM events WHERE type = 'ui.passphrase.rejected' AND data_json LIKE '%unset%'")
+      .all();
+    assert.equal(unsetEvents.length, 1, 'the unset refusal is on the chain');
+    const unsetLines = log.entries.filter((entry) => entry['event'] === 'ui.passphrase.rejected' && entry['reason'] === 'unset');
+    assert.equal(unsetLines.length, 1, 'and it has a log line');
+
+    // Set it again, then lock it with five wrong attempts and confirm the locked line too.
+    setPassphrase(ui.db, { next: PASSPHRASE, now: ui.now() });
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      await ui.post(path, { challenge_id: challenge.challenge_id, passphrase: `guess ${attempt}` });
+    }
+    const locked = await ui.post(path, { challenge_id: challenge.challenge_id, passphrase: PASSPHRASE });
+    assert.equal(locked.status, 403);
+    assert.match(theText(locked.text), /lock/i);
+    const lockedLines = log.entries.filter((entry) => entry['event'] === 'ui.passphrase.rejected' && entry['reason'] === 'locked');
+    assert.equal(lockedLines.length, 1, 'a lockout writes its log line as well as its event');
+    const wrongLines = log.entries.filter((entry) => entry['event'] === 'ui.passphrase.rejected' && entry['reason'] === 'wrong');
+    assert.equal(wrongLines.length, 5, 'every wrong passphrase is logged');
+  } finally {
+    await ui.dispose();
+  }
+});
+
+test('FR-804.3 an unset refusal about no challenge leaves nothing on the chain', async () => {
+  const ui = await uiSandbox();
+  try {
+    ui.db.prepare('DELETE FROM owner_secret').run();
+    const events = () =>
+      Number(
+        ui.db.prepare("SELECT COUNT(*) AS total FROM events WHERE type = 'ui.passphrase.rejected'").get()?.['total'] ?? 0,
+      );
+    const before = events();
+
+    const answer = await ui.post('/decide/no-such-challenge', {
+      challenge_id: 'no-such-challenge',
+      passphrase: PASSPHRASE,
+    });
+    assert.equal(answer.status, 403, theText(answer.text));
+    assert.match(theText(answer.text), /no passphrase/i, 'the refusal is the same one');
+    assert.equal(events(), before, 'a refusal about nothing leaves nothing on the chain');
+
+    const challenge = ui.prepare('test.probe', 'probe-subject');
+    const real = await ui.post(`/decide/${challenge.challenge_id}`, {
+      challenge_id: challenge.challenge_id,
+      passphrase: PASSPHRASE,
+    });
+    assert.equal(real.status, 403);
+    assert.equal(events(), before + 1, 'an unset refusal for a real challenge is still recorded');
+  } finally {
+    await ui.dispose();
+  }
+});

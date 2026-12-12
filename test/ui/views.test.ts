@@ -217,10 +217,12 @@ test('no view offers a merge action', async () => {
     const { seeded } = sandbox;
     for (const view of views(seeded)) {
       const answer = await sandbox.get(view.path);
-      assert.doesNotMatch(answer.text, /<form[^>]*method="post"/i, `${view.name} has no form that changes something`);
       assert.doesNotMatch(answer.text, /<form[^>]*action="[^"]*(?:merge|approve)/i, `${view.name} offers no merge`);
       for (const form of answer.text.matchAll(/<form[^>]*>/g)) {
-        assert.match(form[0], /method="get"/i, `${view.name} has a form that only reads`);
+        const tag = form[0];
+        const reads = /method="get"/i.test(tag);
+        const starts = /method="post"/i.test(tag) && /action="\/decide\/start"/.test(tag);
+        assert.ok(reads || starts, `${view.name}: a form either filters the list or starts a decision, not merge: ${tag}`);
       }
     }
 
@@ -325,6 +327,42 @@ test('the decision list links to the open form of a challenge, and that form sti
       body: new URLSearchParams({ challenge_id: challenge.challenge_id, passphrase: PASSPHRASE }).toString(),
     });
     assert.equal(refused.status, 403, 'a post from another origin is still refused');
+  } finally {
+    await sandbox.dispose();
+  }
+});
+
+test('FR-804.8 a damaged approved config explains itself instead of taking the project page down', async () => {
+  const sandbox = await seededSandbox();
+  try {
+    const { ui, seeded } = sandbox;
+    ui.db
+      .prepare("UPDATE config_versions SET blob = ? WHERE repo_id = ? AND status = 'approved'")
+      .run('missing-blob', seeded.repoId);
+    const answer = await sandbox.get(`/projects/${seeded.project}`);
+    assert.equal(answer.status, 200, answer.text.slice(-400));
+    assert.match(answer.text, /unreadable/, 'the page says the approved config could not be read');
+    assert.doesNotMatch(answer.text, /Something went wrong/, 'and no 500 takes the page down');
+  } finally {
+    await sandbox.dispose();
+  }
+});
+
+test('FR-202.3 the cancel form is offered only where a cancel is allowed', async () => {
+  const sandbox = await seededSandbox();
+  try {
+    const { ui, seeded } = sandbox;
+    const path = `/tasks/${seeded.taskKey}`;
+    const before = await sandbox.get(path);
+    assert.equal(before.status, 200);
+    assert.match(before.text, /name="kind" value="task.cancel"/, 'a cancellable task offers the form');
+
+    for (const state of ['COMPLETED', 'CANCELLED']) {
+      ui.db.prepare('UPDATE tasks SET state = ? WHERE key = ?').run(state, seeded.taskKey);
+      const answer = await sandbox.get(path);
+      assert.equal(answer.status, 200);
+      assert.doesNotMatch(answer.text, /name="kind" value="task.cancel"/, `a ${state} task offers no dead cancel button`);
+    }
   } finally {
     await sandbox.dispose();
   }

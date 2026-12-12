@@ -14,9 +14,12 @@
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { decisionRefusedError, refusedError, toNovaError, usageError, type NovaError } from '../core/errors.ts';
-import { readChallenge } from '../decisions/challenge.ts';
-import type { DecisionKinds } from '../decisions/kinds.ts';
+import { prepareDecision, readChallenge } from '../decisions/challenge.ts';
+import { startableKindOf } from '../decisions/forms.ts';
+import type { DecisionKinds, DecisionValues } from '../decisions/kinds.ts';
 import { envOf } from '../decisions/ops.ts';
+import { adoptSubject, openSubject } from '../nontask/manage.ts';
+import { adoptablePull, openBranchesFor } from '../nontask/ops.ts';
 import type { ServiceContext } from '../service/context.ts';
 import { submitUiDecision } from './decide.ts';
 import { iconAt, manifestJson, MANIFEST_PATH } from './pwa.ts';
@@ -29,6 +32,9 @@ export const MAX_FORM_BYTES = 8 * 1024;
 
 /** The one page that changes something: the form of one challenge. */
 const DECIDE_PATH = /^\/decide\/([A-Za-z0-9_-]{1,64})$/;
+
+/** The route that starts a decision: it only prepares a challenge, it decides nothing. */
+const DECIDE_START_PATH = '/decide/start';
 
 /** The views, each one a path this listener renders from the store. */
 const VIEW_PATHS: ReadonlyArray<{ readonly pattern: RegExp; readonly name: string }> = [
@@ -154,6 +160,10 @@ async function handle(
     assertOwnHost(request.headers, port, allowed);
 
     const path = pathOf(request);
+    if (path === DECIDE_START_PATH) {
+      await startDecision(options, readClock, port, allowed, request, response);
+      return;
+    }
     const match = DECIDE_PATH.exec(path);
     if (match === null) {
       if (request.method !== 'GET' && request.method !== 'HEAD') {
@@ -268,6 +278,143 @@ async function handle(
   } catch (error) {
     fail(options, response, error);
   }
+}
+
+/**
+ * Starts a decision from the form of the page that shows the item.
+ *
+ * The checks are the ones every decision carries: its own host, then a same-origin request.
+ * The form names one of the kinds in the data-only table and the fields of that kind. Its hidden
+ * subject is only what the page rendered: a pull request or a waiver names its own record from
+ * the posted input, so a form cannot start a decision about something it does not hold. Only then
+ * is a challenge prepared — the passphrase on the page that comes back is what commits the
+ * decision, never this request.
+ */
+async function startDecision(
+  options: UiListenerOptions,
+  readClock: () => Date,
+  port: number,
+  allowed: UiAllowance,
+  request: IncomingMessage,
+  response: ServerResponse,
+): Promise<void> {
+  if (request.method !== 'POST') {
+    sendHtml(response, 405, noticePage({ title: 'Method not allowed', message: `${request.method ?? 'That method'} is not served here.` }));
+    return;
+  }
+  assertSameOriginDecision(request.headers, port, allowed);
+
+  const form = await readForm(request);
+  const kind = (form.get('kind') ?? '').trim();
+  // A hidden subject is only what the page rendered. Some kinds name their record from the
+  // posted input instead, so a form cannot start a decision about something it does not hold.
+  let subject = (form.get('subject') ?? '').trim();
+  const entry = startableKindOf(kind);
+  if (entry === undefined) {
+    throw usageError(
+      `No decision kind "${kind}" can be started from a page.`,
+      'Open the page that shows the item; its form names one of the startable decisions.',
+    );
+  }
+
+  // A posted field is input only when the form declares it: the visible field names and the
+  // hidden fixed names. Anything else a client posts is neither stored in the challenge nor
+  // refused — it is simply not part of the decision (NFR-02.4).
+  const declared = new Set<string>([...entry.fields.map((field) => field.name), ...entry.fixed]);
+  // A waiver names its target from the page that shows it: a task's key or a pull request's
+  // number and repo. Those three are part of the kind's own subject derivation, so they stay
+  // input even though the page renders only the task as a fixed field.
+  if (kind === 'waiver.grant') {
+    declared.add('pr');
+    declared.add('repo');
+  }
+  const numbers = new Set(entry.fields.filter((field) => field.type === 'number').map((field) => field.name));
+  const input: DecisionValues = {};
+  for (const [name, value] of form) {
+    if (!declared.has(name)) continue;
+    if (numbers.has(name)) {
+      const trimmed = value.trim();
+      if (trimmed === '') continue;
+      if (!/^[0-9]+$/.test(trimmed)) {
+        throw usageError(
+          `The ${name} of a ${kind} decision must be a whole number, not "${trimmed}".`,
+          'Fill the form again with a number, or leave it empty to use the default.',
+        );
+      }
+      input[name] = Number(trimmed);
+    } else {
+      input[name] = value;
+    }
+  }
+
+  if (kind === 'pr.open') {
+    const number = input['number'];
+    if (typeof number === 'number') {
+      const repoId = typeof input['repo'] === 'string' ? input['repo'].trim() : '';
+      if (repoId === '') {
+        throw usageError('An adopting decision needs the repo the pull request is on.', 'Open the project page that shows this pull request.');
+      }
+      const { source, target } = await adoptablePull(options.context, repoId, number);
+      input['source'] = source;
+      input['target'] = target;
+      subject = adoptSubject(number);
+    } else {
+      const source = typeof input['source'] === 'string' ? input['source'].trim() : '';
+      const target = typeof input['target'] === 'string' ? input['target'].trim() : '';
+      if (source === '' || target === '') {
+        throw usageError(
+          'An opening decision needs the source and the target branch.',
+          'Name both branches, or give the number of a pull request to adopt.',
+        );
+      }
+      const repoId = typeof input['repo'] === 'string' ? input['repo'].trim() : '';
+      if (repoId === '') {
+        throw usageError('An opening decision needs the repo whose branches are being joined.', 'Open the project page that shows this pull request.');
+      }
+      await openBranchesFor(options.context, repoId, source, target);
+      input['source'] = source;
+      input['target'] = target;
+      subject = openSubject(source, target);
+    }
+  } else if (kind === 'waiver.grant') {
+    const task = typeof input['task'] === 'string' ? input['task'].trim() : '';
+    const typedPr = input['pr'];
+    const pr = typeof typedPr === 'string' && typedPr.trim() !== '' ? typedPr.trim() : undefined;
+    if (task !== '' && pr !== undefined) {
+      throw usageError('A waiver is about one task or one pull request, not both.', 'Name one of them on the form.');
+    }
+    if (task === '' && pr === undefined) {
+      throw usageError(
+        'A waiver needs the task or the pull request it is about.',
+        'Grant it from the page that shows the task or the pull request.',
+      );
+    }
+    subject = task === '' ? `pr:${String(pr)}` : task;
+  }
+
+  const prepared = prepareDecision(
+    options.kinds,
+    options.context.db,
+    { kind, subject, input, now: readClock() },
+    envOf(options.context),
+  );
+  options.context.log.write({
+    level: 'info',
+    event: 'ui.decision.started',
+    kind,
+    subject,
+    challenge_id: prepared.challenge_id,
+  });
+  sendHtml(
+    response,
+    200,
+    decisionPage({
+      shown: prepared.shown,
+      digest: prepared.digest,
+      expiresAt: prepared.expires_at,
+      token: prepared.challenge_id,
+    }),
+  );
 }
 
 /** The path of the request, without its query. */

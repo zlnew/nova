@@ -13,7 +13,10 @@
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
-import { notFoundError, usageError } from '../core/errors.ts';
+import { CONFIG_FILE } from '../config/model.ts';
+import { MAX_TEXT_FILE_BYTES, readRepoFile } from '../core/files.ts';
+import { internalError, notFoundError, usageError } from '../core/errors.ts';
+import { startableKindOf, type DecisionField, type StartableKind } from '../decisions/forms.ts';
 import type { DecisionEnv } from '../decisions/kinds.ts';
 import { needsDecisions, type NeededDecision } from '../decisions/needs.ts';
 import { FAILED_PREFIX } from '../notify/notify.ts';
@@ -23,12 +26,13 @@ import { listTargets } from '../registry/targets.ts';
 import { coverageFor } from '../reports/coverage.ts';
 import { buildStatus, type StatusNotice } from '../service/status.ts';
 import type { ServiceInfo } from '../service/context.ts';
-import { versionsOf } from '../specs/approved.ts';
+import { specDraftChanges, versionsOf } from '../specs/approved.ts';
 import type { Config } from '../config/model.ts';
 import type { CoverageView } from '../reports/coverage.ts';
 import { listTasks, pullRequestUrl, showTask } from '../tasks/read.ts';
 import { loadTask } from '../tasks/store.ts';
-import { isTaskState, TASK_STATES } from '../tasks/states.ts';
+import { isTaskState, STATES_WITHOUT_CANCEL, TASK_STATES } from '../tasks/states.ts';
+import { listWaivers } from '../waivers/live.ts';
 import { escapedWithin, escapeHtml, page, text } from './pages.ts';
 
 /** What every view reads: the store, the bytes an approved version is read from, and the time. */
@@ -96,6 +100,68 @@ function sink(budget: number): Sink {
 /** A row of a page: a label and what the record says, both already escaped. */
 function row(label: string, value: string): string {
   return `<p class="row"><span class="label">${escapeHtml(label)}</span>${value}</p>`;
+}
+
+/** One hidden input: the page already knows its name and value. */
+function hidden(name: string, value: string): string {
+  return `<input type="hidden" name="${escapeHtml(name)}" value="${escapeHtml(value)}">`;
+}
+
+/** One visible input, wrapped in its label so two forms on a page need no unique ids. */
+function fieldInput(field: DecisionField): string {
+  const name = escapeHtml(field.name);
+  const required = field.required ? ' required' : '';
+  const label = escapeHtml(field.label);
+  if (field.type === 'choice') {
+    const options = (field.choices ?? [])
+      .map((choice) => `<option value="${escapeHtml(choice)}">${escapeHtml(choice)}</option>`)
+      .join('');
+    return `<label><span>${label}</span><select name="${name}"${required}>${options}</select></label>`;
+  }
+  const attributes =
+    field.type === 'number'
+      ? ` type="number"${field.min === undefined ? '' : ` min="${field.min}"`}${field.max === undefined ? '' : ` max="${field.max}"`}`
+      : ' type="text"';
+  // No script may change a control, so a field needed with another one says so in its label.
+  const withLabel = field.requiredWith === undefined ? '' : ` (needed with ${escapeHtml(field.requiredWith)})`;
+  return `<label><span>${label}${withLabel}</span><input name="${name}"${attributes}${required}></label>`;
+}
+
+/**
+ * The form that starts one decision, built from the data-only table.
+ *
+ * A kind that derives its subject from its posted input carries no hidden subject: the route names
+ * the record from what the owner typed, so a hidden copy could only ever be a stale one.
+ */
+function startForm(
+  entry: StartableKind,
+  subject: string | undefined,
+  fixed: Readonly<Record<string, string>>,
+  button?: string,
+): string {
+  return [
+    '<form method="post" action="/decide/start">',
+    hidden('kind', entry.kind),
+    ...(subject === undefined ? [] : [hidden('subject', subject)]),
+    ...entry.fixed.map((key) => hidden(key, fixed[key] ?? '')),
+    ...entry.fields.map(fieldInput),
+    `<button type="submit">${escapeHtml(button ?? entry.label)}</button>`,
+    '</form>',
+  ].join('\n');
+}
+
+/** The form of a named kind; a name outside the table is a programming error. */
+function startFormOf(
+  kind: string,
+  subject: string | undefined,
+  fixed: Readonly<Record<string, string>> = {},
+  button?: string,
+): string {
+  const entry = startableKindOf(kind);
+  if (entry === undefined) {
+    throw internalError(`No start form is defined for "${kind}".`, 'Add the kind to decisions/forms.ts before rendering a page for it.');
+  }
+  return startForm(entry, subject, fixed, button);
 }
 
 /** Adds rendered rows one at a time, and records how many the page had no room for. */
@@ -353,16 +419,27 @@ export function projectPage(input: ViewInput, slug: string): string {
     rows(
       target,
       listTargets(input.db, repo.id).map((entry) =>
-        row(
-          entry.branch,
-          `${text(entry.trust)}${entry.paused ? ', paused' : ''} — ${text(entry.reason)}, ${String(entry.queue)} queued, read ${text(entry.checked_at)}`,
-        ),
+        `<div class="row"><span class="label">${text(entry.branch)}</span>` +
+          `<span class="sub">${text(entry.trust)}${entry.paused ? ', paused' : ''} — ${text(entry.reason)}, ${String(entry.queue)} queued, read ${text(entry.checked_at)}</span>` +
+          `${startFormOf(entry.paused ? 'target.resume' : 'target.pause', entry.branch, { repo: repo.id })}</div>`,
       ),
       'No merge target was read for this repo yet.',
     );
 
     target.add('<h3>Rules</h3>');
     rows(target, ruleRows(input, repo.id), 'No config is approved for this repo, so no rule binds it.');
+    try {
+      if (configChanged(input.db, input.env, repo)) {
+        target.add(
+          `<div class="row"><span class="label">${text(CONFIG_FILE)}</span>` +
+            `<span class="sub">The working copy differs from the approved version.</span>` +
+            `${startFormOf('config.approve', repo.id)}</div>`,
+        );
+      }
+    } catch (error) {
+      // A damaged approved blob is explained where the rules are, not a 500 for the whole page.
+      target.add(row('unreadable', text(error instanceof Error ? error.message : String(error))));
+    }
 
     target.add('<h3>Config versions</h3>');
     rows(
@@ -385,6 +462,25 @@ export function projectPage(input: ViewInput, slug: string): string {
       'No spec version is filed for this repo.',
     );
 
+    target.add('<h3>Draft changes</h3>');
+    let drafts: readonly { readonly path: string; readonly approved_digest: string | null; readonly working_digest: string | null }[];
+    try {
+      drafts = specDraftChanges(input.db, input.env, repo.id);
+    } catch {
+      // A repo with no approved config has nothing to compare; its rules say why above.
+      drafts = [];
+    }
+    rows(
+      target,
+      drafts.map(
+        (draft) =>
+          `<div class="row"><span class="label">${text(draft.path)}</span>` +
+          `<span class="sub">approved ${text(draft.approved_digest?.slice(0, 8) ?? 'none')}, working ${text(draft.working_digest?.slice(0, 8) ?? 'unreadable')}</span>` +
+          `${startFormOf('spec.approve', repo.id, { path: draft.path }, 'Approve this spec version')}</div>`,
+      ),
+      'Every spec file matches the version approved for this repo.',
+    );
+
     target.add('<h3>Merge queue</h3>');
     rows(
       target,
@@ -402,10 +498,9 @@ export function projectPage(input: ViewInput, slug: string): string {
     rows(
       target,
       outside.map((entry) =>
-        row(
-          entry.branch,
-          `${text(entry.kind)}${entry.ack_decision_id === null ? '' : ', acknowledged'}, ${String(entry.commits.length)} commit(s), ${String(entry.files.length)} file(s), requirements ${text(entry.touched.join(', ') || 'none')}, ${text(entry.created_at)}`,
-        ),
+        `<div class="row"><span class="label">${text(entry.branch)}</span>` +
+          `<span class="sub">${text(entry.kind)}${entry.ack_decision_id === null ? '' : ', acknowledged'}, ${String(entry.commits.length)} commit(s), ${String(entry.files.length)} file(s), requirements ${text(entry.touched.join(', ') || 'none')}, ${text(entry.created_at)}</span>` +
+          `${entry.ack_decision_id === null ? startFormOf('outside.ack', entry.id) : ''}</div>`,
       ),
       'Nobody moved a branch of this repo outside Nova.',
     );
@@ -422,6 +517,12 @@ export function projectPage(input: ViewInput, slug: string): string {
 
     target.add('<h3>Coverage</h3>');
     rows(target, coverageRows(input, [repo.id], shown.project.slug), 'No requirement was judged on this repo yet.');
+
+    target.add('<h3>Open or adopt a pull request</h3>');
+    target.add(
+      `<div class="row">A non-task pull request whose rule names Nova is managed after your decision.` +
+        `${startFormOf('pr.open', undefined, { repo: repo.id })}</div>`,
+    );
   }
 
   return page(shown.project.slug, target.finish(), 'workspaces');
@@ -431,6 +532,18 @@ export function projectPage(input: ViewInput, slug: string): string {
 function pullNumberUrl(repo: string, number: number): string {
   const [owner, name] = repo.split('/');
   return pullRequestUrl(owner ?? '', name ?? '', number);
+}
+
+/** True when the clone's nova.yaml no longer hashes to the version that binds. */
+function configChanged(db: DatabaseSync, env: DecisionEnv, repo: { readonly id: string; readonly local_path: string }): boolean {
+  const approved = approvedConfig(db, env, repo.id);
+  if (approved === undefined) return false;
+  try {
+    return readRepoFile(repo.local_path, CONFIG_FILE, { maxBytes: MAX_TEXT_FILE_BYTES }).digest !== approved.version.digest;
+  } catch {
+    // A clone whose config cannot be read offers no working copy to approve.
+    return false;
+  }
 }
 
 /** The approved rules of one repo, or the reason they could not be read. */
@@ -551,6 +664,30 @@ export function taskPage(input: ViewInput, key: string): string {
   target.add(row('lease', task.lease === null ? 'no agent holds it' : `${text(task.lease.holder)} until ${text(task.lease.expires_at)}`));
   target.add(row('pull request', optionalLink(task.pr, 'open the pull request')));
   target.add(row('created', text(task.created_at)));
+
+  target.add('<h2>Decisions you can start</h2>');
+  const starts: string[] = [];
+  if (task.state === 'PROPOSED') starts.push(startFormOf('task.approve', task.key));
+  if (task.state === 'BLOCKED') starts.push(startFormOf('task.unblock', task.key));
+  if (STATES_WITHOUT_CANCEL.includes(task.state)) starts.push(startFormOf('task.cancel', task.key));
+  // A review waits in REVIEW: that is the only state `task.review` prepares in. VERIFIED is
+  // the state a review leaves, so a form there could only ever be refused.
+  if (task.state === 'REVIEW') starts.push(startFormOf('task.review', task.key));
+  if (task.state === 'NEEDS_APPROVAL') starts.push(startFormOf('waiver.grant', undefined, { task: task.key }));
+  rows(target, starts, 'This task has no decision waiting for you on this page.');
+
+  target.add('<h2>Live waivers</h2>');
+  const live = listWaivers(input.db, { live: true, now: input.now }).filter((waiver) => waiver.task === task.key);
+  rows(
+    target,
+    live.map(
+      (waiver) =>
+        `<div class="row"><span class="label">${text(waiver.gate)}</span>` +
+        `<span class="sub">until ${text(waiver.expires_at)} — ${text(waiver.rationale)}; risk ${text(waiver.risk)}</span>` +
+        `${startFormOf('waiver.revoke', waiver.id)}</div>`,
+    ),
+    'No live waiver names this task.',
+  );
 
   const id = loadTask(input.db, task.key).id;
   target.add('<h2>Timeline</h2>');
