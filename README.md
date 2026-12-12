@@ -58,7 +58,7 @@ nova repo add ~/src/app --project app        # add --account <login> if gh holds
 cd ~/src/app
 nova init             # writes a starter nova.yaml
 $EDITOR nova.yaml     # see below
-nova config approve   # you read the diff and type the digest
+nova config approve   # you read the diff, type the digest, then your passphrase
 ```
 
 **4. Write a requirement** in a file your `nova.yaml` lists, then approve it:
@@ -176,11 +176,18 @@ setting, and can be added to the home screen as an app.
 The UI is for reading; **a decision starts in your terminal.** While a command such as
 `nova task approve` waits for the digest, its form is also open in the UI under "needs your
 decision" for ten minutes, and you can finish it there with your passphrase instead. The UI has
-no way to start a decision, and no merge button. Set the passphrase first:
+no way to start a decision, and no merge button. Every owner decision asks for the passphrase —
+the terminal asks for it after the digest — and with none set they are all refused, so set it
+first:
 
 ```sh
 nova passphrase set
 ```
+
+A wrong passphrase records nothing, leaves the decision open, and counts toward one lockout
+shared by the terminal and the UI: five wrong ones refuse both for ten minutes. A forgotten
+passphrase is reset from a terminal, which is the one decision that does not ask for it:
+`nova passphrase reset`.
 
 ### From your phone or another machine
 

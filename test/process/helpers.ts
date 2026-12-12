@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
+import { callService } from '../../src/cli/client.ts';
+
 /** The source entry point; Node runs it by stripping types, as `node --test` does. */
 const CLI_ENTRY = new URL('../../src/cli/index.ts', import.meta.url).pathname;
 
@@ -186,4 +188,116 @@ export async function waitFor(predicate: () => boolean | Promise<boolean>, timeo
     if (Date.now() > deadline) throw new Error(`timed out after ${timeoutMs} ms waiting for ${label}`);
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
+}
+
+/** The passphrase the terminal fixtures are set up with. */
+export const PASSPHRASE = 'correct horse battery staple';
+
+/** The state directory a command line must be told about, for a helper that has only a home. */
+export interface TerminalOptions {
+  readonly cwd: string;
+  readonly home: string;
+  readonly env: Record<string, string | undefined>;
+}
+
+export interface TerminalRun {
+  readonly code: number | null;
+  readonly output: string;
+}
+
+/** One prompt to wait for and the line to type when it appears. */
+export interface TerminalStep {
+  readonly wait: RegExp;
+  /** The line to type, or a function of what the child has printed so far. */
+  readonly answer: string | ((seen: string) => string);
+}
+
+/** The digest a printed decision shows, for typing back. */
+export function digestIn(output: string): string {
+  return output.match(/Digest:\s+([0-9a-f]{8,})/)?.[1] ?? '';
+}
+
+/** The command line that runs one nova verb, quoted for a shell. */
+export function novaCommand(args: readonly string[]): string {
+  return [process.execPath, CLI_ENTRY, ...args].map((part) => `'${part.replaceAll("'", `'\\''`)}'`).join(' ');
+}
+
+/**
+ * Makes sure the owner of the state directory at `home` has the fixture passphrase.
+ *
+ * A terminal owner decision asks for it (FR-803.2), so a test that approves something on a
+ * real service needs one first. This is the op `nova passphrase set` sends, not the command:
+ * the command itself is what test/ui/passphrase.test.ts drives.
+ */
+export async function seedPassphrase(options: TerminalOptions): Promise<void> {
+  try {
+    // The state directory the child commands are told about, not this process's own.
+    const env = childEnv(options.home, (options.env as Record<string, string>) ?? {});
+    await callService('passphrase.set', { new: PASSPHRASE }, { env, cwd: options.cwd });
+  } catch (error) {
+    // A state directory that already holds this fixture's passphrase needs nothing.
+    if (!/current one/.test(String((error as Error).message))) throw error;
+  }
+}
+
+/**
+ * Runs one command line under `script`, so stdin and stdout are both a terminal, answering
+ * each step in the order the command asks it (NFR-13.1: a digest, then a passphrase).
+ */
+export function terminalRun(
+  command: string,
+  options: TerminalOptions,
+  steps: readonly TerminalStep[],
+  label = 'the command',
+): Promise<TerminalRun> {
+  const child = spawn('script', ['-q', '-e', '-c', command, '/dev/null'], {
+    cwd: options.cwd,
+    env: childEnv(options.home, (options.env as Record<string, string>) ?? {}),
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  return new Promise((resolve, reject) => {
+    let output = '';
+    let cursor = 0;
+    let index = 0;
+
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error(`${label} did not finish:\n${output}`));
+    }, 30_000);
+
+    const read = (chunk: Buffer): void => {
+      output += chunk.toString('utf8');
+      while (index < steps.length) {
+        const step = steps[index] as TerminalStep;
+        if (!step.wait.test(output.slice(cursor))) break;
+        index += 1;
+        cursor = output.length;
+        const answer = typeof step.answer === 'function' ? step.answer(output) : step.answer;
+        child.stdin?.write(`${answer}\n`);
+      }
+    };
+
+    child.stdout?.on('data', read);
+    child.stderr?.on('data', read);
+    child.stdin?.on('error', () => {
+      // The child may exit before its answer is read; its exit code is the observation.
+    });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, output });
+    });
+  });
+}
+
+/** The two typed inputs of a terminal owner decision: the digest, then the passphrase. */
+export function decisionSteps(passphrase: string = PASSPHRASE): readonly TerminalStep[] {
+  return [
+    { wait: /type the digest:/, answer: (seen: string) => digestIn(seen) },
+    { wait: /passphrase:/, answer: passphrase },
+  ];
 }

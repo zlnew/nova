@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -15,7 +15,13 @@ import { openDatabase } from '../../src/store/db.ts';
 import { accessEnv } from '../access/helpers.ts';
 import { startFakeGitHub, type FakeGitHub } from '../fake/github.ts';
 import type { FakeRepo, Protection, RulesetInput } from '../fake/state.ts';
-import { childEnv } from '../process/helpers.ts';
+import {
+  decisionSteps,
+  novaCommand,
+  seedPassphrase,
+  terminalRun,
+  type TerminalRun,
+} from '../process/helpers.ts';
 import { cloneWithRemote, sandboxEnv } from '../registry/helpers.ts';
 
 /** The account every fixture signs in as, and the token the fake `gh` prints for it. */
@@ -201,57 +207,14 @@ export async function targetSandbox(options: TargetSandboxOptions): Promise<Targ
   };
 }
 
-/** The program under test, run by Node with its types stripped. */
-const CLI_ENTRY = new URL('../../src/cli/index.ts', import.meta.url).pathname;
-
-export interface TerminalRun {
-  readonly code: number | null;
-  readonly output: string;
-}
-
 /**
- * Runs `nova config approve` under a pseudo-terminal, answering the digest prompt.
+ * Runs `nova config approve` under a pseudo-terminal, answering what it asks in turn: the
+ * digest it printed, then the passphrase (FR-803.2, NFR-13.1).
  *
  * Approving a config is an owner decision, so this is the only route a test can take, and
- * the prompt is the one thing that proves it ran in a terminal.
+ * the prompts are the one thing that proves it ran in a terminal.
  */
-export function approveInTerminal(cwd: string, home: string, env: Record<string, string>): Promise<TerminalRun> {
-  const command = `${process.execPath} ${JSON.stringify(CLI_ENTRY)} config approve`;
-  const child = spawn('script', ['-q', '-e', '-c', command, '/dev/null'], {
-    cwd,
-    env: childEnv(home, env),
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-
-  return new Promise((resolve, reject) => {
-    let output = '';
-    let answered = false;
-
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      reject(new Error(`nova config approve did not finish:\n${output}`));
-    }, 30_000);
-
-    const read = (chunk: Buffer): void => {
-      output += chunk.toString('utf8');
-      if (answered || !output.includes('type the digest:')) return;
-      answered = true;
-      const digest = output.match(/Digest:\s+([0-9a-f]{8,})/)?.[1] ?? '';
-      child.stdin?.write(`${digest}\n`);
-    };
-
-    child.stdout?.on('data', read);
-    child.stderr?.on('data', read);
-    child.stdin?.on('error', () => {
-      // The child may exit before its answer is read; its exit code is the observation.
-    });
-    child.on('error', (error) => {
-      clearTimeout(timer);
-      reject(error);
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ code, output });
-    });
-  });
+export async function approveInTerminal(cwd: string, home: string, env: Record<string, string>): Promise<TerminalRun> {
+  await seedPassphrase({ cwd, home, env });
+  return terminalRun(novaCommand(['config', 'approve']), { cwd, home, env }, decisionSteps(), 'nova config approve');
 }

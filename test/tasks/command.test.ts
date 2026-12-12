@@ -15,7 +15,7 @@ import type { TaskList, TaskShow } from '../../src/tasks/read.ts';
 import { loadTask } from '../../src/tasks/store.ts';
 import { memoryLogger, serviceInfo } from '../service/helpers.ts';
 import { isRefused } from '../specs/helpers.ts';
-import { taskSandbox, type TaskSandbox } from './helpers.ts';
+import { PASSPHRASE, taskSandbox, type TaskSandbox } from './helpers.ts';
 
 function contextOf(box: TaskSandbox): ServiceContext {
   return { db: box.db, log: memoryLogger(), info: serviceInfo({ home: box.home }) };
@@ -240,7 +240,7 @@ test('FR-201.2 approving a proposed task is an owner decision that moves it to R
 
       await call(
         decisions,
-        request('decision.commit', { challenge_id: prepared.challenge_id, route: 'terminal', typed: prepared.digest }),
+        request('decision.commit', { challenge_id: prepared.challenge_id, route: 'terminal', typed: prepared.digest, passphrase: PASSPHRASE }),
         context,
       );
 
@@ -287,7 +287,7 @@ test('FR-202.1 cancelling is an owner decision the state table governs, and COMP
 
       await call(
         decisions,
-        request('decision.commit', { challenge_id: prepared.challenge_id, route: 'terminal', typed: prepared.digest }),
+        request('decision.commit', { challenge_id: prepared.challenge_id, route: 'terminal', typed: prepared.digest, passphrase: PASSPHRASE }),
         context,
       );
       assert.equal((await call<TaskShow>(taskOpHandlers, request('task.show', { key: created.key }), context)).state, 'CANCELLED');
@@ -488,7 +488,7 @@ test('an approval covers every task value that has an effect, so changing one re
         await assert.rejects(
           call(
             decisions,
-            request('decision.commit', { challenge_id: prepared.challenge_id, route: 'terminal', typed: prepared.digest }),
+            request('decision.commit', { challenge_id: prepared.challenge_id, route: 'terminal', typed: prepared.digest, passphrase: PASSPHRASE }),
             context,
           ),
           (error: unknown) => {

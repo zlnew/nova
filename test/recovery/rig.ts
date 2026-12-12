@@ -12,7 +12,18 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
-import { NOVA, SPEC, SPEC_PATH, box, config, until, type ConfigOptions, type Box, type Out } from '../qa/m3-rig.ts';
+import {
+  NOVA,
+  SPEC,
+  SPEC_PATH,
+  box,
+  config,
+  setPassphraseInTerminal,
+  until,
+  type ConfigOptions,
+  type Box,
+  type Out,
+} from '../qa/m3-rig.ts';
 
 export interface RigOptions {
   readonly config?: ConfigOptions;
@@ -308,6 +319,8 @@ export async function rig(options: RigOptions = {}): Promise<Rig> {
   await self.ok(['project', 'add', 'calc', '--workspace', 'personal'], boxed.root);
   await self.ok(['repo', 'add', boxed.clone, '--project', 'calc', '--account', 'octocat'], boxed.root);
   await self.ok(['init']);
+  // The bare setup skipped the milestone's passphrase: a terminal decision needs one here too.
+  await setPassphraseInTerminal({ cwd: boxed.root, env: boxed.env });
   write(boxed.clone, { 'nova.yaml': config(options.config ?? {}), [SPEC_PATH]: SPEC });
   const approvedConfig = await self.owner(['config', 'approve']);
   assert.equal(approvedConfig.code, 0, approvedConfig.stdout + approvedConfig.stderr);

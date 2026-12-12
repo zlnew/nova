@@ -21,6 +21,14 @@ import type { FakeRepo, PullRequest } from '../fake/state.ts';
 import { startProxy, type Proxy } from './m2-proxy.ts';
 
 export const NOVA = new URL('../../bin/nova.js', import.meta.url).pathname;
+
+/** The passphrase the rig's owner sets once and types at every terminal decision (FR-803.2). */
+export const PASSPHRASE = 'correct horse battery staple';
+
+/** One command line that runs nova, quoted for a shell. */
+function novaCommand(args: readonly string[]): string {
+  return [process.execPath, NOVA, ...args].map((part) => `'${part.replaceAll("'", `'\\''`)}'`).join(' ');
+}
 const TOKEN = 'ghp_QAM3fake';
 export const SPEC_PATH = 'docs/specs/calc.md';
 
@@ -101,6 +109,40 @@ export async function until(predicate: () => boolean | Promise<boolean>, what: s
     await sleep(100);
   }
   throw new Error(`timed out waiting for ${what}`);
+}
+
+/**
+ * Sets the rig's passphrase once, in a pseudo-terminal, the way an owner does (FR-801.1).
+ *
+ * Every terminal owner decision after it asks for the passphrase (FR-803.2), which is what
+ * the rig's owner types back; without one the service refuses all of them (FR-803.3).
+ */
+export async function setPassphraseInTerminal(options: { cwd: string; env: Record<string, string> }): Promise<Out> {
+  let currentTyped = false;
+  let nextTyped = false;
+  let againTyped = false;
+  const setting = await run('script', ['-qefc', novaCommand(['passphrase', 'set']), '/dev/null'], {
+    cwd: options.cwd,
+    env: { ...options.env, SHELL: '/bin/sh' },
+    input: (seen, send) => {
+      if (!currentTyped && seen.includes('current passphrase')) {
+        currentTyped = true;
+        send('\n');
+        return;
+      }
+      if (currentTyped && !nextTyped && seen.includes('new passphrase')) {
+        nextTyped = true;
+        send(`${PASSPHRASE}\n`);
+        return;
+      }
+      if (nextTyped && !againTyped && seen.includes('type it again')) {
+        againTyped = true;
+        send(`${PASSPHRASE}\n`);
+      }
+    },
+  });
+  assert.equal(setting.code, 0, `nova passphrase set: ${setting.stdout}${setting.stderr}`);
+  return setting;
 }
 
 export interface BoxOptions {
@@ -225,8 +267,8 @@ export async function box(options: BoxOptions = {}): Promise<Box> {
   };
   const owner = (args: string[], cwd = clone): Promise<Out> => {
     let typed = false;
-    const command = [process.execPath, NOVA, ...args].map((part) => `'${part.replaceAll("'", `'\\''`)}'`).join(' ');
-    return run('script', ['-qefc', command, '/dev/null'], {
+    let secretTyped = false;
+    return run('script', ['-qefc', novaCommand(args), '/dev/null'], {
       cwd,
       env: { ...env, SHELL: '/bin/sh' },
       input: (seen, send) => {
@@ -234,6 +276,12 @@ export async function box(options: BoxOptions = {}): Promise<Box> {
         if (!typed && digest !== undefined && seen.includes('type the digest:')) {
           typed = true;
           send(`${digest}\n`);
+          return;
+        }
+        // The passphrase follows the digest, typed with no echo (FR-803.2, NFR-13.1).
+        if (typed && !secretTyped && seen.includes('passphrase:')) {
+          secretTyped = true;
+          send(`${PASSPHRASE}\n`);
         }
       },
     });
@@ -397,6 +445,8 @@ export async function box(options: BoxOptions = {}): Promise<Box> {
   await ok(['project', 'add', 'calc', '--workspace', 'personal'], root);
   await ok(['repo', 'add', clone, '--project', 'calc', '--account', 'octocat'], root);
   await ok(['init']);
+  // The owner sets the passphrase once: after this every terminal decision asks for it.
+  await setPassphraseInTerminal({ cwd: root, env });
   write(clone, { 'nova.yaml': config(options.config), [SPEC_PATH]: SPEC });
   const approvedConfig = await owner(['config', 'approve']);
   assert.equal(approvedConfig.code, 0, approvedConfig.stdout);

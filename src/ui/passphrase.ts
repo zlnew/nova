@@ -279,6 +279,45 @@ export function recordFailedAttempt(db: DatabaseSync, now: Date): RecordedAttemp
   return { recent: attempts.length, lockedUntil };
 }
 
+/** Why a typed passphrase was not accepted. */
+export type PassphraseRefusal = 'unset' | 'locked' | 'wrong';
+
+/** What checking one typed passphrase answered. */
+export type PassphraseVerdict =
+  | { readonly accepted: true }
+  | {
+      readonly accepted: false;
+      readonly reason: PassphraseRefusal;
+      /** Wrong passphrases inside the window, this one included. */
+      readonly recorded: number;
+      /** When the lockout lifts, or null when none is in force. */
+      readonly until: string | null;
+    };
+
+/**
+ * Checks one typed passphrase against the stored secret.
+ *
+ * Both routes check in this order, so the one lockout covers the terminal and the web UI
+ * (NFR-03.4): a route with no passphrase set says so before asking anyone to type one
+ * (FR-803.3), a locked route costs no hashing, and only then is the hash compared. A wrong
+ * passphrase is counted before the refusal leaves, so the attempt survives the error it
+ * causes. The typed text reaches nothing but the hash (NFR-02.4).
+ */
+export function judgePassphrase(db: DatabaseSync, candidate: string, now: Date): PassphraseVerdict {
+  const secret = readSecret(db);
+  if (secret === undefined) return { accepted: false, reason: 'unset', recorded: 0, until: null };
+
+  const lockout = lockoutOf(secret, now);
+  if (lockout.locked) {
+    return { accepted: false, reason: 'locked', recorded: lockout.recent, until: lockout.until };
+  }
+
+  if (verifyPassphrase(secret, candidate)) return { accepted: true };
+
+  const recorded = withTx(db, (tx) => recordFailedAttempt(tx, now));
+  return { accepted: false, reason: 'wrong', recorded: recorded.recent, until: recorded.lockedUntil };
+}
+
 /** How a passphrase came to be set. */
 export type SetVia = 'first' | 'current' | 'reset';
 

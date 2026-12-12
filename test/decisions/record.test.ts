@@ -7,10 +7,14 @@ import { decisionHandlers } from '../../src/decisions/ops.ts';
 import type { ServiceContext } from '../../src/service/context.ts';
 import type { ServiceHandler, ServiceRequest } from '../../src/service/ops.ts';
 import { openDatabase } from '../../src/store/db.ts';
+import { setPassphrase } from '../../src/ui/passphrase.ts';
 import { memoryLogger, serviceInfo } from '../service/helpers.ts';
 import { PROBE_KIND, probeIds, probeKind, type ProbeOptions } from './probe.ts';
 
 const AT = Date.parse('2026-12-05T00:00:00.000Z');
+
+/** The passphrase these fixtures are set up with. */
+const PASSPHRASE = 'correct horse battery staple';
 
 function at(offsetMs = 0): Date {
   return new Date(AT + offsetMs);
@@ -210,9 +214,11 @@ test('a decision for the web route is not committed through the API', () => {
   }
 });
 
-test('a terminal decision goes through prepare and commit with one typed digest', () => {
+test('a terminal decision goes through prepare and commit with the digest and the passphrase', () => {
   const target = fixture();
   try {
+    // A terminal commit carries the passphrase set here; without one it refuses (FR-803.2).
+    setPassphrase(target.db, { next: PASSPHRASE, now: at() });
     const handlers = decisionHandlers(target.kinds);
     const prepared = handlerFor(handlers, 'decision.prepare')(
       request('decision.prepare', 'cli', { kind: PROBE_KIND, subject: 'probe-subject', input: { note: 'hello' } }),
@@ -227,13 +233,16 @@ test('a terminal decision goes through prepare and commit with one typed digest'
         challenge_id: prepared.challenge_id,
         route: 'terminal',
         typed: prepared.digest,
+        passphrase: PASSPHRASE,
       }),
       target.context,
     ) as { decision_id: string };
 
     assert.match(committed.decision_id, /^[0-9A-Z]{26}$/);
     assert.equal(count(target.db, 'decisions'), 1);
-    assert.equal(count(target.db, 'events'), 1);
+    // The commit writes one event: the passphrase was set before the challenge, not by it.
+    const committedEvents = target.db.prepare("SELECT * FROM events WHERE type = 'decision.committed'").all();
+    assert.equal(committedEvents.length, 1);
   } finally {
     target.close();
   }
