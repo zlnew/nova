@@ -13,6 +13,8 @@
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
+import { CONFIG_FILE } from '../config/model.ts';
+import { MAX_TEXT_FILE_BYTES, readRepoFile } from '../core/files.ts';
 import { internalError, notFoundError, usageError } from '../core/errors.ts';
 import { startableKindOf, type DecisionField, type StartableKind } from '../decisions/forms.ts';
 import type { DecisionEnv } from '../decisions/kinds.ts';
@@ -30,6 +32,7 @@ import type { CoverageView } from '../reports/coverage.ts';
 import { listTasks, pullRequestUrl, showTask } from '../tasks/read.ts';
 import { loadTask } from '../tasks/store.ts';
 import { isTaskState, TASK_STATES } from '../tasks/states.ts';
+import { listWaivers } from '../waivers/live.ts';
 import { escapedWithin, escapeHtml, page, text } from './pages.ts';
 
 /** What every view reads: the store, the bytes an approved version is read from, and the time. */
@@ -401,16 +404,22 @@ export function projectPage(input: ViewInput, slug: string): string {
     rows(
       target,
       listTargets(input.db, repo.id).map((entry) =>
-        row(
-          entry.branch,
-          `${text(entry.trust)}${entry.paused ? ', paused' : ''} — ${text(entry.reason)}, ${String(entry.queue)} queued, read ${text(entry.checked_at)}`,
-        ),
+        `<div class="row"><span class="label">${text(entry.branch)}</span>` +
+          `<span class="sub">${text(entry.trust)}${entry.paused ? ', paused' : ''} — ${text(entry.reason)}, ${String(entry.queue)} queued, read ${text(entry.checked_at)}</span>` +
+          `${startFormOf(entry.paused ? 'target.resume' : 'target.pause', entry.branch, { repo: repo.id })}</div>`,
       ),
       'No merge target was read for this repo yet.',
     );
 
     target.add('<h3>Rules</h3>');
     rows(target, ruleRows(input, repo.id), 'No config is approved for this repo, so no rule binds it.');
+    if (configChanged(input.db, input.env, repo)) {
+      target.add(
+        `<div class="row"><span class="label">${text(CONFIG_FILE)}</span>` +
+          `<span class="sub">The working copy differs from the approved version.</span>` +
+          `${startFormOf('config.approve', repo.id)}</div>`,
+      );
+    }
 
     target.add('<h3>Config versions</h3>');
     rows(
@@ -469,10 +478,9 @@ export function projectPage(input: ViewInput, slug: string): string {
     rows(
       target,
       outside.map((entry) =>
-        row(
-          entry.branch,
-          `${text(entry.kind)}${entry.ack_decision_id === null ? '' : ', acknowledged'}, ${String(entry.commits.length)} commit(s), ${String(entry.files.length)} file(s), requirements ${text(entry.touched.join(', ') || 'none')}, ${text(entry.created_at)}`,
-        ),
+        `<div class="row"><span class="label">${text(entry.branch)}</span>` +
+          `<span class="sub">${text(entry.kind)}${entry.ack_decision_id === null ? '' : ', acknowledged'}, ${String(entry.commits.length)} commit(s), ${String(entry.files.length)} file(s), requirements ${text(entry.touched.join(', ') || 'none')}, ${text(entry.created_at)}</span>` +
+          `${entry.ack_decision_id === null ? startFormOf('outside.ack', entry.id) : ''}</div>`,
       ),
       'Nobody moved a branch of this repo outside Nova.',
     );
@@ -489,6 +497,12 @@ export function projectPage(input: ViewInput, slug: string): string {
 
     target.add('<h3>Coverage</h3>');
     rows(target, coverageRows(input, [repo.id], shown.project.slug), 'No requirement was judged on this repo yet.');
+
+    target.add('<h3>Open or adopt a pull request</h3>');
+    target.add(
+      `<div class="row">A non-task pull request whose rule names Nova is managed after your decision.` +
+        `${startFormOf('pr.open', 'source -> target', { repo: repo.id })}</div>`,
+    );
   }
 
   return page(shown.project.slug, target.finish(), 'workspaces');
@@ -498,6 +512,18 @@ export function projectPage(input: ViewInput, slug: string): string {
 function pullNumberUrl(repo: string, number: number): string {
   const [owner, name] = repo.split('/');
   return pullRequestUrl(owner ?? '', name ?? '', number);
+}
+
+/** True when the clone's nova.yaml no longer hashes to the version that binds. */
+function configChanged(db: DatabaseSync, env: DecisionEnv, repo: { readonly id: string; readonly local_path: string }): boolean {
+  const approved = approvedConfig(db, env, repo.id);
+  if (approved === undefined) return false;
+  try {
+    return readRepoFile(repo.local_path, CONFIG_FILE, { maxBytes: MAX_TEXT_FILE_BYTES }).digest !== approved.version.digest;
+  } catch {
+    // A clone whose config cannot be read offers no working copy to approve.
+    return false;
+  }
 }
 
 /** The approved rules of one repo, or the reason they could not be read. */
@@ -618,6 +644,30 @@ export function taskPage(input: ViewInput, key: string): string {
   target.add(row('lease', task.lease === null ? 'no agent holds it' : `${text(task.lease.holder)} until ${text(task.lease.expires_at)}`));
   target.add(row('pull request', optionalLink(task.pr, 'open the pull request')));
   target.add(row('created', text(task.created_at)));
+
+  target.add('<h2>Decisions you can start</h2>');
+  const starts: string[] = [];
+  if (task.state === 'PROPOSED') starts.push(startFormOf('task.approve', task.key));
+  if (task.state === 'BLOCKED') starts.push(startFormOf('task.unblock', task.key));
+  if (task.state !== 'COMPLETED') starts.push(startFormOf('task.cancel', task.key));
+  // A review waits in REVIEW: that is the only state `task.review` prepares in. VERIFIED is
+  // the state a review leaves, so a form there could only ever be refused.
+  if (task.state === 'REVIEW') starts.push(startFormOf('task.review', task.key));
+  if (task.state === 'NEEDS_APPROVAL') starts.push(startFormOf('waiver.grant', `task:${task.key}`, { task: task.key }));
+  rows(target, starts, 'This task has no decision waiting for you on this page.');
+
+  target.add('<h2>Live waivers</h2>');
+  const live = listWaivers(input.db, { live: true, now: input.now }).filter((waiver) => waiver.task === task.key);
+  rows(
+    target,
+    live.map(
+      (waiver) =>
+        `<div class="row"><span class="label">${text(waiver.gate)}</span>` +
+        `<span class="sub">until ${text(waiver.expires_at)} — ${text(waiver.rationale)}; risk ${text(waiver.risk)}</span>` +
+        `${startFormOf('waiver.revoke', waiver.id)}</div>`,
+    ),
+    'No live waiver names this task.',
+  );
 
   const id = loadTask(input.db, task.key).id;
   target.add('<h2>Timeline</h2>');
