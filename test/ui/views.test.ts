@@ -331,3 +331,39 @@ test('the decision list links to the open form of a challenge, and that form sti
     await sandbox.dispose();
   }
 });
+
+test('FR-804.4 a damaged approved config explains itself instead of taking the project page down', async () => {
+  const sandbox = await seededSandbox();
+  try {
+    const { ui, seeded } = sandbox;
+    ui.db
+      .prepare("UPDATE config_versions SET blob = ? WHERE repo_id = ? AND status = 'approved'")
+      .run('missing-blob', seeded.repoId);
+    const answer = await sandbox.get(`/projects/${seeded.project}`);
+    assert.equal(answer.status, 200, answer.text.slice(-400));
+    assert.match(answer.text, /unreadable/, 'the page says the approved config could not be read');
+    assert.doesNotMatch(answer.text, /Something went wrong/, 'and no 500 takes the page down');
+  } finally {
+    await sandbox.dispose();
+  }
+});
+
+test('FR-804.4 the cancel form is offered only where a cancel is allowed', async () => {
+  const sandbox = await seededSandbox();
+  try {
+    const { ui, seeded } = sandbox;
+    const path = `/tasks/${seeded.taskKey}`;
+    const before = await sandbox.get(path);
+    assert.equal(before.status, 200);
+    assert.match(before.text, /name="kind" value="task.cancel"/, 'a cancellable task offers the form');
+
+    for (const state of ['COMPLETED', 'CANCELLED']) {
+      ui.db.prepare('UPDATE tasks SET state = ? WHERE key = ?').run(state, seeded.taskKey);
+      const answer = await sandbox.get(path);
+      assert.equal(answer.status, 200);
+      assert.doesNotMatch(answer.text, /name="kind" value="task.cancel"/, `a ${state} task offers no dead cancel button`);
+    }
+  } finally {
+    await sandbox.dispose();
+  }
+});

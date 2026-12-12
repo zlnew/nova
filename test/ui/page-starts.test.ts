@@ -11,7 +11,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { BUILT_IN_DECISION_KINDS } from '../../src/decisions/kinds.ts';
 import { PASSPHRASE_RESET_KIND } from '../../src/decisions/names.ts';
-import { countRows, uiSandbox, type Answer, type UiSandbox } from './helpers.ts';
+import { openSubject } from '../../src/nontask/manage.ts';
+import { countRows, PASSPHRASE, uiSandbox, type Answer, type UiSandbox } from './helpers.ts';
 import {
   CONFIG_TEXT,
   KEYS,
@@ -75,7 +76,10 @@ function formFor(page: string, kind: string): { readonly html: string; readonly 
 interface PageStart {
   readonly kind: string;
   readonly page: string;
+  /** The hidden subject the page renders, for kinds that do not derive one. */
   readonly subject: string;
+  /** The subject the start route derives from the posted input, when different. */
+  readonly expected?: string | undefined;
 }
 
 /** A listener over a store with every item the twelve forms need. */
@@ -113,12 +117,12 @@ const PAGES: readonly PageStart[] = [
   { kind: 'task.cancel', page: `/tasks/${KEYS.blocked}`, subject: KEYS.blocked },
   { kind: 'task.review', page: `/tasks/${KEYS.review}`, subject: KEYS.review },
   { kind: 'task.unblock', page: `/tasks/${KEYS.blocked}`, subject: KEYS.blocked },
-  { kind: 'waiver.grant', page: `/tasks/${KEYS.needsApproval}`, subject: `task:${KEYS.needsApproval}` },
+  { kind: 'waiver.grant', page: `/tasks/${KEYS.needsApproval}`, subject: `task:${KEYS.needsApproval}`, expected: KEYS.needsApproval },
   { kind: 'waiver.revoke', page: `/tasks/${KEYS.needsApproval}`, subject: WAIVER_ID },
   { kind: 'outside.ack', page: '/projects/app', subject: OUTSIDE_ID },
   { kind: 'target.pause', page: '/projects/app', subject: TARGET_PLAIN },
   { kind: 'target.resume', page: '/projects/app', subject: TARGET_PAUSED },
-  { kind: 'pr.open', page: '/projects/app', subject: 'source -> target' },
+  { kind: 'pr.open', page: '/projects/app', subject: 'source -> target', expected: openSubject(OPEN_SOURCE, OPEN_TARGET) },
 ];
 
 test('[FR-804.8] each of the twelve decisions starts from the page that shows its item', async () => {
@@ -148,7 +152,7 @@ test('[FR-804.8] each of the twelve decisions starts from the page that shows it
         .prepare('SELECT kind, subject FROM challenges ORDER BY rowid DESC LIMIT 1')
         .get();
       assert.equal(challenge?.['kind'], entry.kind, `${entry.kind} was prepared as itself`);
-      assert.equal(challenge?.['subject'], entry.subject, `${entry.kind} is about the item on the page`);
+      assert.equal(challenge?.['subject'], entry.expected ?? entry.subject, `${entry.kind} is about the item on the page`);
     }
 
     assert.equal(countRows(ui.db, 'decisions'), SEEDED_DECISIONS, 'none of the twelve starts decided anything');
@@ -174,6 +178,76 @@ test('[FR-804.8] a page starts a decision with no script and the fixed values it
     assert.match(task.text, /name="rationale"/, 'and why it is given');
     assert.match(task.text, /name="risk"/, 'and the risk accepted');
     assert.match(task.text, /name="days" type="number" min="1" max="90"/, 'and a bounded number of days');
+  } finally {
+    await sandbox.dispose();
+  }
+});
+
+test('[FR-804.8] a committed opening decision carries the subject the pull request operation checks', async () => {
+  const sandbox = await pageSandbox();
+  try {
+    const { ui } = sandbox;
+    const project = await ui.get('/projects/app');
+    assert.equal(project.status, 200);
+    const form = formFor(project.text, 'pr.open');
+    const started = await ui.post('/decide/start', form.fields);
+    assert.equal(started.status, 200, started.text);
+    const challenge = ui.db
+      .prepare('SELECT id, subject FROM challenges ORDER BY rowid DESC LIMIT 1')
+      .get() as Record<string, unknown>;
+    assert.equal(challenge?.['subject'], openSubject(OPEN_SOURCE, OPEN_TARGET), 'the derived subject is what the page starts');
+
+    const committed = await ui.post(`/decide/${String(challenge['id'])}`, {
+      challenge_id: String(challenge['id']),
+      passphrase: PASSPHRASE,
+    });
+    assert.equal(committed.status, 200, committed.text);
+    const decision = ui.db
+      .prepare("SELECT kind, subject FROM decisions WHERE kind = 'pr.open'")
+      .get() as Record<string, unknown>;
+    assert.equal(decision?.['subject'], openSubject(OPEN_SOURCE, OPEN_TARGET), 'the committed subject is the one the rule checks');
+    assert.notEqual(decision?.['subject'], form.fields['subject'], 'the literal hidden subject never reaches the decision');
+  } finally {
+    await sandbox.dispose();
+  }
+});
+
+test('[FR-804.8] a waiver subject is derived from the posted target, never from the hidden field', async () => {
+  const sandbox = await pageSandbox();
+  try {
+    const { ui } = sandbox;
+    const task = await ui.get(`/tasks/${KEYS.needsApproval}`);
+    assert.equal(task.status, 200);
+    const form = formFor(task.text, 'waiver.grant');
+    const started = await ui.post('/decide/start', { ...form.fields, subject: 'APP-9' });
+    assert.equal(started.status, 200, started.text);
+    const challenge = ui.db
+      .prepare('SELECT id, subject FROM challenges ORDER BY rowid DESC LIMIT 1')
+      .get() as Record<string, unknown>;
+    assert.equal(challenge?.['subject'], KEYS.needsApproval, 'the task key in the input wins over a typed subject');
+
+    const fromPr = await ui.post('/decide/start', {
+      ...form.fields,
+      task: '',
+      pr: '3',
+      repo: REPO_ID,
+      subject: KEYS.needsApproval,
+    });
+    assert.equal(fromPr.status, 200, fromPr.text);
+    const prChallenge = ui.db
+      .prepare('SELECT id, subject FROM challenges ORDER BY rowid DESC LIMIT 1')
+      .get() as Record<string, unknown>;
+    assert.equal(prChallenge?.['subject'], 'pr:3', 'a pull request is named by its number');
+
+    const committed = await ui.post(`/decide/${String(prChallenge['id'])}`, {
+      challenge_id: String(prChallenge['id']),
+      passphrase: PASSPHRASE,
+    });
+    assert.equal(committed.status, 200, committed.text);
+    const decision = ui.db
+      .prepare("SELECT subject FROM decisions WHERE kind = 'waiver.grant' ORDER BY rowid DESC LIMIT 1")
+      .get() as Record<string, unknown>;
+    assert.equal(decision?.['subject'], 'pr:3', 'the committed waiver subject agrees with the waiver it grants');
   } finally {
     await sandbox.dispose();
   }

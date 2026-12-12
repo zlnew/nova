@@ -31,7 +31,7 @@ import type { Config } from '../config/model.ts';
 import type { CoverageView } from '../reports/coverage.ts';
 import { listTasks, pullRequestUrl, showTask } from '../tasks/read.ts';
 import { loadTask } from '../tasks/store.ts';
-import { isTaskState, TASK_STATES } from '../tasks/states.ts';
+import { isTaskState, STATES_WITHOUT_CANCEL, TASK_STATES } from '../tasks/states.ts';
 import { listWaivers } from '../waivers/live.ts';
 import { escapedWithin, escapeHtml, page, text } from './pages.ts';
 
@@ -413,12 +413,17 @@ export function projectPage(input: ViewInput, slug: string): string {
 
     target.add('<h3>Rules</h3>');
     rows(target, ruleRows(input, repo.id), 'No config is approved for this repo, so no rule binds it.');
-    if (configChanged(input.db, input.env, repo)) {
-      target.add(
-        `<div class="row"><span class="label">${text(CONFIG_FILE)}</span>` +
-          `<span class="sub">The working copy differs from the approved version.</span>` +
-          `${startFormOf('config.approve', repo.id)}</div>`,
-      );
+    try {
+      if (configChanged(input.db, input.env, repo)) {
+        target.add(
+          `<div class="row"><span class="label">${text(CONFIG_FILE)}</span>` +
+            `<span class="sub">The working copy differs from the approved version.</span>` +
+            `${startFormOf('config.approve', repo.id)}</div>`,
+        );
+      }
+    } catch (error) {
+      // A damaged approved blob is explained where the rules are, not a 500 for the whole page.
+      target.add(row('unreadable', text(error instanceof Error ? error.message : String(error))));
     }
 
     target.add('<h3>Config versions</h3>');
@@ -649,7 +654,7 @@ export function taskPage(input: ViewInput, key: string): string {
   const starts: string[] = [];
   if (task.state === 'PROPOSED') starts.push(startFormOf('task.approve', task.key));
   if (task.state === 'BLOCKED') starts.push(startFormOf('task.unblock', task.key));
-  if (task.state !== 'COMPLETED') starts.push(startFormOf('task.cancel', task.key));
+  if (STATES_WITHOUT_CANCEL.includes(task.state)) starts.push(startFormOf('task.cancel', task.key));
   // A review waits in REVIEW: that is the only state `task.review` prepares in. VERIFIED is
   // the state a review leaves, so a form there could only ever be refused.
   if (task.state === 'REVIEW') starts.push(startFormOf('task.review', task.key));

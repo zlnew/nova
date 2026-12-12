@@ -92,6 +92,8 @@ export interface SandboxOptions {
   readonly home?: string | undefined;
   /** The clock the sandbox starts at. */
   readonly now?: Date | undefined;
+  /** An existing service context, when the pages must read a store another fixture wrote. */
+  readonly context?: ServiceContext | undefined;
   /** Origins allowed besides the UI's own, as `--allow-origin` gives them (FR-804.5). */
   readonly allowedOrigins?: readonly string[] | undefined;
 }
@@ -101,16 +103,17 @@ export interface SandboxOptions {
  * moves. Nothing here touches the real state directory.
  */
 export async function uiSandbox(options: SandboxOptions = {}): Promise<UiSandbox> {
-  const db = openDatabase(':memory:');
+  const db = options.context?.db ?? openDatabase(':memory:');
   const kinds = createDecisionKinds([probeKind(), passphraseResetKind, ...(options.kinds ?? [])]);
   const clock = { now: options.now ?? new Date('2026-12-05T09:00:00.000Z') };
-  const context: ServiceContext = {
+  const context: ServiceContext = options.context ?? {
     db,
     log: memoryLogger(),
     info: serviceInfo(options.home === undefined ? {} : { home: options.home }),
   };
 
-  setPassphrase(db, { next: PASSPHRASE, now: clock.now });
+  // A caller that supplies a context owns its passphrase and its store; its disposer closes both.
+  if (options.context === undefined) setPassphrase(db, { next: PASSPHRASE, now: clock.now });
 
   const listener = await startUiListener({ context, kinds, port: 0, now: () => clock.now, allowedOrigins: options.allowedOrigins });
 
@@ -138,7 +141,7 @@ export async function uiSandbox(options: SandboxOptions = {}): Promise<UiSandbox
       }),
     dispose: async () => {
       await listener.close();
-      db.close();
+      if (options.context === undefined) db.close();
     },
   };
 }

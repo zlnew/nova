@@ -58,8 +58,6 @@ export interface NeededDecision {
   readonly state?: string | undefined;
   /** The pull request the owner reads before deciding, when the item is about one. */
   readonly pr?: string | undefined;
-  /** The spec file of a draft change; `path` above stays the local clone. */
-  readonly spec_path?: string | undefined;
 }
 
 /** How many items one read returns; a list this long is already more than a person reads. */
@@ -358,9 +356,9 @@ function collectTasks(db: DatabaseSync, items: NeededDecision[], limit: number |
  *
  * A repo whose config cannot be read has nothing to compare: `specDraftChanges` refuses it the
  * same way the project page's rules refuse it, so the refusal is taken per repo and the rest of
- * the list still answers. The item's subject is the repo id, which is what starting a spec
- * approval needs; the file's path travels in the cause and its own field, never in `path`, which
- * names the local clone.
+ * the list still answers. A skipped repo contributes no item and leaves no trace in this list.
+ * The item's subject is the repo id, which is what starting a spec approval needs; the file's
+ * path travels in the cause, never in `path`, which names the local clone.
  */
 function collectSpecDrafts(db: DatabaseSync, env: DecisionEnv, items: NeededDecision[], limit: number | null): void {
   const repos = db
@@ -390,7 +388,6 @@ function collectSpecDrafts(db: DatabaseSync, env: DecisionEnv, items: NeededDeci
         cause: bounded(
           `${draft.path} differs from its approved version (approved ${approved}, working ${working}); approve the working copy from the project page, or run "nova spec approve ${draft.path}"`,
         ),
-        spec_path: draft.path,
       });
     }
   }

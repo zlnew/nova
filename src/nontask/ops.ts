@@ -99,6 +99,31 @@ function depsOf(context: ServiceContext): PublishDeps {
   };
 }
 
+/**
+ * The branches a pull request on GitHub joins, read for the page that starts an adoption.
+ *
+ * Adoption is a read: the terminal route takes the head and base from the pull request rather
+ * than from typed text, and a page that starts the same decision must name the same branches or
+ * the rule it selects would describe a different pull request.
+ */
+export async function pullBranchesFor(
+  context: ServiceContext,
+  repoId: string,
+  number: number,
+): Promise<{ readonly source: string; readonly target: string }> {
+  const api = apiOrRefuse(depsOf(context), repoId);
+  const pull = await readPull(api, number);
+  const source = pull.head.ref;
+  const target = pull.base.ref;
+  if (source === '' || target === '') {
+    throw usageError(
+      `GitHub names no branches for pull request #${String(number)}.`,
+      'Check the pull request on GitHub, then try again.',
+    );
+  }
+  return { source, target };
+}
+
 /** The service's account for one repo, with the pause named rather than called. */
 function apiOrRefuse(deps: PublishDeps, repoId: string): GitHubApi {
   const repo = repoOrRefuse(deps.db, repoId);

@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import { prepareDecision } from '../../src/decisions/challenge.ts';
 import { BUILT_IN_DECISION_KINDS, createDecisionKinds, type DecisionValues } from '../../src/decisions/kinds.ts';
 import { STARTABLE_KINDS, type StartableKind } from '../../src/decisions/forms.ts';
+import { openSubject } from '../../src/nontask/manage.ts';
 import {
   KEYS,
   OPEN_SOURCE,
@@ -39,7 +40,7 @@ function subjectOf(entry: StartableKind): string {
     case 'task.unblock':
       return KEYS.blocked;
     case 'waiver.grant':
-      return `task:${KEYS.needsApproval}`;
+      return KEYS.needsApproval;
     case 'waiver.revoke':
       return WAIVER_ID;
     case 'outside.ack':
@@ -49,7 +50,7 @@ function subjectOf(entry: StartableKind): string {
     case 'target.resume':
       return TARGET_PAUSED;
     case 'pr.open':
-      return `${OPEN_SOURCE} -> ${OPEN_TARGET}`;
+      return openSubject(OPEN_SOURCE, OPEN_TARGET);
     default:
       throw new Error(`no subject is seeded for ${entry.kind}`);
   }
@@ -107,6 +108,13 @@ test('[FR-804.8] every startable kind prepares with its declared required fields
       assert.equal(prepared.shown.kind, entry.kind, `${entry.kind} prepares as itself`);
       assert.equal(prepared.shown.subject, subjectOf(entry), `${entry.kind} is about the page's item`);
     }
+    const pr = STARTABLE_KINDS.find((entry) => entry.kind === 'pr.open');
+    assert.ok(pr !== undefined);
+    assert.equal(
+      openSubject(OPEN_SOURCE, OPEN_TARGET),
+      `${OPEN_SOURCE} -> ${OPEN_TARGET}`,
+      'the opening subject is the one the pull request operation checks',
+    );
   } finally {
     box.dispose();
   }

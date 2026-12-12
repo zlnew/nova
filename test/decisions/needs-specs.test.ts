@@ -4,7 +4,7 @@
  * A draft is not a decision by itself: it is a file the owner may read and compare, so it is
  * listed as "draft changes" — the kind the notification step never tells about. Its subject is
  * the repo the file belongs to, which is what a spec approval needs as its subject; the path is
- * carried in the cause and the entry's own field, never in `path`, which is the local clone.
+ * carried in the cause, never in `path`, which is the local clone.
  */
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
@@ -36,7 +36,6 @@ test('[FR-103.2] a changed spec file is its own item, named by its repo and its 
     assert.equal(item.repo, 'acme/app');
     assert.equal(item.path, join(box.home, 'app'), 'path stays the local clone, not the spec file');
     assert.match(item.cause, new RegExp(SPEC_PATH.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'the cause names the spec file');
-    assert.equal(item.spec_path, SPEC_PATH, 'and the entry carries the path in its own field');
   } finally {
     box.dispose();
   }

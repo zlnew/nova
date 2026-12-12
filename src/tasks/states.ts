@@ -65,7 +65,7 @@ export interface StateTransition {
   readonly when: string;
 }
 
-const STATES_WITHOUT_CANCEL: readonly TaskState[] = TASK_STATES.filter((state) => state !== COMPLETED && state !== CANCELLED);
+export const STATES_WITHOUT_CANCEL: readonly TaskState[] = TASK_STATES.filter((state) => state !== COMPLETED && state !== CANCELLED);
 
 const STATES_WITHOUT_COMPLETION: readonly TaskState[] = TASK_STATES.filter(
   (state) => state !== 'PROPOSED' && state !== 'READY' && state !== COMPLETED && state !== CANCELLED,

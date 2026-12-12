@@ -18,6 +18,8 @@ import { prepareDecision, readChallenge } from '../decisions/challenge.ts';
 import { startableKindOf } from '../decisions/forms.ts';
 import type { DecisionKinds, DecisionValues } from '../decisions/kinds.ts';
 import { envOf } from '../decisions/ops.ts';
+import { adoptSubject, openSubject } from '../nontask/manage.ts';
+import { pullBranchesFor } from '../nontask/ops.ts';
 import type { ServiceContext } from '../service/context.ts';
 import { submitUiDecision } from './decide.ts';
 import { iconAt, manifestJson, MANIFEST_PATH } from './pwa.ts';
@@ -282,9 +284,11 @@ async function handle(
  * Starts a decision from the form of the page that shows the item.
  *
  * The checks are the ones every decision carries: its own host, then a same-origin request.
- * The form names one of the kinds in the data-only table, the subject the page knows, and the
- * fields of that kind. Only then is a challenge prepared — the passphrase on the page that comes
- * back is what commits the decision, never this request.
+ * The form names one of the kinds in the data-only table and the fields of that kind. Its hidden
+ * subject is only what the page rendered: a pull request or a waiver names its own record from
+ * the posted input, so a form cannot start a decision about something it does not hold. Only then
+ * is a challenge prepared — the passphrase on the page that comes back is what commits the
+ * decision, never this request.
  */
 async function startDecision(
   options: UiListenerOptions,
@@ -302,7 +306,9 @@ async function startDecision(
 
   const form = await readForm(request);
   const kind = (form.get('kind') ?? '').trim();
-  const subject = (form.get('subject') ?? '').trim();
+  // A hidden subject is only what the page rendered. Some kinds name their record from the
+  // posted input instead, so a form cannot start a decision about something it does not hold.
+  let subject = (form.get('subject') ?? '').trim();
   const entry = startableKindOf(kind);
   if (entry === undefined) {
     throw usageError(
@@ -328,6 +334,45 @@ async function startDecision(
     } else {
       input[name] = value;
     }
+  }
+
+  if (kind === 'pr.open') {
+    const number = input['number'];
+    if (typeof number === 'number') {
+      const repoId = typeof input['repo'] === 'string' ? input['repo'].trim() : '';
+      if (repoId === '') {
+        throw usageError('An adopting decision needs the repo the pull request is on.', 'Open the project page that shows this pull request.');
+      }
+      const branches = await pullBranchesFor(options.context, repoId, number);
+      input['source'] = branches.source;
+      input['target'] = branches.target;
+      subject = adoptSubject(number);
+    } else {
+      const source = typeof input['source'] === 'string' ? input['source'].trim() : '';
+      const target = typeof input['target'] === 'string' ? input['target'].trim() : '';
+      if (source === '' || target === '') {
+        throw usageError(
+          'An opening decision needs the source and the target branch.',
+          'Name both branches, or give the number of a pull request to adopt.',
+        );
+      }
+      input['source'] = source;
+      input['target'] = target;
+      subject = openSubject(source, target);
+    }
+  } else if (kind === 'waiver.grant') {
+    const task = typeof input['task'] === 'string' ? input['task'].trim() : '';
+    const pr = input['pr'];
+    if (task !== '' && pr !== undefined) {
+      throw usageError('A waiver is about one task or one pull request, not both.', 'Name one of them on the form.');
+    }
+    if (task === '' && pr === undefined) {
+      throw usageError(
+        'A waiver needs the task or the pull request it is about.',
+        'Grant it from the page that shows the task or the pull request.',
+      );
+    }
+    subject = task === '' ? `pr:${String(pr)}` : task;
   }
 
   const prepared = prepareDecision(

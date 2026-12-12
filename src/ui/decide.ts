@@ -89,6 +89,14 @@ export function submitUiDecision(deps: UiDecisionDeps, request: UiDecisionReques
     appendAttemptEvent(tx, request, 'wrong', attempt.recent);
   });
   if (!verdict.accepted) {
+    // An unset or a locked passphrase wrote no strike, so its event stands alone. Every
+    // refusal — including those two — is logged, as it is on the terminal route.
+    if (verdict.reason !== 'wrong') {
+      withTx(deps.db, (tx) => {
+        appendAttemptEvent(tx, request, verdict.reason, verdict.recorded);
+      });
+    }
+    logAttempt(deps, request, verdict.reason, verdict.recorded);
     if (verdict.reason === 'unset') {
       throw refusedError(
         'No passphrase is set, so the UI cannot record a decision.',
@@ -96,16 +104,11 @@ export function submitUiDecision(deps: UiDecisionDeps, request: UiDecisionReques
       );
     }
     if (verdict.reason === 'locked') {
-      // A lockout verified nothing, so it records no strike; its event stands alone.
-      withTx(deps.db, (tx) => {
-        appendAttemptEvent(tx, request, 'locked', verdict.recorded);
-      });
       throw decisionRefusedError(
         `UI decisions are locked until ${String(verdict.until)} after ${verdict.recorded} wrong passphrases.`,
         'Wait for the lockout to end, or reset the passphrase in your terminal: "nova passphrase reset".',
       );
     }
-    logAttempt(deps, request, verdict.reason, verdict.recorded);
     throw decisionRefusedError(
       'That is not the passphrase that was set.',
       'Type the passphrase from the terminal where it was set; a forgotten one is reset there.',
