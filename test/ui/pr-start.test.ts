@@ -12,7 +12,7 @@ import { PASSPHRASE_RESET_KIND } from '../../src/decisions/names.ts';
 import { adoptSubject } from '../../src/nontask/manage.ts';
 import type { ServiceContext } from '../../src/service/context.ts';
 import { nontaskBox } from '../nontask/helpers.ts';
-import { PASSPHRASE, uiSandbox, type UiSandbox } from './helpers.ts';
+import { countRows, PASSPHRASE, uiSandbox, type UiSandbox } from './helpers.ts';
 
 test('[FR-804.8] an adoption started from a page uses GitHub branches and the adopted subject', async () => {
   const box = await nontaskBox();
@@ -63,6 +63,62 @@ test('[FR-804.8] an adoption started from a page uses GitHub branches and the ad
     assert.equal(row['source'], 'release/one', 'the source came from GitHub');
     assert.equal(row['target'], 'main', 'and so did the target');
     assert.equal(row['number'], pull.number);
+  } finally {
+    if (ui !== undefined) await ui.dispose();
+    await box.close();
+  }
+});
+
+test('[FR-804.8] a start for a merged pull request writes no challenge and no decision', async () => {
+  const box = await nontaskBox();
+  let ui: UiSandbox | undefined;
+  try {
+    box.branch('release/one', { 'src/ok.txt': 'ok\n' });
+    const pull = box.box.repo.pull({ head: 'release/one', base: 'main', title: 'already merged', body: 'text\n' });
+    pull.merged = true;
+    const background = box.context();
+    const context: ServiceContext = { ...background, info: { ...background.info, home: box.box.box.root } };
+    ui = await uiSandbox({ context, kinds: BUILT_IN_DECISION_KINDS.filter((kind) => kind.name !== PASSPHRASE_RESET_KIND) });
+
+    const before = countRows(ui.db, 'challenges');
+    const decisions = countRows(ui.db, 'decisions');
+    const started = await ui.post('/decide/start', {
+      kind: 'pr.open',
+      repo: box.box.box.repoId,
+      source: 'release/one',
+      target: 'main',
+      number: String(pull.number),
+    });
+    assert.equal(started.status, 403, started.text);
+    assert.match(started.text, /merged/i, 'the start refuses the merged pull request');
+    assert.equal(countRows(ui.db, 'challenges'), before, 'a refused start prepares no challenge');
+    assert.equal(countRows(ui.db, 'decisions'), decisions, 'and writes no decision');
+  } finally {
+    if (ui !== undefined) await ui.dispose();
+    await box.close();
+  }
+});
+
+test('[FR-804.8] a start for a branch the repository does not have is refused', async () => {
+  const box = await nontaskBox();
+  let ui: UiSandbox | undefined;
+  try {
+    const background = box.context();
+    const context: ServiceContext = { ...background, info: { ...background.info, home: box.box.box.root } };
+    ui = await uiSandbox({ context, kinds: BUILT_IN_DECISION_KINDS.filter((kind) => kind.name !== PASSPHRASE_RESET_KIND) });
+
+    const before = countRows(ui.db, 'challenges');
+    const decisions = countRows(ui.db, 'decisions');
+    const started = await ui.post('/decide/start', {
+      kind: 'pr.open',
+      repo: box.box.box.repoId,
+      source: 'no/such-branch',
+      target: 'main',
+    });
+    assert.equal(started.status, 403, started.text);
+    assert.match(started.text, /no branch/i, 'the start names the branch the repository does not have');
+    assert.equal(countRows(ui.db, 'challenges'), before, 'a refused start prepares no challenge');
+    assert.equal(countRows(ui.db, 'decisions'), decisions, 'and writes no decision');
   } finally {
     if (ui !== undefined) await ui.dispose();
     await box.close();

@@ -332,7 +332,7 @@ test('the decision list links to the open form of a challenge, and that form sti
   }
 });
 
-test('FR-804.4 a damaged approved config explains itself instead of taking the project page down', async () => {
+test('FR-804.8 a damaged approved config explains itself instead of taking the project page down', async () => {
   const sandbox = await seededSandbox();
   try {
     const { ui, seeded } = sandbox;
@@ -348,7 +348,7 @@ test('FR-804.4 a damaged approved config explains itself instead of taking the p
   }
 });
 
-test('FR-804.4 the cancel form is offered only where a cancel is allowed', async () => {
+test('FR-202.3 the cancel form is offered only where a cancel is allowed', async () => {
   const sandbox = await seededSandbox();
   try {
     const { ui, seeded } = sandbox;

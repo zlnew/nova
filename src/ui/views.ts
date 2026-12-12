@@ -127,12 +127,22 @@ function fieldInput(field: DecisionField): string {
   return `<label><span>${label}${withLabel}</span><input name="${name}"${attributes}${required}></label>`;
 }
 
-/** The form that starts one decision, built from the data-only table. */
-function startForm(entry: StartableKind, subject: string, fixed: Readonly<Record<string, string>>, button?: string): string {
+/**
+ * The form that starts one decision, built from the data-only table.
+ *
+ * A kind that derives its subject from its posted input carries no hidden subject: the route names
+ * the record from what the owner typed, so a hidden copy could only ever be a stale one.
+ */
+function startForm(
+  entry: StartableKind,
+  subject: string | undefined,
+  fixed: Readonly<Record<string, string>>,
+  button?: string,
+): string {
   return [
     '<form method="post" action="/decide/start">',
     hidden('kind', entry.kind),
-    hidden('subject', subject),
+    ...(subject === undefined ? [] : [hidden('subject', subject)]),
     ...entry.fixed.map((key) => hidden(key, fixed[key] ?? '')),
     ...entry.fields.map(fieldInput),
     `<button type="submit">${escapeHtml(button ?? entry.label)}</button>`,
@@ -141,7 +151,12 @@ function startForm(entry: StartableKind, subject: string, fixed: Readonly<Record
 }
 
 /** The form of a named kind; a name outside the table is a programming error. */
-function startFormOf(kind: string, subject: string, fixed: Readonly<Record<string, string>> = {}, button?: string): string {
+function startFormOf(
+  kind: string,
+  subject: string | undefined,
+  fixed: Readonly<Record<string, string>> = {},
+  button?: string,
+): string {
   const entry = startableKindOf(kind);
   if (entry === undefined) {
     throw internalError(`No start form is defined for "${kind}".`, 'Add the kind to decisions/forms.ts before rendering a page for it.');
@@ -506,7 +521,7 @@ export function projectPage(input: ViewInput, slug: string): string {
     target.add('<h3>Open or adopt a pull request</h3>');
     target.add(
       `<div class="row">A non-task pull request whose rule names Nova is managed after your decision.` +
-        `${startFormOf('pr.open', 'source -> target', { repo: repo.id })}</div>`,
+        `${startFormOf('pr.open', undefined, { repo: repo.id })}</div>`,
     );
   }
 
@@ -658,7 +673,7 @@ export function taskPage(input: ViewInput, key: string): string {
   // A review waits in REVIEW: that is the only state `task.review` prepares in. VERIFIED is
   // the state a review leaves, so a form there could only ever be refused.
   if (task.state === 'REVIEW') starts.push(startFormOf('task.review', task.key));
-  if (task.state === 'NEEDS_APPROVAL') starts.push(startFormOf('waiver.grant', `task:${task.key}`, { task: task.key }));
+  if (task.state === 'NEEDS_APPROVAL') starts.push(startFormOf('waiver.grant', undefined, { task: task.key }));
   rows(target, starts, 'This task has no decision waiting for you on this page.');
 
   target.add('<h2>Live waivers</h2>');

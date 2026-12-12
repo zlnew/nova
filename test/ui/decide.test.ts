@@ -234,3 +234,33 @@ test('FR-804.3 every refused UI verdict writes an event and a log line, includin
     await ui.dispose();
   }
 });
+
+test('FR-804.3 an unset refusal about no challenge leaves nothing on the chain', async () => {
+  const ui = await uiSandbox();
+  try {
+    ui.db.prepare('DELETE FROM owner_secret').run();
+    const events = () =>
+      Number(
+        ui.db.prepare("SELECT COUNT(*) AS total FROM events WHERE type = 'ui.passphrase.rejected'").get()?.['total'] ?? 0,
+      );
+    const before = events();
+
+    const answer = await ui.post('/decide/no-such-challenge', {
+      challenge_id: 'no-such-challenge',
+      passphrase: PASSPHRASE,
+    });
+    assert.equal(answer.status, 403, theText(answer.text));
+    assert.match(theText(answer.text), /no passphrase/i, 'the refusal is the same one');
+    assert.equal(events(), before, 'a refusal about nothing leaves nothing on the chain');
+
+    const challenge = ui.prepare('test.probe', 'probe-subject');
+    const real = await ui.post(`/decide/${challenge.challenge_id}`, {
+      challenge_id: challenge.challenge_id,
+      passphrase: PASSPHRASE,
+    });
+    assert.equal(real.status, 403);
+    assert.equal(events(), before + 1, 'an unset refusal for a real challenge is still recorded');
+  } finally {
+    await ui.dispose();
+  }
+});

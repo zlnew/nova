@@ -5,6 +5,7 @@
  * comes back is what finishes the decision.
  */
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -73,13 +74,29 @@ function formFor(page: string, kind: string): { readonly html: string; readonly 
   return { html, fields };
 }
 
+/** Gives the fixture's clone a remote with two different branches, as `existingBranches` reads. */
+function seedRemoteBranches(home: string): void {
+  const clone = join(home, 'app');
+  const bare = join(home, 'origin.git');
+  execFileSync('git', ['init', '--quiet', '--bare', bare], { stdio: 'ignore' });
+  execFileSync('git', ['init', '--quiet', clone], { stdio: 'ignore' });
+  execFileSync('git', ['-C', clone, 'config', 'user.email', 'nova@example.com'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', clone, 'config', 'user.name', 'Nova'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', clone, 'remote', 'add', 'origin', bare], { stdio: 'ignore' });
+  for (const branch of [OPEN_TARGET, OPEN_SOURCE]) {
+    writeFileSync(join(clone, 'branch.txt'), `${branch}\n`, 'utf8');
+    execFileSync('git', ['-C', clone, 'add', 'branch.txt'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', clone, 'commit', '--quiet', '-m', `branch ${branch}`], { stdio: 'ignore' });
+    execFileSync('git', ['-C', clone, 'branch', '-M', branch], { stdio: 'ignore' });
+    execFileSync('git', ['-C', clone, 'push', '--quiet', 'origin', branch], { stdio: 'ignore' });
+  }
+}
+
 interface PageStart {
   readonly kind: string;
   readonly page: string;
-  /** The hidden subject the page renders, for kinds that do not derive one. */
+  /** The one subject a challenge of this kind carries. */
   readonly subject: string;
-  /** The subject the start route derives from the posted input, when different. */
-  readonly expected?: string | undefined;
 }
 
 /** A listener over a store with every item the twelve forms need. */
@@ -91,6 +108,7 @@ async function pageSandbox(): Promise<{ ui: UiSandbox; home: string; dispose(): 
   });
   try {
     seedStartable(ui.db, home);
+    seedRemoteBranches(home);
     // Two working-copy changes put a spec draft and a config draft on the project page.
     writeFileSync(join(home, 'app', SPEC_PATH), SPEC_TEXT_V2, 'utf8');
     writeFileSync(join(home, 'app', 'nova.yaml'), `${CONFIG_TEXT}\n# reviewed by hand\n`, 'utf8');
@@ -117,12 +135,12 @@ const PAGES: readonly PageStart[] = [
   { kind: 'task.cancel', page: `/tasks/${KEYS.blocked}`, subject: KEYS.blocked },
   { kind: 'task.review', page: `/tasks/${KEYS.review}`, subject: KEYS.review },
   { kind: 'task.unblock', page: `/tasks/${KEYS.blocked}`, subject: KEYS.blocked },
-  { kind: 'waiver.grant', page: `/tasks/${KEYS.needsApproval}`, subject: `task:${KEYS.needsApproval}`, expected: KEYS.needsApproval },
+  { kind: 'waiver.grant', page: `/tasks/${KEYS.needsApproval}`, subject: KEYS.needsApproval },
   { kind: 'waiver.revoke', page: `/tasks/${KEYS.needsApproval}`, subject: WAIVER_ID },
   { kind: 'outside.ack', page: '/projects/app', subject: OUTSIDE_ID },
   { kind: 'target.pause', page: '/projects/app', subject: TARGET_PLAIN },
   { kind: 'target.resume', page: '/projects/app', subject: TARGET_PAUSED },
-  { kind: 'pr.open', page: '/projects/app', subject: 'source -> target', expected: openSubject(OPEN_SOURCE, OPEN_TARGET) },
+  { kind: 'pr.open', page: '/projects/app', subject: openSubject(OPEN_SOURCE, OPEN_TARGET) },
 ];
 
 test('[FR-804.8] each of the twelve decisions starts from the page that shows its item', async () => {
@@ -141,7 +159,11 @@ test('[FR-804.8] each of the twelve decisions starts from the page that shows it
       assert.ok(page !== undefined, `${entry.page} was read`);
       const form = formFor(page.text, entry.kind);
       assert.equal(form.fields['kind'], entry.kind, `${entry.kind} form names its kind`);
-      assert.equal(form.fields['subject'], entry.subject, `${entry.kind} form names the item the page shows`);
+      // A page that renders a hidden subject names the same item the route derives; a kind that
+      // derives its subject renders no hidden field, so there is only one subject to assert.
+      if (form.fields['subject'] !== undefined) {
+        assert.equal(form.fields['subject'], entry.subject, `${entry.kind} form names the item the page shows`);
+      }
       assert.match(form.html, /method="post" action="\/decide\/start"/, `${entry.kind} form goes to the start route`);
 
       const before = countRows(ui.db, 'challenges');
@@ -152,7 +174,7 @@ test('[FR-804.8] each of the twelve decisions starts from the page that shows it
         .prepare('SELECT kind, subject FROM challenges ORDER BY rowid DESC LIMIT 1')
         .get();
       assert.equal(challenge?.['kind'], entry.kind, `${entry.kind} was prepared as itself`);
-      assert.equal(challenge?.['subject'], entry.expected ?? entry.subject, `${entry.kind} is about the item on the page`);
+      assert.equal(challenge?.['subject'], entry.subject, `${entry.kind} is about the item on the page`);
     }
 
     assert.equal(countRows(ui.db, 'decisions'), SEEDED_DECISIONS, 'none of the twelve starts decided anything');
@@ -206,7 +228,7 @@ test('[FR-804.8] a committed opening decision carries the subject the pull reque
       .prepare("SELECT kind, subject FROM decisions WHERE kind = 'pr.open'")
       .get() as Record<string, unknown>;
     assert.equal(decision?.['subject'], openSubject(OPEN_SOURCE, OPEN_TARGET), 'the committed subject is the one the rule checks');
-    assert.notEqual(decision?.['subject'], form.fields['subject'], 'the literal hidden subject never reaches the decision');
+    assert.equal(form.fields['subject'], undefined, 'the opening form carries no hidden subject');
   } finally {
     await sandbox.dispose();
   }
@@ -219,6 +241,7 @@ test('[FR-804.8] a waiver subject is derived from the posted target, never from 
     const task = await ui.get(`/tasks/${KEYS.needsApproval}`);
     assert.equal(task.status, 200);
     const form = formFor(task.text, 'waiver.grant');
+    assert.equal(form.fields['subject'], undefined, 'the waiver form carries no hidden subject');
     const started = await ui.post('/decide/start', { ...form.fields, subject: 'APP-9' });
     assert.equal(started.status, 200, started.text);
     const challenge = ui.db
@@ -248,6 +271,20 @@ test('[FR-804.8] a waiver subject is derived from the posted target, never from 
       .prepare("SELECT subject FROM decisions WHERE kind = 'waiver.grant' ORDER BY rowid DESC LIMIT 1")
       .get() as Record<string, unknown>;
     assert.equal(decision?.['subject'], 'pr:3', 'the committed waiver subject agrees with the waiver it grants');
+  } finally {
+    await sandbox.dispose();
+  }
+});
+
+test('[FR-804.8] an empty pull request is absent, so a waiver with neither target is refused', async () => {
+  const sandbox = await pageSandbox();
+  try {
+    const { ui } = sandbox;
+    const before = countRows(ui.db, 'challenges');
+    const started = await ui.post('/decide/start', { kind: 'waiver.grant', task: '', pr: '' });
+    assert.equal(started.status, 400, started.text);
+    assert.match(started.text, /needs the task or the pull request/i, 'an empty pr counts as no pull request');
+    assert.equal(countRows(ui.db, 'challenges'), before, 'a refusal prepares no challenge');
   } finally {
     await sandbox.dispose();
   }

@@ -91,7 +91,7 @@ export function submitUiDecision(deps: UiDecisionDeps, request: UiDecisionReques
   if (!verdict.accepted) {
     // An unset or a locked passphrase wrote no strike, so its event stands alone. Every
     // refusal — including those two — is logged, as it is on the terminal route.
-    if (verdict.reason !== 'wrong') {
+    if (verdict.reason !== 'wrong' && challengeTarget(deps.db, request.token) !== undefined) {
       withTx(deps.db, (tx) => {
         appendAttemptEvent(tx, request, verdict.reason, verdict.recorded);
       });

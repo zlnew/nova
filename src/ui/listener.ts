@@ -19,7 +19,7 @@ import { startableKindOf } from '../decisions/forms.ts';
 import type { DecisionKinds, DecisionValues } from '../decisions/kinds.ts';
 import { envOf } from '../decisions/ops.ts';
 import { adoptSubject, openSubject } from '../nontask/manage.ts';
-import { pullBranchesFor } from '../nontask/ops.ts';
+import { adoptablePull, openBranchesFor } from '../nontask/ops.ts';
 import type { ServiceContext } from '../service/context.ts';
 import { submitUiDecision } from './decide.ts';
 import { iconAt, manifestJson, MANIFEST_PATH } from './pwa.ts';
@@ -343,9 +343,9 @@ async function startDecision(
       if (repoId === '') {
         throw usageError('An adopting decision needs the repo the pull request is on.', 'Open the project page that shows this pull request.');
       }
-      const branches = await pullBranchesFor(options.context, repoId, number);
-      input['source'] = branches.source;
-      input['target'] = branches.target;
+      const { source, target } = await adoptablePull(options.context, repoId, number);
+      input['source'] = source;
+      input['target'] = target;
       subject = adoptSubject(number);
     } else {
       const source = typeof input['source'] === 'string' ? input['source'].trim() : '';
@@ -356,13 +356,19 @@ async function startDecision(
           'Name both branches, or give the number of a pull request to adopt.',
         );
       }
+      const repoId = typeof input['repo'] === 'string' ? input['repo'].trim() : '';
+      if (repoId === '') {
+        throw usageError('An opening decision needs the repo whose branches are being joined.', 'Open the project page that shows this pull request.');
+      }
+      await openBranchesFor(options.context, repoId, source, target);
       input['source'] = source;
       input['target'] = target;
       subject = openSubject(source, target);
     }
   } else if (kind === 'waiver.grant') {
     const task = typeof input['task'] === 'string' ? input['task'].trim() : '';
-    const pr = input['pr'];
+    const typedPr = input['pr'];
+    const pr = typeof typedPr === 'string' && typedPr.trim() !== '' ? typedPr.trim() : undefined;
     if (task !== '' && pr !== undefined) {
       throw usageError('A waiver is about one task or one pull request, not both.', 'Name one of them on the form.');
     }
