@@ -14,8 +14,9 @@
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { decisionRefusedError, refusedError, toNovaError, usageError, type NovaError } from '../core/errors.ts';
-import { readChallenge } from '../decisions/challenge.ts';
-import type { DecisionKinds } from '../decisions/kinds.ts';
+import { prepareDecision, readChallenge } from '../decisions/challenge.ts';
+import { startableKindOf } from '../decisions/forms.ts';
+import type { DecisionKinds, DecisionValues } from '../decisions/kinds.ts';
 import { envOf } from '../decisions/ops.ts';
 import type { ServiceContext } from '../service/context.ts';
 import { submitUiDecision } from './decide.ts';
@@ -29,6 +30,9 @@ export const MAX_FORM_BYTES = 8 * 1024;
 
 /** The one page that changes something: the form of one challenge. */
 const DECIDE_PATH = /^\/decide\/([A-Za-z0-9_-]{1,64})$/;
+
+/** The route that starts a decision: it only prepares a challenge, it decides nothing. */
+const DECIDE_START_PATH = '/decide/start';
 
 /** The views, each one a path this listener renders from the store. */
 const VIEW_PATHS: ReadonlyArray<{ readonly pattern: RegExp; readonly name: string }> = [
@@ -154,6 +158,10 @@ async function handle(
     assertOwnHost(request.headers, port, allowed);
 
     const path = pathOf(request);
+    if (path === DECIDE_START_PATH) {
+      await startDecision(options, readClock, port, allowed, request, response);
+      return;
+    }
     const match = DECIDE_PATH.exec(path);
     if (match === null) {
       if (request.method !== 'GET' && request.method !== 'HEAD') {
@@ -268,6 +276,83 @@ async function handle(
   } catch (error) {
     fail(options, response, error);
   }
+}
+
+/**
+ * Starts a decision from the form of the page that shows the item.
+ *
+ * The checks are the ones every decision carries: its own host, then a same-origin request.
+ * The form names one of the kinds in the data-only table, the subject the page knows, and the
+ * fields of that kind. Only then is a challenge prepared — the passphrase on the page that comes
+ * back is what commits the decision, never this request.
+ */
+async function startDecision(
+  options: UiListenerOptions,
+  readClock: () => Date,
+  port: number,
+  allowed: UiAllowance,
+  request: IncomingMessage,
+  response: ServerResponse,
+): Promise<void> {
+  if (request.method !== 'POST') {
+    sendHtml(response, 405, noticePage({ title: 'Method not allowed', message: `${request.method ?? 'That method'} is not served here.` }));
+    return;
+  }
+  assertSameOriginDecision(request.headers, port, allowed);
+
+  const form = await readForm(request);
+  const kind = (form.get('kind') ?? '').trim();
+  const subject = (form.get('subject') ?? '').trim();
+  const entry = startableKindOf(kind);
+  if (entry === undefined) {
+    throw usageError(
+      `No decision kind "${kind}" can be started from a page.`,
+      'Open the page that shows the item; its form names one of the startable decisions.',
+    );
+  }
+
+  const numbers = new Set(entry.fields.filter((field) => field.type === 'number').map((field) => field.name));
+  const input: DecisionValues = {};
+  for (const [name, value] of form) {
+    if (name === 'kind' || name === 'subject') continue;
+    if (numbers.has(name)) {
+      const trimmed = value.trim();
+      if (trimmed === '') continue;
+      if (!/^[0-9]+$/.test(trimmed)) {
+        throw usageError(
+          `The ${name} of a ${kind} decision must be a whole number, not "${trimmed}".`,
+          'Fill the form again with a number, or leave it empty to use the default.',
+        );
+      }
+      input[name] = Number(trimmed);
+    } else {
+      input[name] = value;
+    }
+  }
+
+  const prepared = prepareDecision(
+    options.kinds,
+    options.context.db,
+    { kind, subject, input, now: readClock() },
+    envOf(options.context),
+  );
+  options.context.log.write({
+    level: 'info',
+    event: 'ui.decision.started',
+    kind,
+    subject,
+    challenge_id: prepared.challenge_id,
+  });
+  sendHtml(
+    response,
+    200,
+    decisionPage({
+      shown: prepared.shown,
+      digest: prepared.digest,
+      expiresAt: prepared.expires_at,
+      token: prepared.challenge_id,
+    }),
+  );
 }
 
 /** The path of the request, without its query. */
