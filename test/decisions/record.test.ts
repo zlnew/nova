@@ -240,7 +240,9 @@ test('a terminal decision goes through prepare and commit with the digest and th
 
     assert.match(committed.decision_id, /^[0-9A-Z]{26}$/);
     assert.equal(count(target.db, 'decisions'), 1);
-    // The commit writes one event: the passphrase was set before the challenge, not by it.
+    // Two events in all: `passphrase.set` before the challenge, then `decision.committed`,
+    // which is the only one this commit writes.
+    assert.equal(count(target.db, 'events'), 2);
     const committedEvents = target.db.prepare("SELECT * FROM events WHERE type = 'decision.committed'").all();
     assert.equal(committedEvents.length, 1);
   } finally {

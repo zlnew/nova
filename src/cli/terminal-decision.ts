@@ -12,12 +12,10 @@
 import { createInterface } from 'node:readline/promises';
 import { decisionRefusedError } from '../core/errors.ts';
 import type { DecisionRoute, DecisionValues, ShownDecision } from '../decisions/kinds.ts';
+import { PASSPHRASE_RESET_KIND } from '../decisions/names.ts';
 import { renderDecision } from '../decisions/render.ts';
 import { callService } from './client.ts';
 import { promptSecret } from './secret-input.ts';
-
-/** The one kind that never asks for the passphrase in force (FR-801.2). */
-const PASSPHRASE_RESET_KIND = 'passphrase.reset';
 
 /** The service answer to `decision.prepare`. */
 interface PreparedPayload {
@@ -70,6 +68,7 @@ export async function decideInTerminal(request: OwnerDecisionRequest): Promise<D
 
   process.stdout.write(renderDecision(prepared.shown, prepared.digest, prepared.expires_at));
   const typed = await readOneLine('type the digest: ');
+  // The reset is the one kind that never asks for the passphrase in force (FR-801.2).
   const passphrase = request.kind === PASSPHRASE_RESET_KIND ? undefined : await promptSecret('passphrase: ');
 
   const committed = await callService<DecideResult>(

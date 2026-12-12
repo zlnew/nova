@@ -259,6 +259,31 @@ test('[NFR-03.4] five wrong passphrases in ten minutes lock the terminal out for
   }
 });
 
+test('[NFR-03.4] a refused attempt and its event are written together, or neither is', () => {
+  const box = target();
+  try {
+    setPassphrase(box.db, { next: PASSPHRASE, now: new Date() });
+    const prepared = prepare(box);
+    // The stop between the two writes, made deterministic: the chain refuses the event.
+    box.db.exec(
+      `CREATE TRIGGER no_rejection_event BEFORE INSERT ON events
+       WHEN NEW.type = 'terminal.passphrase.rejected'
+       BEGIN SELECT RAISE(ABORT, 'the chain took no event'); END`,
+    );
+
+    assert.throws(() => committed(box, prepared, 'a wrong passphrase'), /the chain took no event/);
+
+    assert.deepEqual(
+      readSecret(box.db)?.failedAttempts,
+      [],
+      'no strike is left behind when the event that explains it could not be written',
+    );
+    assert.equal(rejectedEvents(box), 0, 'and no event is left without its attempt');
+  } finally {
+    box.close();
+  }
+});
+
 test('[NFR-03.4] the terminal and the UI share one lockout, whichever route reaches it', () => {
   const box = target();
   try {
@@ -279,6 +304,12 @@ test('[NFR-03.4] the terminal and the UI share one lockout, whichever route reac
     box.close();
   }
 });
+
+/** The refusal events the terminal route left on the chain. */
+function rejectedEvents(box: Target): number {
+  const row = box.db.prepare("SELECT COUNT(*) AS total FROM events WHERE type = 'terminal.passphrase.rejected'").get();
+  return Number(row?.['total'] ?? 0);
+}
 
 /**
  * Moves the stored lockout into the past, which is what ten minutes passing does to it.
