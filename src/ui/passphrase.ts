@@ -17,6 +17,7 @@ import { appendEvent } from '../core/events.ts';
 import { withTx } from '../store/db.ts';
 import { CHALLENGE_TTL_MS } from '../decisions/challenge.ts';
 import type { DecisionKind, DecisionValues } from '../decisions/kinds.ts';
+import { PASSPHRASE_RESET_KIND } from '../decisions/names.ts';
 
 /** scrypt cost parameters; NFR-02.4 fixes all three. */
 export const SCRYPT_N = 2 ** 15;
@@ -40,8 +41,13 @@ export const LOCKOUT_WINDOW_MS = 10 * 60 * 1000;
 /** How long UI decisions are refused once the threshold is reached. */
 export const LOCKOUT_MS = 10 * 60 * 1000;
 
-/** The decision kind that resets a forgotten passphrase; terminal only. */
-export const PASSPHRASE_RESET_KIND = 'passphrase.reset';
+/**
+ * The decision kind that resets a forgotten passphrase; terminal only.
+ *
+ * Declared in `decisions/names.ts`, which the command line can import; re-exported here so the
+ * service side reads it beside the secret it guards, and there is one string either way.
+ */
+export { PASSPHRASE_RESET_KIND };
 /** What that decision is about. */
 export const PASSPHRASE_SUBJECT = 'passphrase';
 
@@ -277,6 +283,66 @@ export function recordFailedAttempt(db: DatabaseSync, now: Date): RecordedAttemp
     attemptStateJson(attempts, lockedUntil),
   );
   return { recent: attempts.length, lockedUntil };
+}
+
+/** Why a typed passphrase was not accepted. */
+export type PassphraseRefusal = 'unset' | 'locked' | 'wrong';
+
+/** What checking one typed passphrase answered. */
+export type PassphraseVerdict =
+  | { readonly accepted: true }
+  | {
+      readonly accepted: false;
+      readonly reason: PassphraseRefusal;
+      /** Wrong passphrases inside the window, this one included. */
+      readonly recorded: number;
+      /** When the lockout lifts, or null when none is in force. */
+      readonly until: string | null;
+    };
+
+/**
+ * Work to write in the same transaction as the attempt itself.
+ *
+ * The terminal route appends its refusal event here, so a recorded strike and the record that
+ * explains it are never observable apart (NFR-03.4). It is not called for a refusal that
+ * records nothing: an unset or a locked passphrase verified nothing, so there is no attempt to
+ * pair with.
+ */
+export type AttemptRecorder = (tx: DatabaseSync, attempt: RecordedAttempt) => void;
+
+/**
+ * Checks one typed passphrase against the stored secret.
+ *
+ * Both routes check in this order, so the one lockout covers the terminal and the web UI
+ * (NFR-03.4): a route with no passphrase set says so before asking anyone to type one
+ * (FR-803.3), a locked route costs no hashing, and only then is the hash compared. A wrong
+ * passphrase is counted before the refusal leaves, so the attempt survives the error it
+ * causes. The typed text reaches nothing but the hash (NFR-02.4), and `alsoRecord` writes
+ * beside the attempt in its transaction, so what a route records about it commits or rolls
+ * back with it.
+ */
+export function judgePassphrase(
+  db: DatabaseSync,
+  candidate: string,
+  now: Date,
+  alsoRecord?: AttemptRecorder,
+): PassphraseVerdict {
+  const secret = readSecret(db);
+  if (secret === undefined) return { accepted: false, reason: 'unset', recorded: 0, until: null };
+
+  const lockout = lockoutOf(secret, now);
+  if (lockout.locked) {
+    return { accepted: false, reason: 'locked', recorded: lockout.recent, until: lockout.until };
+  }
+
+  if (verifyPassphrase(secret, candidate)) return { accepted: true };
+
+  const recorded = withTx(db, (tx) => {
+    const attempt = recordFailedAttempt(tx, now);
+    alsoRecord?.(tx, attempt);
+    return attempt;
+  });
+  return { accepted: false, reason: 'wrong', recorded: recorded.recent, until: recorded.lockedUntil };
 }
 
 /** How a passphrase came to be set. */

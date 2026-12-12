@@ -1,16 +1,12 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { sha256Hex } from '../../src/core/canonical.ts';
-import { childEnv, runNova, sandbox, startService } from '../process/helpers.ts';
+import { decisionSteps, novaCommand, runNova, sandbox, seedPassphrase, startService, terminalRun, type TerminalRun } from '../process/helpers.ts';
 import { appFake } from '../access/helpers.ts';
 import { cloneWithRemote } from '../registry/helpers.ts';
 import { configText } from './helpers.ts';
-
-/** The program under test, run by Node with its types stripped. */
-const CLI_ENTRY = new URL('../../src/cli/index.ts', import.meta.url).pathname;
 
 interface Envelope<T> {
   ok: boolean;
@@ -23,54 +19,13 @@ function dataOf<T>(run: { stdout: string }): T {
   return envelope.data;
 }
 
-function printedDigest(output: string): string | undefined {
-  return output.match(/Digest:\s+([0-9a-f]{8})/)?.[1];
-}
-
-interface TerminalRun {
-  readonly code: number | null;
-  readonly output: string;
-}
-
-/** Runs `nova config approve` under a pseudo-terminal, answering the digest prompt. */
-function approveInTerminal(cwd: string, home: string, env: Record<string, string>): Promise<TerminalRun> {
-  const command = `${process.execPath} ${JSON.stringify(CLI_ENTRY)} config approve`;
-  const child = spawn('script', ['-q', '-e', '-c', command, '/dev/null'], {
-    cwd,
-    env: childEnv(home, env),
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-
-  return new Promise((resolve, reject) => {
-    let output = '';
-    let answered = false;
-
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      reject(new Error(`nova config approve did not finish:\n${output}`));
-    }, 30_000);
-
-    const read = (chunk: Buffer): void => {
-      output += chunk.toString('utf8');
-      if (answered || !output.includes('type the digest:')) return;
-      answered = true;
-      child.stdin?.write(`${printedDigest(output) ?? ''}\n`);
-    };
-
-    child.stdout?.on('data', read);
-    child.stderr?.on('data', read);
-    child.stdin?.on('error', () => {
-      // The child may exit before its answer is read; its exit code is the observation.
-    });
-    child.on('error', (error) => {
-      clearTimeout(timer);
-      reject(error);
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ code, output });
-    });
-  });
+/**
+ * Runs `nova config approve` under a pseudo-terminal, answering what it asks in turn: the
+ * digest it printed, then the passphrase (FR-803.2, NFR-13.1).
+ */
+async function approveInTerminal(cwd: string, home: string, env: Record<string, string>): Promise<TerminalRun> {
+  await seedPassphrase({ cwd, home, env });
+  return terminalRun(novaCommand(['config', 'approve']), { cwd, home, env }, decisionSteps(), 'nova config approve');
 }
 
 test('the owner approves a nova.yaml through the service and the terminal; until then nothing binds', async () => {

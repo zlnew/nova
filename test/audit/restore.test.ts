@@ -9,8 +9,12 @@ import { RESTORE_RECORD_KIND } from '../../src/audit/names.ts';
 import { assertInteractiveTerminal } from '../../src/cli/terminal-decision.ts';
 import { readChainHead } from '../../src/core/events.ts';
 import type { ServiceHandler, ServiceRequest } from '../../src/service/ops.ts';
+import { setPassphrase } from '../../src/ui/passphrase.ts';
 import { memoryLogger, serviceInfo } from '../service/helpers.ts';
 import { AT, auditBox, forgedLine, subjects, type AuditBox } from './helpers.ts';
+
+/** The passphrase the restore fixture's owner has set. */
+const PASSPHRASE = 'correct horse battery staple';
 
 const SHA = 'a'.repeat(40);
 
@@ -150,6 +154,9 @@ test('FR-411.3 an agent cannot record a restore', async () => {
     const kinds = createDecisionKinds([restoreRecordKind]);
     const context = { db: box.db, log: memoryLogger(), info: serviceInfo() };
     const handlers: Record<string, ServiceHandler> = decisionHandlers(kinds);
+    // The terminal route carries the passphrase, so the owner here has one (FR-803.2). It is
+    // set before the challenge is prepared, so the facts read at prepare and at commit agree.
+    setPassphrase(box.db, { next: PASSPHRASE, now: new Date() });
 
     assert.throws(
       () =>
@@ -190,6 +197,9 @@ test('FR-411.3 a restore is committed only through the terminal route, with the 
     const kinds = createDecisionKinds([restoreRecordKind]);
     const context = { db: box.db, log: memoryLogger(), info: serviceInfo() };
     const handlers: Record<string, ServiceHandler> = decisionHandlers(kinds);
+    // The terminal route carries the passphrase, so the owner here has one (FR-803.2). It is
+    // set before the challenge is prepared, so the facts read at prepare and at commit agree.
+    setPassphrase(box.db, { next: PASSPHRASE, now: new Date() });
 
     const prepared = prepareDecision(kinds, box.db, {
       kind: RESTORE_RECORD_KIND,
@@ -211,7 +221,12 @@ test('FR-411.3 a restore is committed only through the terminal route, with the 
 
     // The owner's own route, with the digest typed back, is the one that records it.
     (handlers['decision.commit'] as ServiceHandler)(
-      request('decision.commit', 'cli', { challenge_id: prepared.challenge_id, route: 'terminal', typed: prepared.digest }),
+      request('decision.commit', 'cli', {
+        challenge_id: prepared.challenge_id,
+        route: 'terminal',
+        typed: prepared.digest,
+        passphrase: PASSPHRASE,
+      }),
       context,
     );
     assert.equal(box.db.prepare('SELECT COUNT(*) AS total FROM restores').get()?.['total'], 1);

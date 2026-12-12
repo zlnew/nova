@@ -220,6 +220,33 @@ export function challengeTarget(db: DatabaseSync, id: string): { kind: string; s
   return { kind: String(row['kind']), subject: String(row['subject']) };
 }
 
+/**
+ * Reads the challenge a commit names, refusing one that is missing, spent or expired.
+ *
+ * A commit and the check in front of it read the challenge this way, in this order, so a
+ * challenge that can no longer be used refuses as itself rather than as whatever was typed
+ * against it (FR-803.1, FR-803.2).
+ */
+export function openChallenge(db: DatabaseSync, id: string, now: Date): Challenge {
+  const challenge = readChallenge(db, id);
+  if (challenge === undefined) {
+    throw notFoundError(
+      `No challenge ${id}.`,
+      'Prepare the decision first; the challenge id is the one just issued.',
+    );
+  }
+  if (challenge.used_at !== null) {
+    throw decisionRefusedError('This challenge was already used.', 'Prepare the decision again to get a new challenge.');
+  }
+  if (now.getTime() > Date.parse(challenge.expires_at)) {
+    throw decisionRefusedError(
+      `This challenge expired at ${challenge.expires_at}.`,
+      'Prepare the decision again; a challenge lasts ten minutes.',
+    );
+  }
+  return challenge;
+}
+
 function routeOf(route: string): DecisionRoute {
   if (route === 'ui' || route === 'terminal') return route;
   throw usageError(`"${route}" is not a decision route.`, 'A decision is made in the UI or in an interactive terminal.');
@@ -251,22 +278,7 @@ export function commitDecision(
   const route = routeOf(request.route);
 
   return withTx(db, (tx) => {
-    const challenge = readChallenge(tx, request.challenge_id);
-    if (challenge === undefined) {
-      throw notFoundError(
-        `No challenge ${request.challenge_id}.`,
-        'Prepare the decision first; the challenge id is the one just issued.',
-      );
-    }
-    if (challenge.used_at !== null) {
-      throw decisionRefusedError('This challenge was already used.', 'Prepare the decision again to get a new challenge.');
-    }
-    if (now.getTime() > Date.parse(challenge.expires_at)) {
-      throw decisionRefusedError(
-        `This challenge expired at ${challenge.expires_at}.`,
-        'Prepare the decision again; a challenge lasts ten minutes.',
-      );
-    }
+    const challenge = openChallenge(tx, request.challenge_id, now);
 
     const kind = kinds.get(challenge.kind);
     if (kind === undefined) {

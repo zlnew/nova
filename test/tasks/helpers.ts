@@ -12,6 +12,7 @@ import { specApproveKind } from '../../src/specs/kind.ts';
 import { SPEC_APPROVE_KIND } from '../../src/specs/names.ts';
 import { createBlobStore } from '../../src/store/blobs.ts';
 import { openDatabase } from '../../src/store/db.ts';
+import { setPassphrase } from '../../src/ui/passphrase.ts';
 import { createTask, type CreateTaskInput, type GitCall } from '../../src/tasks/create.ts';
 import { taskApproveKind, taskCancelKind, taskUnblockKind } from '../../src/tasks/kind.ts';
 import { waiverGrantKind, waiverRevokeKind } from '../../src/waivers/kind.ts';
@@ -266,6 +267,9 @@ export interface TaskSandboxOptions {
   readonly databaseFile?: string | undefined;
 }
 
+/** The passphrase every task sandbox is set up with. */
+export const PASSPHRASE = 'correct horse battery staple';
+
 export function taskSandbox(options: TaskSandboxOptions = {}): TaskSandbox {
   const root = mkdtempSync(join(tmpdir(), `nova-tasks-${process.pid}-`));
   const ssh = fakeSsh(root, { remotes: join(root, 'remotes'), greeting: 'octocat' });
@@ -278,6 +282,9 @@ export function taskSandbox(options: TaskSandboxOptions = {}): TaskSandbox {
   const db = openDatabase(options.databaseFile ?? ':memory:');
   const { projectId, repoId } = registerRows(db, root, seeded.clone);
   const blobsRoot = join(root, 'blobs');
+  // An owner decision made in the terminal carries the passphrase, so the sandbox has one
+  // (FR-803.2). Tests commit through the handler, which checks it against this row.
+  setPassphrase(db, { next: PASSPHRASE, now: NOW });
   const decisionEnv: DecisionEnv = { blobs: createBlobStore(blobsRoot) };
   const nextSource = branchHandout();
   const clones = join(root, 'service-clones');
