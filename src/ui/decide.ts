@@ -5,9 +5,10 @@
  * passphrase the owner typed. Three things are checked before the decision is written — a
  * same-origin request, a token that names an open challenge, and the passphrase — and the
  * check order matters. The lockout is read before the passphrase is verified, so a locked UI
- * costs no hashing; a wrong passphrase is recorded before the refusal leaves, so the attempt
- * survives the error; and the commit runs through the same machinery the terminal route uses,
- * so what the owner was shown is rebuilt and compared.
+ * costs no hashing; a wrong passphrase and the event that explains it are recorded in one
+ * transaction before the refusal leaves, so the attempt survives the error with its record; and
+ * the commit runs through the same machinery the terminal route uses, so what the owner was shown
+ * is rebuilt and compared.
  *
  * A wrong passphrase is recorded as the instant of the attempt, never as the attempt's text.
  */
@@ -39,36 +40,40 @@ export interface UiDecisionDeps {
 /** Why a UI decision attempt was refused, for the record it leaves. */
 type AttemptReason = PassphraseRefusal;
 
-/** Writes one refused attempt to the chain and the log: never the passphrase, only the fact. */
-function recordAttempt(
-  deps: UiDecisionDeps,
+/**
+ * Appends one refusal event to the caller's transaction: the fact, never the typed text.
+ *
+ * `judgePassphrase` calls this beside the strike it records, so a stop between the two cannot
+ * leave a count the chain never recorded (NFR-03.4). It takes the caller's transaction for the
+ * same reason the terminal route does.
+ */
+function appendAttemptEvent(
+  tx: DatabaseSync,
   request: UiDecisionRequest,
   reason: AttemptReason,
   recorded: number,
 ): void {
-  const target = challengeTarget(deps.db, request.token);
-  const subject = target?.subject ?? '';
-  const kind = target?.kind ?? '';
-  const at = request.now.toISOString();
-
-  withTx(deps.db, (tx) => {
-    appendEvent(tx, {
-      actor: 'owner',
-      route: 'ui',
-      type: 'ui.passphrase.rejected',
-      subject,
-      data: { reason, kind, challenge_id: request.token, recorded },
-      at,
-      now: request.now,
-    });
+  const target = challengeTarget(tx, request.token);
+  appendEvent(tx, {
+    actor: 'owner',
+    route: 'ui',
+    type: 'ui.passphrase.rejected',
+    subject: target?.subject ?? '',
+    data: { reason, kind: target?.kind ?? '', challenge_id: request.token, recorded },
+    at: request.now.toISOString(),
+    now: request.now,
   });
+}
 
+/** Writes the log line for a refusal, outside the transaction that recorded it. */
+function logAttempt(deps: UiDecisionDeps, request: UiDecisionRequest, reason: AttemptReason, recorded: number): void {
+  const target = challengeTarget(deps.db, request.token);
   deps.log.write({
     level: 'warn',
     event: 'ui.passphrase.rejected',
     reason,
-    kind,
-    subject,
+    kind: target?.kind ?? '',
+    subject: target?.subject ?? '',
     challenge_id: request.token,
     recorded,
   });
@@ -80,7 +85,9 @@ function recordAttempt(
  * Throws the same errors the terminal route throws, so the listener answers one shape.
  */
 export function submitUiDecision(deps: UiDecisionDeps, request: UiDecisionRequest): CommittedPayload {
-  const verdict = judgePassphrase(deps.db, request.passphrase, request.now);
+  const verdict = judgePassphrase(deps.db, request.passphrase, request.now, (tx, attempt) => {
+    appendAttemptEvent(tx, request, 'wrong', attempt.recent);
+  });
   if (!verdict.accepted) {
     if (verdict.reason === 'unset') {
       throw refusedError(
@@ -88,13 +95,17 @@ export function submitUiDecision(deps: UiDecisionDeps, request: UiDecisionReques
         'Set one in an interactive terminal: "nova passphrase set".',
       );
     }
-    recordAttempt(deps, request, verdict.reason, verdict.recorded);
     if (verdict.reason === 'locked') {
+      // A lockout verified nothing, so it records no strike; its event stands alone.
+      withTx(deps.db, (tx) => {
+        appendAttemptEvent(tx, request, 'locked', verdict.recorded);
+      });
       throw decisionRefusedError(
         `UI decisions are locked until ${String(verdict.until)} after ${verdict.recorded} wrong passphrases.`,
         'Wait for the lockout to end, or reset the passphrase in your terminal: "nova passphrase reset".',
       );
     }
+    logAttempt(deps, request, verdict.reason, verdict.recorded);
     throw decisionRefusedError(
       'That is not the passphrase that was set.',
       'Type the passphrase from the terminal where it was set; a forgotten one is reset there.',
