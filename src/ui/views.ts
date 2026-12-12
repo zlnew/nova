@@ -13,7 +13,8 @@
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { approvedConfig } from '../config/approved.ts';
-import { notFoundError, usageError } from '../core/errors.ts';
+import { internalError, notFoundError, usageError } from '../core/errors.ts';
+import { startableKindOf, type DecisionField, type StartableKind } from '../decisions/forms.ts';
 import type { DecisionEnv } from '../decisions/kinds.ts';
 import { needsDecisions, type NeededDecision } from '../decisions/needs.ts';
 import { FAILED_PREFIX } from '../notify/notify.ts';
@@ -23,7 +24,7 @@ import { listTargets } from '../registry/targets.ts';
 import { coverageFor } from '../reports/coverage.ts';
 import { buildStatus, type StatusNotice } from '../service/status.ts';
 import type { ServiceInfo } from '../service/context.ts';
-import { versionsOf } from '../specs/approved.ts';
+import { specDraftChanges, versionsOf } from '../specs/approved.ts';
 import type { Config } from '../config/model.ts';
 import type { CoverageView } from '../reports/coverage.ts';
 import { listTasks, pullRequestUrl, showTask } from '../tasks/read.ts';
@@ -96,6 +97,53 @@ function sink(budget: number): Sink {
 /** A row of a page: a label and what the record says, both already escaped. */
 function row(label: string, value: string): string {
   return `<p class="row"><span class="label">${escapeHtml(label)}</span>${value}</p>`;
+}
+
+/** One hidden input: the page already knows its name and value. */
+function hidden(name: string, value: string): string {
+  return `<input type="hidden" name="${escapeHtml(name)}" value="${escapeHtml(value)}">`;
+}
+
+/** One visible input, wrapped in its label so two forms on a page need no unique ids. */
+function fieldInput(field: DecisionField): string {
+  const name = escapeHtml(field.name);
+  const required = field.required ? ' required' : '';
+  const label = escapeHtml(field.label);
+  if (field.type === 'choice') {
+    const options = (field.choices ?? [])
+      .map((choice) => `<option value="${escapeHtml(choice)}">${escapeHtml(choice)}</option>`)
+      .join('');
+    return `<label><span>${label}</span><select name="${name}"${required}>${options}</select></label>`;
+  }
+  const attributes =
+    field.type === 'number'
+      ? ` type="number"${field.min === undefined ? '' : ` min="${field.min}"`}${field.max === undefined ? '' : ` max="${field.max}"`}`
+      : ' type="text"';
+  // No script may change a control, so a field needed with another one says so in its label.
+  const withLabel = field.requiredWith === undefined ? '' : ` (needed with ${escapeHtml(field.requiredWith)})`;
+  return `<label><span>${label}${withLabel}</span><input name="${name}"${attributes}${required}></label>`;
+}
+
+/** The form that starts one decision, built from the data-only table. */
+function startForm(entry: StartableKind, subject: string, fixed: Readonly<Record<string, string>>, button?: string): string {
+  return [
+    '<form method="post" action="/decide/start">',
+    hidden('kind', entry.kind),
+    hidden('subject', subject),
+    ...entry.fixed.map((key) => hidden(key, fixed[key] ?? '')),
+    ...entry.fields.map(fieldInput),
+    `<button type="submit">${escapeHtml(button ?? entry.label)}</button>`,
+    '</form>',
+  ].join('\n');
+}
+
+/** The form of a named kind; a name outside the table is a programming error. */
+function startFormOf(kind: string, subject: string, fixed: Readonly<Record<string, string>> = {}, button?: string): string {
+  const entry = startableKindOf(kind);
+  if (entry === undefined) {
+    throw internalError(`No start form is defined for "${kind}".`, 'Add the kind to decisions/forms.ts before rendering a page for it.');
+  }
+  return startForm(entry, subject, fixed, button);
 }
 
 /** Adds rendered rows one at a time, and records how many the page had no room for. */
@@ -383,6 +431,25 @@ export function projectPage(input: ViewInput, slug: string): string {
         row(String(entry.status), `${text(entry.path)} — ${text(entry.digest)}, ${text(entry.created_at)}`),
       ),
       'No spec version is filed for this repo.',
+    );
+
+    target.add('<h3>Draft changes</h3>');
+    let drafts: readonly { readonly path: string; readonly approved_digest: string | null; readonly working_digest: string | null }[];
+    try {
+      drafts = specDraftChanges(input.db, input.env, repo.id);
+    } catch {
+      // A repo with no approved config has nothing to compare; its rules say why above.
+      drafts = [];
+    }
+    rows(
+      target,
+      drafts.map(
+        (draft) =>
+          `<div class="row"><span class="label">${text(draft.path)}</span>` +
+          `<span class="sub">approved ${text(draft.approved_digest?.slice(0, 8) ?? 'none')}, working ${text(draft.working_digest?.slice(0, 8) ?? 'unreadable')}</span>` +
+          `${startFormOf('spec.approve', repo.id, { path: draft.path }, 'Approve this spec version')}</div>`,
+      ),
+      'Every spec file matches the version approved for this repo.',
     );
 
     target.add('<h3>Merge queue</h3>');

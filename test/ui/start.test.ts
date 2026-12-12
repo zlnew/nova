@@ -6,20 +6,20 @@
  * the host, the origin and the fetch site — because a start writes state as well.
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { BUILT_IN_DECISION_KINDS } from '../../src/decisions/kinds.ts';
 import { PASSPHRASE_RESET_KIND } from '../../src/decisions/names.ts';
 import { PASSPHRASE, countRows, uiSandbox, type UiSandbox } from './helpers.ts';
-import { KEYS, seedStartable } from '../decisions/startable-fixture.ts';
+import { KEYS, REPO_ID, SPEC_PATH, SPEC_TEXT_V2, seedStartable } from '../decisions/startable-fixture.ts';
 
 /** The fixture files one past decision so its versions have a foreign key; a start adds none. */
 const SEEDED_DECISIONS = 1;
 
 /** A UI listener over a store in which every startable item exists. */
-async function startSandbox(): Promise<{ ui: UiSandbox; dispose(): Promise<void> }> {
+async function startSandbox(): Promise<{ ui: UiSandbox; home: string; dispose(): Promise<void> }> {
   const home = mkdtempSync(join(tmpdir(), 'nova-ui-start-'));
   const ui = await uiSandbox({
     home,
@@ -34,6 +34,7 @@ async function startSandbox(): Promise<{ ui: UiSandbox; dispose(): Promise<void>
   }
   return {
     ui,
+    home,
     dispose: async () => {
       await ui.dispose();
       rmSync(home, { recursive: true, force: true });
@@ -160,6 +161,33 @@ test('[FR-804.8] starting prepares a challenge the owner can still finish with t
     const recorded = await ui.post(`/decide/${token}`, { challenge_id: token, passphrase: PASSPHRASE });
     assert.equal(recorded.status, 200, recorded.text);
     assert.equal(countRows(ui.db, 'decisions'), SEEDED_DECISIONS + 1, 'the passphrase, not the start, decides');
+  } finally {
+    await sandbox.dispose();
+  }
+});
+
+test('[FR-804.8] a changed spec is approved from the project page that lists it', async () => {
+  const sandbox = await startSandbox();
+  try {
+    const { ui, home } = sandbox;
+    writeFileSync(join(home, 'app', SPEC_PATH), SPEC_TEXT_V2, 'utf8');
+
+    const project = await ui.get('/projects/app');
+    assert.equal(project.status, 200, project.text);
+    assert.match(project.text, /Draft changes/i, 'the project lists what its working copy changed');
+    assert.match(project.text, /name="kind" value="spec\.approve"/, 'the draft row carries a start form');
+    assert.match(project.text, new RegExp(`name="subject" value="${REPO_ID}"`), 'its subject is the repo');
+    assert.match(project.text, new RegExp(`name="path" value="${SPEC_PATH.replaceAll('/', '\\/')}"`), 'the path is a hidden value');
+
+    const started = await ui.post('/decide/start', { kind: 'spec.approve', subject: REPO_ID, path: SPEC_PATH });
+    assert.equal(started.status, 200, started.text);
+    const challenge = ui.db.prepare('SELECT kind, subject, shown_blob FROM challenges').get();
+    assert.ok(challenge !== undefined);
+    assert.equal(challenge['kind'], 'spec.approve');
+    assert.equal(challenge['subject'], REPO_ID);
+    const shown = JSON.parse(String(challenge['shown_blob'])) as { shown: { facts: { path: string } } };
+    assert.equal(shown.shown.facts.path, SPEC_PATH, 'the approval is about the draft the page showed');
+    assert.equal(countRows(ui.db, 'decisions'), SEEDED_DECISIONS, 'starting decided nothing');
   } finally {
     await sandbox.dispose();
   }

@@ -217,10 +217,12 @@ test('no view offers a merge action', async () => {
     const { seeded } = sandbox;
     for (const view of views(seeded)) {
       const answer = await sandbox.get(view.path);
-      assert.doesNotMatch(answer.text, /<form[^>]*method="post"/i, `${view.name} has no form that changes something`);
       assert.doesNotMatch(answer.text, /<form[^>]*action="[^"]*(?:merge|approve)/i, `${view.name} offers no merge`);
       for (const form of answer.text.matchAll(/<form[^>]*>/g)) {
-        assert.match(form[0], /method="get"/i, `${view.name} has a form that only reads`);
+        const tag = form[0];
+        const reads = /method="get"/i.test(tag);
+        const starts = /method="post"/i.test(tag) && /action="\/decide\/start"/.test(tag);
+        assert.ok(reads || starts, `${view.name}: a form either filters the list or starts a decision, not merge: ${tag}`);
       }
     }
 

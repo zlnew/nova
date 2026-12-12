@@ -99,6 +99,8 @@ export interface SpecDifferences {
 /** One entry of the "needs your decision" list: a spec file that moved since its approval. */
 export interface DraftChange {
   readonly kind: 'draft changes';
+  /** The repo id a spec approval takes as its subject. */
+  readonly repo_id: string;
   readonly repo: string;
   readonly path: string;
   readonly approved_digest: string | null;
@@ -643,6 +645,7 @@ export function specDraftChanges(db: DatabaseSync, env: DecisionEnv, repoId: str
     if (workingDigest === approvedDigest) continue;
     drafts.push({
       kind: 'draft changes',
+      repo_id: repo.id,
       repo: nameOf(repo),
       path,
       approved_digest: approvedDigest,
